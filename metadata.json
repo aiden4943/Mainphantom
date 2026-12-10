@@ -1,0 +1,6 @@
+{
+  "name": "PhantomTradex",
+  "description": "Multi-asset terminal & trader desks. Academic trading simulator with live market feeds, TradingView charts, timed signals, and real-time trading communities.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

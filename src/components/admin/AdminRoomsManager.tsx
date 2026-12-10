@@ -1,0 +1,1052 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Award,
+  ExternalLink,
+  ImagePlus,
+  Lock,
+  Plus,
+  Radio,
+  Shield,
+  Sparkles,
+  Trash2,
+  Unlock,
+  UserMinus,
+  UserPlus,
+  Volume2,
+  VolumeX,
+  Zap,
+} from 'lucide-react';
+import { collection, limit, onSnapshot, orderBy, query } from 'firebase/firestore';
+import { Link } from 'react-router-dom';
+import { UserAvatar } from '../Avatar';
+import { useToast } from '../Toast';
+import { useAuth } from '../../hooks/useAuth';
+import { useMarketPrices } from '../../hooks/useMarketPrices';
+import { manageCommunity } from '../../lib/actions/adminActions';
+import {
+  adminBotAction,
+  adminClearChat,
+  adminDropSignal,
+  adminMemberAction,
+  adminToggleLock,
+  ensureRoom as ensureRoomDoc,
+} from '../../lib/actions/communityActions';
+import { COMMUNITY_CATEGORIES, COMMUNITY_CATALOG } from '../../lib/communityCatalog';
+import { db } from '../../lib/firebase';
+import { handleFirestoreError, OperationType } from '../../lib/firestoreErrors';
+import { formatUsd } from '../../lib/format';
+import { computeRequiredBalanceUsd } from '../../lib/signalScenario';
+import type { CommunityMember, CommunityState } from '../../types';
+
+interface AdminRoomsManagerProps {
+  isSiteAdmin: boolean;
+  managedCommunityIds: string[];
+  liveRooms: Record<string, CommunityState>;
+}
+
+export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
+  isSiteAdmin,
+  managedCommunityIds,
+  liveRooms,
+}) => {
+  const { settings } = useAuth();
+  const { coins, getPrice } = useMarketPrices();
+  const { showToast } = useToast();
+
+  const availableRooms = useMemo(() => {
+    const mergedMap = new Map<
+      string,
+      { id: string; name: string; coin: string; category: string; badgeColor: string; description: string }
+    >();
+    for (const c of COMMUNITY_CATALOG) {
+      mergedMap.set(c.id, c);
+    }
+    for (const r of Object.values(liveRooms)) {
+      const prev = mergedMap.get(r.id);
+      mergedMap.set(r.id, {
+        id: r.id,
+        name: r.name || prev?.name || r.id,
+        coin: r.coin || prev?.coin || 'BTC',
+        category: r.category || prev?.category || 'Majors',
+        badgeColor: r.badgeColor || prev?.badgeColor || '#AB9FF2',
+        description: r.description || prev?.description || '',
+      });
+    }
+    const all = Array.from(mergedMap.values());
+    if (isSiteAdmin) return all;
+    const allowed = new Set(managedCommunityIds);
+    return all.filter((r) => allowed.has(r.id));
+  }, [liveRooms, isSiteAdmin, managedCommunityIds]);
+
+  const [roomSearch, setRoomSearch] = useState('');
+  const [selectedRoomId, setSelectedRoomId] = useState<string>('');
+  const [members, setMembers] = useState<CommunityMember[]>([]);
+  const [memberSearch, setMemberSearch] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [welcomeTarget, setWelcomeTarget] = useState('');
+
+  // Drop signal state
+  const [sigPair, setSigPair] = useState('BTC/USDT');
+  const [sigCoinId, setSigCoinId] = useState('BTCUSDT');
+  const [sigDirection, setSigDirection] = useState<'buy' | 'sell'>('buy');
+  const [sigEntry, setSigEntry] = useState('');
+  const [sigTp, setSigTp] = useState('');
+  const [sigSl, setSigSl] = useState('');
+  const [sigLev, setSigLev] = useState('20');
+  const [sigDuration, setSigDuration] = useState('15');
+  const [sigUnits, setSigUnits] = useState('1');
+  const [sigOutcome, setSigOutcome] = useState<'profit' | 'loss'>('profit');
+  const [sigScenarioPct, setSigScenarioPct] = useState('25');
+  const [sigNote, setSigNote] = useState('');
+  const [targetProfitUsd, setTargetProfitUsd] = useState('');
+  const [targetStakeUsd, setTargetStakeUsd] = useState('100');
+  const [sigFormError, setSigFormError] = useState('');
+
+  // Create / edit community form (Site Admin only)
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [newRoomId, setNewRoomId] = useState('');
+  const [newRoomName, setNewRoomName] = useState('');
+  const [newRoomCoin, setNewRoomCoin] = useState('BTC');
+  const [newRoomCat, setNewRoomCat] = useState('Majors');
+  const [newRoomDesc, setNewRoomDesc] = useState('');
+  const [newRoomBotCount, setNewRoomBotCount] = useState('25');
+
+  useEffect(() => {
+    if (!selectedRoomId && availableRooms.length > 0) {
+      setSelectedRoomId(availableRooms[0].id);
+    }
+  }, [availableRooms, selectedRoomId]);
+
+  const selectedRoomMeta = useMemo(
+    () => availableRooms.find((r) => r.id === selectedRoomId) || null,
+    [availableRooms, selectedRoomId]
+  );
+  const selectedRoomState = selectedRoomId ? liveRooms[selectedRoomId] : undefined;
+
+  useEffect(() => {
+    if (!selectedRoomId) {
+      setMembers([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(
+        collection(db, 'communities_state', selectedRoomId, 'members'),
+        orderBy('joinedAt', 'asc'),
+        limit(120)
+      ),
+      (snap) => {
+        setMembers(snap.docs.map((d) => d.data() as CommunityMember));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `communities_state/${selectedRoomId}/members`)
+    );
+    return unsub;
+  }, [selectedRoomId]);
+
+  const filteredRooms = useMemo(() => {
+    const q = roomSearch.trim().toLowerCase();
+    const list = q
+      ? availableRooms.filter(
+          (r) =>
+            r.name.toLowerCase().includes(q) ||
+            r.coin.toLowerCase().includes(q) ||
+            r.id.toLowerCase().includes(q)
+        )
+      : availableRooms;
+    return list.slice(0, 60);
+  }, [availableRooms, roomSearch]);
+
+  const activeMembers = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase().replace(/^@/, '');
+    return members.filter((m) => {
+      if (m.status !== 'approved' && m.status !== 'muted') return false;
+      if (!q) return true;
+      return m.username.toLowerCase().includes(q) || m.uid.toLowerCase().includes(q);
+    });
+  }, [members, memberSearch]);
+
+  const ensureRoom = async () => {
+    if (!selectedRoomMeta) return;
+    await ensureRoomDoc({
+      communityId: selectedRoomMeta.id,
+      name: selectedRoomMeta.name,
+      coin: selectedRoomMeta.coin,
+      category: selectedRoomMeta.category,
+      description: selectedRoomMeta.description,
+      badgeColor: selectedRoomMeta.badgeColor,
+    });
+  };
+
+  const handleToggleLock = async () => {
+    if (!selectedRoomMeta) return;
+    setBusy(true);
+    try {
+      await ensureRoom();
+      const nextLocked = !(selectedRoomState?.locked ?? false);
+      const res = await adminToggleLock(selectedRoomMeta.id, nextLocked);
+      showToast(
+        nextLocked
+          ? `Room locked${res.cancelledCount ? ` (${res.cancelledCount} queued bot messages cancelled)` : ''}.`
+          : 'Room opened.',
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to toggle room lock.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearChat = async () => {
+    if (!selectedRoomMeta) return;
+    if (!confirmClear) {
+      setConfirmClear(true);
+      setTimeout(() => setConfirmClear(false), 4000);
+      return;
+    }
+    setBusy(true);
+    setConfirmClear(false);
+    try {
+      await adminClearChat(selectedRoomMeta.id);
+      showToast('Chat messages cleared.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to clear chat.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBotAction = async (
+    botAction: 'say_active' | 'congratulate' | 'welcome_user' | 'drop_screenshot' | 'drop_all',
+    count = 10,
+    targetUsername?: string
+  ) => {
+    if (!selectedRoomMeta) return;
+    setBusy(true);
+    try {
+      await ensureRoom();
+      const coinPrice = getPrice(`${selectedRoomMeta.coin}USDT`) || getPrice(selectedRoomMeta.coin) || 0;
+      await adminBotAction({
+        communityId: selectedRoomMeta.id,
+        botAction,
+        coin: selectedRoomMeta.coin,
+        livePrice: coinPrice ? `$${coinPrice.toFixed(2)}` : 'current levels',
+        count,
+        targetUsername,
+      });
+      if (botAction === 'welcome_user') setWelcomeTarget('');
+      showToast(`Triggered ${botAction.replace('_', ' ')} in ${selectedRoomMeta.name}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Action failed.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMemberAction = async (
+    targetUid: string,
+    memberAction: 'kick' | 'mute' | 'unmute' | 'promote' | 'demote'
+  ) => {
+    if (!selectedRoomMeta) return;
+    setBusy(true);
+    try {
+      await adminMemberAction({
+        communityId: selectedRoomMeta.id,
+        targetUid,
+        memberAction,
+      });
+      showToast(`Member action (${memberAction}) completed.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update member.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDropSignal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRoomMeta) return;
+    setSigFormError('');
+
+    const entry = Number(sigEntry);
+    const tp = Number(sigTp);
+    const sl = Number(sigSl);
+    if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(tp) || tp <= 0 || !Number.isFinite(sl) || sl <= 0) {
+      const msg = 'Enter valid positive Entry, Target, and Stop prices.';
+      setSigFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+    if (sigDirection === 'buy' && (sl >= entry || tp <= entry)) {
+      const msg = 'For Buy / Long, Stop must be below Entry and Target must be above Entry.';
+      setSigFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+    if (sigDirection === 'sell' && (sl <= entry || tp >= entry)) {
+      const msg = 'For Sell / Short, Stop must be above Entry and Target must be below Entry.';
+      setSigFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const unitsNum = Number(sigUnits);
+    if (sigUnits.trim() === '' || !Number.isFinite(unitsNum) || unitsNum <= 0) {
+      const msg = 'Enter required units';
+      setSigFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const minPct = settings.minResultPct;
+    const maxPct = sigOutcome === 'loss' ? settings.maxLossPct : settings.maxProfitPct;
+    const pctNum = Number(sigScenarioPct);
+    if (sigScenarioPct.trim() === '' || !Number.isFinite(pctNum) || pctNum < minPct || pctNum > maxPct) {
+      const msg = `Result % must be between ${minPct}% and ${maxPct}%.`;
+      setSigFormError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      await ensureRoom();
+      await adminDropSignal({
+        communityId: selectedRoomMeta.id,
+        communityName: selectedRoomMeta.name,
+        pair: sigPair,
+        coinId: sigCoinId,
+        direction: sigDirection,
+        entry,
+        takeProfit: tp,
+        stopLoss: sl,
+        leverage: Number(sigLev || 10),
+        durationMinutes: Number(sigDuration || 15),
+        requiredUnits: unitsNum,
+        scenarioOutcome: sigOutcome,
+        scenarioPct: pctNum,
+        note: sigNote.trim(),
+      });
+      setSigNote('');
+      setSigFormError('');
+      showToast(`Timed signal posted in ${selectedRoomMeta.name}.`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to drop signal.';
+      setSigFormError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateCommunity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = newRoomId
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '-');
+    if (id.length < 3 || newRoomName.trim().length < 3) {
+      showToast('Provide a valid room ID and name.', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      await manageCommunity({
+        op: 'upsert',
+        communityId: id,
+        name: newRoomName.trim(),
+        coin: newRoomCoin.trim().toUpperCase() || 'BTC',
+        category: newRoomCat,
+        description: newRoomDesc.trim(),
+        botCount: Number(newRoomBotCount || 25),
+      });
+      setSelectedRoomId(id);
+      setShowCreateForm(false);
+      setNewRoomId('');
+      setNewRoomName('');
+      setNewRoomDesc('');
+      showToast('Community saved.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to create community.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (availableRooms.length === 0) {
+    return (
+      <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-8 text-center text-sm text-zinc-400">
+        No assigned communities found for this account.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Room Selector & Create Toggle */}
+      <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold">Community Controls &amp; Signals</h2>
+            <p className="text-xs text-zinc-400">
+              Select a desk to lock/open chat, moderate members, run activity, or drop trading signals.
+            </p>
+          </div>
+          {isSiteAdmin && (
+            <button
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold flex items-center gap-1.5"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{showCreateForm ? 'Close Form' : 'New Community'}</span>
+            </button>
+          )}
+        </div>
+
+        {showCreateForm && isSiteAdmin && (
+          <form
+            onSubmit={(e) => void handleCreateCommunity(e)}
+            className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 grid grid-cols-1 sm:grid-cols-3 gap-3"
+          >
+            <input
+              type="text"
+              required
+              value={newRoomId}
+              onChange={(e) => setNewRoomId(e.target.value)}
+              placeholder="Room slug (e.g. gold-london-vip)"
+              className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white"
+            />
+            <input
+              type="text"
+              required
+              value={newRoomName}
+              onChange={(e) => setNewRoomName(e.target.value)}
+              placeholder="Room Name"
+              className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white"
+            />
+            <input
+              type="text"
+              value={newRoomCoin}
+              onChange={(e) => setNewRoomCoin(e.target.value)}
+              placeholder="Coin (BTC, XAU...)"
+              className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white"
+            />
+            <select
+              value={newRoomCat}
+              onChange={(e) => setNewRoomCat(e.target.value)}
+              className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white"
+            >
+              {COMMUNITY_CATEGORIES.filter((c) => c !== 'All' && c !== 'Joined').map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+            <input
+              type="number"
+              min={0}
+              max={200}
+              value={newRoomBotCount}
+              onChange={(e) => setNewRoomBotCount(e.target.value)}
+              placeholder="Active desk size"
+              className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white"
+            />
+            <input
+              type="text"
+              value={newRoomDesc}
+              onChange={(e) => setNewRoomDesc(e.target.value)}
+              placeholder="Short description"
+              className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white sm:col-span-2"
+            />
+            <button
+              type="submit"
+              disabled={busy}
+              className="min-h-[42px] rounded-xl bg-[#22C55E] text-[#0B0B0F] font-bold text-xs"
+            >
+              Save Community
+            </button>
+          </form>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <input
+            type="search"
+            value={roomSearch}
+            onChange={(e) => setRoomSearch(e.target.value)}
+            placeholder="Filter communities by name or coin..."
+            className="min-h-[44px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 text-base sm:text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
+          />
+          <select
+            value={selectedRoomId}
+            onChange={(e) => setSelectedRoomId(e.target.value)}
+            className="min-h-[44px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 text-base sm:text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
+          >
+            {filteredRooms.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name} ({r.coin})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {selectedRoomMeta && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleToggleLock()}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
+                selectedRoomState?.locked
+                  ? 'bg-[#22C55E] text-[#0B0B0F]'
+                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+              }`}
+            >
+              {selectedRoomState?.locked ? (
+                <>
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>Open Group</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Lock Group</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleBotAction('say_active')}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#AB9FF2]" />
+              <span>Say Active</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleBotAction('congratulate')}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+            >
+              <Award className="w-3.5 h-3.5 text-[#AB9FF2]" />
+              <span>Congratulate</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleBotAction('drop_screenshot', 20)}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5"
+            >
+              <ImagePlus className="w-3.5 h-3.5" />
+              <span>Drop Screenshot (20)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleBotAction('drop_all', 40)}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>Drop All (40)</span>
+            </button>
+
+            <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
+              <input
+                type="text"
+                value={welcomeTarget}
+                onChange={(e) => setWelcomeTarget(e.target.value)}
+                placeholder="@username to welcome"
+                className="min-h-[40px] flex-1 sm:flex-initial w-full sm:w-44 min-w-0 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white focus:outline-none focus:border-[#AB9FF2]"
+              />
+              <button
+                type="button"
+                disabled={busy || !welcomeTarget.trim().replace(/^@/, '')}
+                onClick={() =>
+                  void handleBotAction('welcome_user', 6, welcomeTarget.trim().replace(/^@/, ''))
+                }
+                className="min-h-[40px] px-3 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold flex items-center gap-1 disabled:opacity-40 shrink-0"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>Welcome</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleClearChat()}
+              className="min-h-[40px] px-3.5 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 text-xs font-semibold flex items-center gap-1.5"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{confirmClear ? 'Tap again to confirm clear' : 'Clear Chat'}</span>
+            </button>
+
+            <Link
+              to={`/communities/${selectedRoomMeta.id}`}
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 ml-auto"
+            >
+              <span>Open Room</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Drop Signal Form */}
+        <form
+          noValidate
+          onSubmit={(e) => void handleDropSignal(e)}
+          className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-sm">
+              <Radio className="w-4 h-4 text-[#22C55E]" />
+              <h3>Drop Signal in {selectedRoomMeta?.name}</h3>
+            </div>
+            <span className="text-[10px] font-semibold text-[#AB9FF2] uppercase tracking-wider">
+              Timed Signal
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <select
+              value={sigCoinId}
+              onChange={(e) => {
+                const c = coins.find((item) => item.id === e.target.value);
+                setSigCoinId(e.target.value);
+                if (c) {
+                  setSigPair(c.symbol);
+                  const live = getPrice(c.id) || c.basePrice;
+                  if (live) {
+                    setSigEntry(String(live));
+                    setSigTp(String(Number((live * 1.03).toFixed(c.decimals))));
+                    setSigSl(String(Number((live * 0.985).toFixed(c.decimals))));
+                  }
+                }
+              }}
+              className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+            >
+              {coins.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.symbol}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={sigDirection}
+              onChange={(e) => setSigDirection(e.target.value === 'sell' ? 'sell' : 'buy')}
+              className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+            >
+              <option value="buy">BUY / LONG</option>
+              <option value="sell">SELL / SHORT</option>
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <input
+              type="number"
+              step="any"
+              required
+              value={sigEntry}
+              onChange={(e) => setSigEntry(e.target.value)}
+              placeholder="Entry"
+              className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+            />
+            <input
+              type="number"
+              step="any"
+              required
+              value={sigTp}
+              onChange={(e) => setSigTp(e.target.value)}
+              placeholder="Target"
+              className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+            />
+            <input
+              type="number"
+              step="any"
+              required
+              value={sigSl}
+              onChange={(e) => setSigSl(e.target.value)}
+              placeholder="Stop"
+              className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+            />
+            <input
+              type="number"
+              min={1}
+              max={200}
+              value={sigLev}
+              onChange={(e) => setSigLev(e.target.value)}
+              placeholder="Lev x"
+              className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-zinc-400">
+              <span>Countdown Duration (mins)</span>
+              <span className="font-mono-tabular text-[#AB9FF2] font-semibold">
+                {Number(sigDuration || 0)}m
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(settings.defaultSignalDurations || [5, 15, 30, 60]).map((mins) => (
+                <button
+                  key={mins}
+                  type="button"
+                  onClick={() => setSigDuration(String(mins))}
+                  className={`min-h-[34px] px-3 rounded-xl text-xs font-mono-tabular font-semibold ${
+                    Number(sigDuration) === mins
+                      ? 'bg-[#AB9FF2] text-[#0B0B0F]'
+                      : 'bg-[#1C1C26] text-zinc-300 border border-[#2C2C3D]'
+                  }`}
+                >
+                  {mins}m
+                </button>
+              ))}
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="admin-custom-duration" className="text-[11px] text-zinc-400 whitespace-nowrap">
+                  Custom (min)
+                </label>
+                <input
+                  id="admin-custom-duration"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  required
+                  value={sigDuration}
+                  onChange={(e) => setSigDuration(e.target.value)}
+                  className="w-20 min-h-[34px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-2.5 text-xs font-mono-tabular text-white"
+                />
+              </div>
+            </div>
+          </div>
+
+          {(() => {
+            const minPct = settings.minResultPct;
+            const maxPct = sigOutcome === 'loss' ? settings.maxLossPct : settings.maxProfitPct;
+            const unitsNum = Number(sigUnits);
+            const entryNum = Number(sigEntry);
+            const pctNum = Number(sigScenarioPct);
+            const stakeUsd =
+              Number.isFinite(unitsNum) && unitsNum > 0 && Number.isFinite(entryNum) && entryNum > 0
+                ? computeRequiredBalanceUsd(unitsNum, entryNum)
+                : 0;
+            const effectivePct =
+              Number.isFinite(pctNum) && pctNum > 0
+                ? sigOutcome === 'loss'
+                  ? Math.min(100, pctNum)
+                  : pctNum
+                : 0;
+            const deltaUsd = Number(((stakeUsd * effectivePct) / 100).toFixed(2));
+            const finalPayout =
+              sigOutcome === 'profit'
+                ? Number((stakeUsd + deltaUsd).toFixed(2))
+                : Number(Math.max(0, stakeUsd - deltaUsd).toFixed(2));
+
+            const desiredProfitNum = Number(targetProfitUsd);
+            const targetStakeNum = Number(targetStakeUsd);
+            const pctNeeded =
+              Number.isFinite(desiredProfitNum) &&
+              desiredProfitNum > 0 &&
+              Number.isFinite(targetStakeNum) &&
+              targetStakeNum > 0
+                ? Number(((desiredProfitNum / targetStakeNum) * 100).toFixed(2))
+                : null;
+            const helperExceedsLimit =
+              pctNeeded !== null &&
+              (pctNeeded > settings.maxProfitPct || pctNeeded < settings.minResultPct);
+
+            return (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="text-[10px] text-zinc-400 block mb-1">Required Units</label>
+                    <input
+                      type="number"
+                      step="any"
+                      value={sigUnits}
+                      onChange={(e) => setSigUnits(e.target.value)}
+                      placeholder="Enter units"
+                      className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-zinc-400 block mb-1">Scenario Result</label>
+                    <select
+                      value={sigOutcome}
+                      onChange={(e) => setSigOutcome(e.target.value === 'loss' ? 'loss' : 'profit')}
+                      className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+                    >
+                      <option value="profit">Profit (+)</option>
+                      <option value="loss">Loss (−)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-zinc-400 block mb-1">
+                      Result % ({minPct} to {maxPct})
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      value={sigScenarioPct}
+                      onChange={(e) => setSigScenarioPct(e.target.value)}
+                      className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                    />
+                  </div>
+                </div>
+
+                {/* Required Main Balance + Live Payout Preview */}
+                <div className="rounded-xl bg-[#0E0E14] border border-[#23232F] p-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-zinc-400">Required Main Balance</span>
+                    <span className="font-mono-tabular font-bold text-white">
+                      {formatUsd(stakeUsd)}
+                    </span>
+                  </div>
+                  <div className="pt-2 border-t border-[#23232F] space-y-1 text-[11px] font-mono-tabular">
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-400">Stake (Units × Entry)</span>
+                      <span className="text-zinc-200">{formatUsd(stakeUsd)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-400">
+                        {sigOutcome === 'profit' ? 'Profit' : 'Loss'} (Stake × {effectivePct}%)
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          sigOutcome === 'profit' ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                        }`}
+                      >
+                        {sigOutcome === 'profit' ? '+' : '-'}
+                        {formatUsd(deltaUsd)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-zinc-400">Final payout</span>
+                      <span className="font-bold text-white">{formatUsd(finalPayout)}</span>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-[#23232F]">
+                    <div className="grid grid-cols-3 text-[10px] text-zinc-500 pb-1">
+                      <span>Stake</span>
+                      <span className="text-right">
+                        {sigOutcome === 'profit' ? 'Profit' : 'Loss'}
+                      </span>
+                      <span className="text-right">Final payout</span>
+                    </div>
+                    {[100, 500, 1000, 5000].map((sample) => {
+                      const d = Number(((sample * effectivePct) / 100).toFixed(2));
+                      const p =
+                        sigOutcome === 'profit'
+                          ? Number((sample + d).toFixed(2))
+                          : Number(Math.max(0, sample - d).toFixed(2));
+                      return (
+                        <div
+                          key={sample}
+                          className="grid grid-cols-3 text-[11px] font-mono-tabular py-0.5"
+                        >
+                          <span className="text-zinc-300">{formatUsd(sample)}</span>
+                          <span
+                            className={`text-right font-semibold ${
+                              sigOutcome === 'profit' ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                            }`}
+                          >
+                            {sigOutcome === 'profit' ? '+' : '-'}
+                            {formatUsd(d)}
+                          </span>
+                          <span className="text-right text-white font-semibold">{formatUsd(p)}</span>
+                        </div>
+                      );
+                    })}
+                    <div className="text-[10px] text-zinc-500 pt-1">
+                      Leverage does not change the result (applies to stake only).
+                    </div>
+                  </div>
+                </div>
+
+                {/* Target Profit Helper */}
+                <div className="rounded-xl bg-[#0E0E14] border border-[#23232F] p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-zinc-300">Target profit</span>
+                    {pctNeeded !== null && (
+                      <span className="font-mono-tabular text-[#AB9FF2] font-bold">
+                        {pctNeeded}% needed
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 items-end">
+                    <div>
+                      <label className="text-[10px] text-zinc-400 block mb-1">
+                        Desired profit ($)
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0}
+                        value={targetProfitUsd}
+                        onChange={(e) => setTargetProfitUsd(e.target.value)}
+                        placeholder="e.g. 250"
+                        className="w-full min-h-[36px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-2.5 text-xs font-mono-tabular text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-zinc-400 block mb-1">Stake ($)</label>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0}
+                        value={targetStakeUsd}
+                        onChange={(e) => setTargetStakeUsd(e.target.value)}
+                        placeholder="100"
+                        className="w-full min-h-[36px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-2.5 text-xs font-mono-tabular text-white"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={pctNeeded === null}
+                      onClick={() => {
+                        if (pctNeeded === null) return;
+                        setSigOutcome('profit');
+                        setSigScenarioPct(String(pctNeeded));
+                      }}
+                      className="min-h-[36px] rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs disabled:opacity-40"
+                    >
+                      Apply
+                    </button>
+                  </div>
+                  {helperExceedsLimit && (
+                    <div className="text-[11px] text-amber-300">
+                      Warning: {pctNeeded}% is outside current profit limit ({settings.minResultPct}% to{' '}
+                      {settings.maxProfitPct}%).
+                    </div>
+                  )}
+                </div>
+              </>
+            );
+          })()}
+
+          <input
+            type="text"
+            value={sigNote}
+            onChange={(e) => setSigNote(e.target.value)}
+            placeholder="Optional setup note (e.g. Sweep of London low + volume reclaim)"
+            className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+          />
+
+          {sigFormError && (
+            <div className="rounded-xl bg-red-500/15 border border-red-500/35 px-3 py-2 text-xs text-red-300">
+              {sigFormError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full min-h-[44px] rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-sm"
+          >
+            Broadcast Timed Signal to Room
+          </button>
+        </form>
+
+        {/* Active Members Moderation */}
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-semibold text-sm">
+                Verified Members ({activeMembers.length})
+              </h3>
+              <p className="text-[11px] text-zinc-500">
+                Approved desk accounts
+              </p>
+            </div>
+            <input
+              type="search"
+              value={memberSearch}
+              onChange={(e) => setMemberSearch(e.target.value)}
+              placeholder="Search @username..."
+              className="min-h-[36px] w-full sm:w-44 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
+            />
+          </div>
+
+          <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+            {activeMembers.length === 0 ? (
+              <div className="text-xs text-zinc-400 py-8 text-center">
+                No active members match this filter.
+              </div>
+            ) : (
+              activeMembers.map((m) => (
+                <div
+                  key={m.uid}
+                  className="rounded-2xl bg-[#1C1C26] px-3 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <UserAvatar src={m.avatar} name={m.username} size="sm" color="#AB9FF2" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">
+                        @{m.username}
+                        {m.role === 'admin' && (
+                          <span className="ml-1.5 text-[#AB9FF2]">Room Admin</span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 capitalize">{m.status}</div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void handleMemberAction(m.uid, m.status === 'muted' ? 'unmute' : 'mute')
+                      }
+                      title={m.status === 'muted' ? 'Unmute member' : 'Mute member'}
+                      className="min-h-[34px] min-w-[34px] rounded-lg bg-[#14141B] hover:bg-[#23232F] flex items-center justify-center text-zinc-300"
+                    >
+                      {m.status === 'muted' ? (
+                        <Volume2 className="w-3.5 h-3.5 text-[#22C55E]" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5 text-amber-400" />
+                      )}
+                    </button>
+
+                    {isSiteAdmin && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void handleMemberAction(m.uid, m.role === 'admin' ? 'demote' : 'promote')
+                        }
+                        title={m.role === 'admin' ? 'Remove Room Admin' : 'Promote to Room Admin'}
+                        className="min-h-[34px] min-w-[34px] rounded-lg bg-[#14141B] hover:bg-[#23232F] flex items-center justify-center text-[#AB9FF2]"
+                      >
+                        <Shield className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleMemberAction(m.uid, 'kick')}
+                      title="Kick from community"
+                      className="min-h-[34px] min-w-[34px] rounded-lg bg-red-500/10 hover:bg-red-500/20 flex items-center justify-center text-red-400"
+                    >
+                      <UserMinus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

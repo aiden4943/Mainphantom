@@ -1,0 +1,493 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public trader profile, role, KYC status, stats, and preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "avatar": { "type": "string", "maxLength": 120000 },
+        "bio": { "type": "string", "maxLength": 240 },
+        "role": { "type": "string", "enum": ["user", "community_admin", "admin", "owner"] },
+        "kycStatus": { "type": "string", "enum": ["none", "pending", "approved", "rejected"] },
+        "frozen": { "type": "boolean" },
+        "banned": { "type": "boolean" },
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "referredBy": { "type": "string", "maxLength": 128 },
+        "watchlist": { "type": "array" },
+        "following": { "type": "array" },
+        "stats": { "type": "object" },
+        "preferences": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "role", "kycStatus", "frozen", "banned", "createdAt"]
+    },
+    "UserWallet": {
+      "title": "UserWallet",
+      "description": "Private user balances and email stored in split private subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 128 },
+        "mainBalance": { "type": "number" },
+        "tradeProfitBalance": { "type": "number" },
+        "bonusClaimed": { "type": "boolean" },
+        "totalDeposited": { "type": "number" },
+        "totalWithdrawn": { "type": "number" },
+        "lastOpType": { "type": "string", "maxLength": 40 },
+        "lastOpRef": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "mainBalance", "tradeProfitBalance", "bonusClaimed"]
+    },
+    "UserMembership": {
+      "title": "UserMembership",
+      "description": "Per-user community membership status for fast real-time sync.",
+      "type": "object",
+      "properties": {
+        "communityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "approved", "kicked", "muted", "rejected"] },
+        "role": { "type": "string", "enum": ["member", "admin"] },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["communityId", "status", "role"]
+    },
+    "TransferRecord": {
+      "title": "TransferRecord",
+      "description": "Immutable paired P2P transfer verification record.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "fromUsername": { "type": "string", "maxLength": 48 },
+        "toUsername": { "type": "string", "maxLength": 48 },
+        "amount": { "type": "number" },
+        "note": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "toUid", "amount", "createdAt"]
+    },
+    "ReferralClaim": {
+      "title": "ReferralClaim",
+      "description": "One-time referral bonus claim document keyed by referred user UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "bonusAmount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "referrerUid", "bonusAmount", "createdAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authoritative admin role directory.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["admin", "owner"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Global platform configuration managed by site admins.",
+      "type": "object",
+      "properties": {
+        "minDeposit": { "type": "number" },
+        "maxDeposit": { "type": "number" },
+        "minWithdrawal": { "type": "number" },
+        "maxWithdrawal": { "type": "number" },
+        "withdrawalFee": { "type": "number" },
+        "gasFee": { "type": "number" },
+        "swapFeePct": { "type": "number" },
+        "minTradeAmount": { "type": "number" },
+        "maxTradeAmount": { "type": "number" },
+        "maxSignalProfitPct": { "type": "number" },
+        "maxSignalLossPct": { "type": "number" },
+        "minSignalResultPct": { "type": "number" },
+        "defaultSignalDurations": { "type": "array" },
+        "depositAddress": { "type": "string", "maxLength": 256 },
+        "depositNetwork": { "type": "string", "maxLength": 64 },
+        "startingBonus": { "type": "number" },
+        "referralBonus": { "type": "number" },
+        "maxProfitPct": { "type": "number" },
+        "maxLossPct": { "type": "number" },
+        "minResultPct": { "type": "number" },
+        "maintenanceMode": { "type": "boolean" }
+      }
+    },
+    "CoinConfig": {
+      "title": "CoinConfig",
+      "description": "Tradable asset configuration and optional admin price targets.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "symbol": { "type": "string", "maxLength": 24 },
+        "name": { "type": "string", "maxLength": 64 },
+        "category": { "type": "string", "enum": ["crypto", "forex", "metals", "custom"] },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "symbol", "name", "category", "active"]
+    },
+    "TransactionRecord": {
+      "title": "TransactionRecord",
+      "description": "Immutable ledger entry for balances and trades.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string" },
+        "amount": { "type": "number" },
+        "fee": { "type": "number" },
+        "balanceType": { "type": "string", "enum": ["main", "profit"] },
+        "status": { "type": "string", "enum": ["pending", "completed", "rejected"] },
+        "opRef": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "type", "amount", "status", "createdAt"]
+    },
+    "DepositRequest": {
+      "title": "DepositRequest",
+      "description": "User deposit request reviewed by admins.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "amount", "status", "createdAt"]
+    },
+    "WithdrawalRequest": {
+      "title": "WithdrawalRequest",
+      "description": "User withdrawal request with upfront balance hold.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "totalHold": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "amount", "totalHold", "status", "createdAt"]
+    },
+    "PositionRecord": {
+      "title": "PositionRecord",
+      "description": "Open, pending, or settled leveraged position.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "maxLength": 24 },
+        "side": { "type": "string", "enum": ["buy", "sell"] },
+        "status": { "type": "string", "enum": ["open", "pending_limit", "closed", "liquidated"] },
+        "lastSettledPnl": { "type": "number" },
+        "openedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "symbol", "side", "status", "openedAt"]
+    },
+    "TradeHistory": {
+      "title": "TradeHistory",
+      "description": "Settled trade record with realized PnL.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "maxLength": 24 },
+        "pnl": { "type": "number" },
+        "closedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "symbol", "pnl", "closedAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Real-time user or broadcast notification.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 500 },
+        "type": { "type": "string", "maxLength": 48 },
+        "communityId": { "type": "string", "maxLength": 128 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "title", "message", "read", "createdAt"]
+    },
+    "CommunityState": {
+      "title": "CommunityState",
+      "description": "Live state and ambient lease for a trading community room.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "locked": { "type": "boolean" },
+        "memberBase": { "type": "number" },
+        "onlineBase": { "type": "number" },
+        "botCount": { "type": "number" },
+        "activityLevel": { "type": "string", "enum": ["low", "medium", "high"] },
+        "leaseHolder": { "type": "string", "maxLength": 128 },
+        "leaseUntil": { "type": "number" },
+        "rules": { "type": "string", "maxLength": 2000 }
+      },
+      "required": ["id", "locked", "memberBase", "onlineBase"]
+    },
+    "CommunityMember": {
+      "title": "CommunityMember",
+      "description": "Membership record inside a community.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 48 },
+        "status": { "type": "string", "enum": ["approved", "pending", "kicked", "muted"] },
+        "role": { "type": "string", "enum": ["member", "admin"] },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "status", "role"]
+    },
+    "CommunityMessage": {
+      "title": "CommunityMessage",
+      "description": "Chat message, signal card, or image drop inside a community room.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorUsername": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "authorAvatar": { "type": "string", "maxLength": 120000 },
+        "isAdmin": { "type": "boolean" },
+        "isBot": { "type": "boolean" },
+        "text": { "type": "string", "maxLength": 1000 },
+        "imageData": { "type": "string", "maxLength": 350000 },
+        "visibleAt": { "type": "number" },
+        "cancelled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorUsername", "isAdmin", "isBot", "text", "visibleAt", "cancelled", "createdAt"]
+    },
+    "SignalCard": {
+      "title": "SignalCard",
+      "description": "Timed training-scenario trading signal posted to a community and Signals feed.",
+      "type": "object",
+      "properties": {
+        "communityId": { "type": "string", "maxLength": 128 },
+        "pair": { "type": "string", "maxLength": 24 },
+        "direction": { "type": "string", "enum": ["buy", "sell"] },
+        "entry": { "type": "number" },
+        "takeProfit": { "type": "number" },
+        "stopLoss": { "type": "number" },
+        "leverage": { "type": "number" },
+        "requiredUnits": { "type": "number" },
+        "requiredBalanceUsd": { "type": "number" },
+        "durationMinutes": { "type": "number" },
+        "scenarioOutcome": { "type": "string", "enum": ["profit", "loss"] },
+        "scenarioPct": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "closed"] },
+        "participantsCount": { "type": "number" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "communityId", "pair", "direction", "entry",
+        "requiredUnits", "requiredBalanceUsd", "durationMinutes",
+        "scenarioOutcome", "scenarioPct", "status", "expiresAt", "createdAt"
+      ]
+    },
+    "SignalParticipant": {
+      "title": "SignalParticipant",
+      "description": "Per-user single-entry record for a timed trading signal.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 48 },
+        "signalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "positionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "stakeUsd": { "type": "number" },
+        "side": { "type": "string", "enum": ["buy", "sell"] },
+        "entryPrice": { "type": "number" },
+        "settled": { "type": "boolean" },
+        "pnl": { "type": "number" },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "signalId", "positionId", "stakeUsd", "settled", "joinedAt"]
+    },
+    "KycRequest": {
+      "title": "KycRequest",
+      "description": "KYC submission linked to a community join request.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "communityId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "communityId", "status", "createdAt"]
+    },
+    "ScreenshotAsset": {
+      "title": "ScreenshotAsset",
+      "description": "Admin-managed screenshot pool for community drops.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 80 },
+        "coin": { "type": "string", "maxLength": 24 },
+        "imageData": { "type": "string", "maxLength": 450000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "imageData", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "User support ticket thread with admins.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "subject": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["open", "answered", "closed"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "subject", "status", "createdAt"]
+    },
+    "SupportMessage": {
+      "title": "SupportMessage",
+      "description": "Message inside a support ticket.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorUsername": { "type": "string", "maxLength": 48 },
+        "isAdmin": { "type": "boolean" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorUsername", "isAdmin", "text", "createdAt"]
+    },
+    "AdminFeedItem": {
+      "title": "AdminFeedItem",
+      "description": "Live activity event for the admin dashboard.",
+      "type": "object",
+      "properties": {
+        "category": { "type": "string", "maxLength": 32 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["category", "actorUid", "summary", "createdAt"]
+    },
+    "AuditLogItem": {
+      "title": "AuditLogItem",
+      "description": "Immutable admin action audit trail.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "action", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public trader profile document."
+    },
+    "/users/{uid}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserWallet" },
+      "description": "Private wallet balances and user PII."
+    },
+    "/users/{uid}/memberships/{communityId}": {
+      "schema": { "$ref": "#/entities/UserMembership" },
+      "description": "User membership state per community."
+    },
+    "/transfers/{transferId}": {
+      "schema": { "$ref": "#/entities/TransferRecord" },
+      "description": "Paired atomic peer-to-peer transfers."
+    },
+    "/referral_claims/{uid}": {
+      "schema": { "$ref": "#/entities/ReferralClaim" },
+      "description": "One-time referral credit claims."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Site admin and owner registry."
+    },
+    "/settings/{docId}": {
+      "schema": { "$ref": "#/entities/PlatformSettings" },
+      "description": "Platform financial limits and deposit wallet settings."
+    },
+    "/coins/{coinId}": {
+      "schema": { "$ref": "#/entities/CoinConfig" },
+      "description": "Tradable markets and admin-managed coins."
+    },
+    "/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/TransactionRecord" },
+      "description": "Financial transaction ledger."
+    },
+    "/deposits/{depositId}": {
+      "schema": { "$ref": "#/entities/DepositRequest" },
+      "description": "Deposit queue."
+    },
+    "/withdrawals/{withdrawalId}": {
+      "schema": { "$ref": "#/entities/WithdrawalRequest" },
+      "description": "Withdrawal queue."
+    },
+    "/positions/{posId}": {
+      "schema": { "$ref": "#/entities/PositionRecord" },
+      "description": "Active and pending trading positions."
+    },
+    "/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradeHistory" },
+      "description": "Closed trade history."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "User and broadcast notifications."
+    },
+    "/communities_state/{communityId}": {
+      "schema": { "$ref": "#/entities/CommunityState" },
+      "description": "Live room state for trading communities."
+    },
+    "/communities_state/{communityId}/members/{uid}": {
+      "schema": { "$ref": "#/entities/CommunityMember" },
+      "description": "Per-community member and room-admin roster."
+    },
+    "/communities_state/{communityId}/messages/{msgId}": {
+      "schema": { "$ref": "#/entities/CommunityMessage" },
+      "description": "Paginated community room messages."
+    },
+    "/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/SignalCard" },
+      "description": "Timed training-scenario trade signals across communities."
+    },
+    "/signals/{signalId}/participants/{uid}": {
+      "schema": { "$ref": "#/entities/SignalParticipant" },
+      "description": "Single-entry per-user participation record for each signal."
+    },
+    "/kyc_requests/{kycId}": {
+      "schema": { "$ref": "#/entities/KycRequest" },
+      "description": "KYC verification submissions."
+    },
+    "/screenshots/{shotId}": {
+      "schema": { "$ref": "#/entities/ScreenshotAsset" },
+      "description": "Admin-uploaded screenshot library."
+    },
+    "/support_tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "User support tickets."
+    },
+    "/support_tickets/{ticketId}/messages/{msgId}": {
+      "schema": { "$ref": "#/entities/SupportMessage" },
+      "description": "Support conversation messages."
+    },
+    "/admin_feed/{feedId}": {
+      "schema": { "$ref": "#/entities/AdminFeedItem" },
+      "description": "Live activity feed for admins."
+    },
+    "/audit_log/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogItem" },
+      "description": "Admin audit trail."
+    }
+  }
+}

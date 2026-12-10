@@ -1,0 +1,130 @@
+import React, { Suspense, lazy } from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { LogOut, ShieldAlert } from 'lucide-react';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { AppLayout, SignInScreen } from './components/Layout';
+import { SignalAutoSettler } from './components/SignalAutoSettler';
+import { SkeletonBox } from './components/Skeleton';
+import { ToastProvider } from './components/Toast';
+import { AuthProvider, useAuth } from './hooks/useAuth';
+import { MarketProvider } from './hooks/useMarketPrices';
+
+const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
+const MarketsPage = lazy(() => import('./pages/MarketsPage').then((m) => ({ default: m.MarketsPage })));
+const TradePage = lazy(() => import('./pages/TradePage').then((m) => ({ default: m.TradePage })));
+const PositionsPage = lazy(() => import('./pages/PositionsPage').then((m) => ({ default: m.PositionsPage })));
+const WalletPage = lazy(() => import('./pages/WalletPage').then((m) => ({ default: m.WalletPage })));
+const TransactionsPage = lazy(() => import('./pages/TransactionsPage').then((m) => ({ default: m.TransactionsPage })));
+const CommunitiesPage = lazy(() => import('./pages/CommunitiesPage').then((m) => ({ default: m.CommunitiesPage })));
+const CommunityRoomPage = lazy(() => import('./pages/CommunityRoomPage').then((m) => ({ default: m.CommunityRoomPage })));
+const SignalsPage = lazy(() => import('./pages/SignalsPage').then((m) => ({ default: m.SignalsPage })));
+const HowItWorksPage = lazy(() => import('./pages/HowItWorksPage').then((m) => ({ default: m.HowItWorksPage })));
+const KycPage = lazy(() => import('./pages/KycPage').then((m) => ({ default: m.KycPage })));
+const NotificationsPage = lazy(() => import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
+const LeaderboardPage = lazy(() => import('./pages/LeaderboardPage').then((m) => ({ default: m.LeaderboardPage })));
+const ReferralsPage = lazy(() => import('./pages/ReferralsPage').then((m) => ({ default: m.ReferralsPage })));
+const ProfilePage = lazy(() => import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage })));
+const SupportPage = lazy(() => import('./pages/SupportPage').then((m) => ({ default: m.SupportPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })));
+
+const PageLoader: React.FC = () => (
+  <div className="max-w-7xl mx-auto p-4 lg:p-6 space-y-4">
+    <SkeletonBox className="h-9 w-56 rounded-2xl" />
+    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <SkeletonBox className="h-28 rounded-3xl" />
+      <SkeletonBox className="h-28 rounded-3xl" />
+      <SkeletonBox className="h-28 rounded-3xl" />
+    </div>
+    <SkeletonBox className="h-64 rounded-3xl" />
+  </div>
+);
+
+const AppShell: React.FC = () => {
+  const { authReady, user, profile, logOut } = useAuth();
+
+  if (!authReady) {
+    return (
+      <div className="min-h-dvh bg-[#0B0B0F] p-6 max-w-4xl mx-auto space-y-5">
+        <SkeletonBox className="h-12 w-48 rounded-2xl" />
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <SkeletonBox className="h-28 rounded-3xl" />
+          <SkeletonBox className="h-28 rounded-3xl" />
+          <SkeletonBox className="h-28 rounded-3xl" />
+        </div>
+        <SkeletonBox className="h-72 rounded-3xl" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <SignInScreen />;
+  }
+
+  if (profile?.banned) {
+    return (
+      <div className="min-h-dvh bg-[#0B0B0F] text-[#F4F4F8] flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-3xl bg-[#14141B] border border-[#23232F] p-6 text-center space-y-4">
+          <ShieldAlert className="w-10 h-10 text-[#EF4444] mx-auto" />
+          <h1 className="text-xl font-bold">Account Restricted</h1>
+          <p className="text-sm text-zinc-400">
+            Access for @{profile.username} has been suspended by a site administrator.
+          </p>
+          <button
+            type="button"
+            onClick={() => void logOut()}
+            className="w-full min-h-[44px] rounded-2xl bg-[#1C1C26] text-sm font-semibold text-zinc-200 flex items-center justify-center gap-2"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <MarketProvider>
+      <SignalAutoSettler />
+      <AppLayout>
+        <Suspense fallback={<PageLoader />}>
+          <Routes>
+            <Route path="/" element={<HomePage />} />
+            <Route path="/markets" element={<MarketsPage />} />
+            <Route path="/trade" element={<TradePage />} />
+            <Route path="/positions" element={<PositionsPage />} />
+            <Route path="/wallet" element={<WalletPage />} />
+            <Route path="/transactions" element={<TransactionsPage />} />
+            <Route path="/communities" element={<CommunitiesPage />} />
+            <Route path="/communities/:communityId" element={<CommunityRoomPage />} />
+            <Route path="/signals" element={<SignalsPage />} />
+            <Route path="/how-it-works" element={<HowItWorksPage />} />
+            <Route path="/kyc" element={<KycPage />} />
+            <Route path="/leaderboard" element={<LeaderboardPage />} />
+            <Route path="/referrals" element={<ReferralsPage />} />
+            <Route path="/notifications" element={<NotificationsPage />} />
+            <Route path="/profile" element={<ProfilePage />} />
+            <Route path="/support" element={<SupportPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/admin" element={<AdminPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </AppLayout>
+    </MarketProvider>
+  );
+};
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <ToastProvider>
+        <AuthProvider>
+          <BrowserRouter>
+            <AppShell />
+          </BrowserRouter>
+        </AuthProvider>
+      </ToastProvider>
+    </ErrorBoundary>
+  );
+}

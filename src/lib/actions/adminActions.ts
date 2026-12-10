@@ -1,0 +1,905 @@
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { makeDefaultScreenshotDataUrl } from '../botContent';
+import { db } from '../firebase';
+import {
+  asActionError,
+  createNotification,
+  DEFAULT_COINS,
+  DEFAULT_PLATFORM_SETTINGS,
+  isOwnerEmail,
+  pushAdminFeed,
+  pushAuditLog,
+  requireAuthUser,
+  safeNum,
+  sanitizeId,
+  sanitizeText,
+} from './common';
+
+async function getAdminUsername(uid: string): Promise<string> {
+  const snap = await getDoc(doc(db, 'users', uid));
+  return String(snap.data()?.username || 'Admin');
+}
+
+export async function reviewDeposit(params: {
+  depositId: string;
+  decision: 'approved' | 'rejected';
+  adminNote?: string;
+}): Promise<{ decision: 'approved' | 'rejected' }> {
+  try {
+    const user = requireAuthUser();
+    const depositId = sanitizeId(params.depositId, 'deposit');
+    const decision = params.decision === 'approved' ? 'approved' : 'rejected';
+    const adminNote = sanitizeText(params.adminNote, 240, '');
+    const adminUsername = await getAdminUsername(user.uid);
+    const depRef = doc(db, 'deposits', depositId);
+
+    let targetUid = '';
+    let targetUsername = '';
+    let amount = 0;
+
+    await runTransaction(db, async (tx) => {
+      const depSnap = await tx.get(depRef);
+      if (!depSnap.exists()) throw new Error('Deposit request not found.');
+      const dep = depSnap.data();
+      if (dep.status !== 'pending') throw new Error(`Deposit was already ${dep.status}.`);
+
+      targetUid = String(dep.uid);
+      targetUsername = String(dep.username || 'Trader');
+      amount = Number(dep.amount || 0);
+
+      const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
+      const walletSnap = await tx.get(walletRef);
+
+      tx.update(depRef, {
+        status: decision,
+        adminNote,
+        reviewedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (decision === 'approved' && walletSnap.exists()) {
+        const curMain = Number(walletSnap.data().mainBalance || 0);
+        const curDep = Number(walletSnap.data().totalDeposited || 0);
+        tx.update(walletRef, {
+          mainBalance: Number((curMain + amount).toFixed(2)),
+          totalDeposited: Number((curDep + amount).toFixed(2)),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.set(doc(collection(db, 'transactions')), {
+        uid: targetUid,
+        username: targetUsername,
+        type: 'deposit',
+        amount,
+        balanceType: 'main',
+        status: decision === 'approved' ? 'completed' : 'rejected',
+        note:
+          decision === 'approved'
+            ? `Deposit approved (${dep.network})`
+            : `Deposit declined${adminNote ? `: ${adminNote}` : ''}`,
+        counterpartyUsername: '',
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    await Promise.all([
+      createNotification({
+        uid: targetUid,
+        title: decision === 'approved' ? 'Deposit Successful' : 'Deposit Declined',
+        message:
+          decision === 'approved'
+            ? `Your deposit of $${amount.toFixed(2)} has been reviewed and was successful.`
+            : `Your deposit of $${amount.toFixed(2)} was declined. ${adminNote || 'Contact support for details.'}`,
+        type: decision === 'approved' ? 'deposit_approved' : 'deposit_rejected',
+        link: '/wallet',
+      }),
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: `deposit_${decision}`,
+        targetId: depositId,
+        details: `${decision} $${amount.toFixed(2)} deposit for @${targetUsername}`,
+      }),
+      pushAdminFeed({
+        category: 'deposit',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `Admin @${adminUsername} ${decision} $${amount.toFixed(2)} deposit for @${targetUsername}`,
+      }),
+    ]);
+
+    return { decision };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function reviewWithdrawal(params: {
+  withdrawalId: string;
+  decision: 'approved' | 'rejected';
+  adminNote?: string;
+}): Promise<{ decision: 'approved' | 'rejected' }> {
+  try {
+    const user = requireAuthUser();
+    const withdrawalId = sanitizeId(params.withdrawalId, 'withdrawal');
+    const decision = params.decision === 'approved' ? 'approved' : 'rejected';
+    const adminNote = sanitizeText(params.adminNote, 240, '');
+    const adminUsername = await getAdminUsername(user.uid);
+    const wdRef = doc(db, 'withdrawals', withdrawalId);
+
+    let targetUid = '';
+    let targetUsername = '';
+    let amount = 0;
+    let totalHold = 0;
+
+    await runTransaction(db, async (tx) => {
+      const wdSnap = await tx.get(wdRef);
+      if (!wdSnap.exists()) throw new Error('Withdrawal request not found.');
+      const wd = wdSnap.data();
+      if (wd.status !== 'pending') throw new Error(`Withdrawal was already ${wd.status}.`);
+
+      targetUid = String(wd.uid);
+      targetUsername = String(wd.username || 'Trader');
+      amount = Number(wd.amount || 0);
+      totalHold = Number(wd.totalHold || amount + Number(wd.fee || 0));
+
+      const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
+      const walletSnap = await tx.get(walletRef);
+
+      tx.update(wdRef, {
+        status: decision,
+        adminNote,
+        reviewedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (walletSnap.exists()) {
+        if (decision === 'rejected') {
+          const curMain = Number(walletSnap.data().mainBalance || 0);
+          tx.update(walletRef, {
+            mainBalance: Number((curMain + totalHold).toFixed(2)),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const curWd = Number(walletSnap.data().totalWithdrawn || 0);
+          tx.update(walletRef, {
+            totalWithdrawn: Number((curWd + amount).toFixed(2)),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      tx.set(doc(collection(db, 'transactions')), {
+        uid: targetUid,
+        username: targetUsername,
+        type: 'withdrawal',
+        amount: decision === 'rejected' ? totalHold : amount,
+        balanceType: 'main',
+        status: decision === 'approved' ? 'completed' : 'rejected',
+        note:
+          decision === 'approved'
+            ? `Withdrawal of $${amount.toFixed(2)} sent`
+            : `Withdrawal rejected & $${totalHold.toFixed(2)} refunded${adminNote ? `: ${adminNote}` : ''}`,
+        counterpartyUsername: '',
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    await Promise.all([
+      createNotification({
+        uid: targetUid,
+        title: decision === 'approved' ? 'Withdrawal Processed' : 'Withdrawal Rejected & Refunded',
+        message:
+          decision === 'approved'
+            ? `Your withdrawal of $${amount.toFixed(2)} has been approved and sent.`
+            : `Your withdrawal of $${amount.toFixed(2)} was declined (${adminNote || 'see note'}). $${totalHold.toFixed(2)} was refunded to your Main Balance.`,
+        type: decision === 'approved' ? 'withdrawal_approved' : 'withdrawal_rejected',
+        link: '/wallet',
+      }),
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: `withdrawal_${decision}`,
+        targetId: withdrawalId,
+        details: `${decision} $${amount.toFixed(2)} withdrawal for @${targetUsername}`,
+      }),
+      pushAdminFeed({
+        category: 'withdrawal',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `Admin @${adminUsername} ${decision} $${amount.toFixed(2)} withdrawal for @${targetUsername}`,
+      }),
+    ]);
+
+    return { decision };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function adjustBalance(params: {
+  targetUid: string;
+  balanceType: 'main' | 'profit';
+  mode: 'set' | 'delta';
+  amount: number;
+  reason: string;
+}): Promise<{ nextBal: number }> {
+  try {
+    const user = requireAuthUser();
+    const targetUid = sanitizeId(params.targetUid, 'user');
+    const balanceField = params.balanceType === 'profit' ? 'tradeProfitBalance' : 'mainBalance';
+    const mode = params.mode === 'set' ? 'set' : 'delta';
+    const amount = safeNum(params.amount, -10000000, 10000000, 'amount');
+    const reason = sanitizeText(params.reason, 200);
+    if (reason.length < 3) throw new Error('A mandatory reason is required when adjusting balances.');
+
+    const adminUsername = await getAdminUsername(user.uid);
+    const targetUserRef = doc(db, 'users', targetUid);
+    const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
+    let targetUsername = 'Trader';
+    let nextBal = 0;
+
+    await runTransaction(db, async (tx) => {
+      const [uSnap, wSnap] = await Promise.all([tx.get(targetUserRef), tx.get(walletRef)]);
+      if (!uSnap.exists() || !wSnap.exists()) throw new Error('User wallet not found.');
+      targetUsername = String(uSnap.data().username || 'Trader');
+      const cur = Number(wSnap.data()[balanceField] || 0);
+      nextBal = mode === 'set' ? Number(amount.toFixed(2)) : Number((cur + amount).toFixed(2));
+      if (nextBal < 0) nextBal = 0;
+
+      tx.update(walletRef, {
+        [balanceField]: nextBal,
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(doc(collection(db, 'transactions')), {
+        uid: targetUid,
+        username: targetUsername,
+        type: 'admin_adjust',
+        amount: mode === 'set' ? nextBal : amount,
+        balanceType: params.balanceType === 'profit' ? 'profit' : 'main',
+        status: 'completed',
+        note: `Admin adjustment (${mode}): ${reason}`,
+        counterpartyUsername: adminUsername,
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    await Promise.all([
+      createNotification({
+        uid: targetUid,
+        title: 'Balance Updated',
+        message: `Your ${params.balanceType === 'profit' ? 'Trade Profit' : 'Main'} Balance was updated to $${nextBal.toFixed(2)}. Reason: ${reason}`,
+        type: 'admin_adjust',
+        link: '/wallet',
+      }),
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'adjust_balance',
+        targetId: targetUid,
+        details: `${balanceField} ${mode} ${amount} for @${targetUsername} — ${reason}`,
+      }),
+      pushAdminFeed({
+        category: 'admin',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} adjusted @${targetUsername}'s ${balanceField} (${reason})`,
+      }),
+    ]);
+
+    return { nextBal };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function updateUserStatus(params: {
+  targetUid: string;
+  subAction: 'freeze' | 'unfreeze' | 'ban' | 'unban' | 'set_role' | 'delete';
+  role?: 'admin' | 'user';
+}): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const targetUid = sanitizeId(params.targetUid, 'user');
+    const adminUsername = await getAdminUsername(user.uid);
+    const targetRef = doc(db, 'users', targetUid);
+    const targetSnap = await getDoc(targetRef);
+    if (!targetSnap.exists()) throw new Error('User not found.');
+    const target = targetSnap.data();
+    if (target.role === 'owner' && targetUid !== user.uid) {
+      throw new Error('Site Owner cannot be modified by another admin.');
+    }
+
+    if (params.subAction === 'freeze' || params.subAction === 'unfreeze') {
+      await updateDoc(targetRef, { frozen: params.subAction === 'freeze', updatedAt: serverTimestamp() });
+    } else if (params.subAction === 'ban' || params.subAction === 'unban') {
+      await updateDoc(targetRef, { banned: params.subAction === 'ban', updatedAt: serverTimestamp() });
+    } else if (params.subAction === 'set_role') {
+      const nextRole = params.role === 'admin' ? 'admin' : 'user';
+      await updateDoc(targetRef, { role: nextRole, updatedAt: serverTimestamp() });
+      if (nextRole === 'admin') {
+        await setDoc(doc(db, 'admins', targetUid), {
+          uid: targetUid,
+          email: '',
+          role: 'admin',
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        await deleteDoc(doc(db, 'admins', targetUid)).catch(() => {});
+        // Also strip any room-level community_admin assignments so the user returns cleanly to a normal user
+        const adminMembershipsSnap = await getDocs(
+          query(collection(db, 'users', targetUid, 'memberships'), where('role', '==', 'admin'))
+        );
+        if (!adminMembershipsSnap.empty) {
+          const batch = writeBatch(db);
+          for (const mDoc of adminMembershipsSnap.docs) {
+            const cid = mDoc.id;
+            batch.update(doc(db, 'users', targetUid, 'memberships', cid), {
+              role: 'member',
+              updatedAt: serverTimestamp(),
+            });
+            batch.update(doc(db, 'communities_state', cid, 'members', targetUid), {
+              role: 'member',
+            });
+          }
+          await batch.commit().catch(() => {});
+        }
+      }
+      await Promise.all([
+        createNotification({
+          uid: targetUid,
+          title: nextRole === 'admin' ? 'Site Admin Access Granted' : 'Admin Access Removed',
+          message:
+            nextRole === 'admin'
+              ? 'Your account has been granted Site Admin permissions.'
+              : 'Your account role has been updated to standard trader access.',
+          type: 'role_update',
+          link: '/',
+        }),
+        pushAdminFeed({
+          category: 'admin',
+          actorUid: user.uid,
+          actorUsername: adminUsername,
+          summary: `@${adminUsername} updated @${target.username} role to ${nextRole}`,
+        }),
+      ]);
+    } else if (params.subAction === 'delete') {
+      await deleteDoc(doc(db, 'users', targetUid, 'private', 'wallet')).catch(() => {});
+      await deleteDoc(targetRef);
+      await deleteDoc(doc(db, 'admins', targetUid)).catch(() => {});
+    }
+
+    await pushAuditLog({
+      adminUid: user.uid,
+      adminUsername,
+      action: `user_${params.subAction}`,
+      targetId: targetUid,
+      details: `${params.subAction}${params.role ? ` (${params.role})` : ''} on @${target.username}`,
+    });
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function forceClosePosition(params: {
+  positionId: string;
+  exitPrice: number;
+}): Promise<{ pnl: number }> {
+  try {
+    const user = requireAuthUser();
+    const posId = sanitizeId(params.positionId, 'position');
+    const exitPrice = safeNum(params.exitPrice, 0.000001, 10000000, 'exit price');
+    const adminUsername = await getAdminUsername(user.uid);
+    const posRef = doc(db, 'positions', posId);
+
+    let targetUid = '';
+    let symbol = '';
+    let pnl = 0;
+
+    await runTransaction(db, async (tx) => {
+      const pSnap = await tx.get(posRef);
+      if (!pSnap.exists() || pSnap.data().status !== 'open') {
+        throw new Error('Open position not found.');
+      }
+      const p = pSnap.data();
+      targetUid = String(p.uid);
+      symbol = String(p.symbol);
+      const entry = Number(p.entryPrice);
+      const sizeUsd = Number(p.sizeUsd);
+      const margin = Number(p.marginUsed);
+      const pct = p.side === 'buy' ? (exitPrice - entry) / entry : (entry - exitPrice) / entry;
+      pnl = Number(Math.max(-margin, sizeUsd * pct).toFixed(2));
+
+      const uRef = doc(db, 'users', targetUid);
+      const wRef = doc(db, 'users', targetUid, 'private', 'wallet');
+      const [uSnap, wSnap] = await Promise.all([tx.get(uRef), tx.get(wRef)]);
+
+      if (wSnap.exists()) {
+        const payoutToProfit = Number(Math.max(0, margin + pnl).toFixed(2));
+        tx.update(wRef, {
+          mainBalance: Number(Math.max(0, Number(wSnap.data().mainBalance || 0)).toFixed(2)),
+          tradeProfitBalance: Number(
+            Math.max(0, Number(wSnap.data().tradeProfitBalance || 0) + payoutToProfit).toFixed(2)
+          ),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (uSnap.exists()) {
+        const prev = (uSnap.data().stats || {}) as Record<string, number>;
+        tx.update(uRef, {
+          stats: {
+            totalTrades: Number(prev.totalTrades || 0) + 1,
+            winningTrades: Number(prev.winningTrades || 0) + (pnl > 0 ? 1 : 0),
+            totalProfit: Number((Number(prev.totalProfit || 0) + pnl).toFixed(2)),
+            bestTrade: Math.max(Number(prev.bestTrade || 0), pnl),
+          },
+          updatedAt: serverTimestamp(),
+        });
+      }
+      tx.update(posRef, {
+        status: 'closed',
+        closePrice: exitPrice,
+        realizedPnl: pnl,
+        lastSettledPnl: pnl,
+        closedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(doc(collection(db, 'trades')), {
+        uid: targetUid,
+        username: p.username,
+        coinId: p.coinId,
+        symbol,
+        side: p.side,
+        sizeUsd,
+        leverage: p.leverage,
+        entryPrice: entry,
+        exitPrice,
+        pnl,
+        fee: p.fee,
+        closeReason: 'admin_force',
+        signalId: p.signalId || '',
+        openedAt: p.openedAt,
+        closedAt: serverTimestamp(),
+      });
+    });
+
+    await Promise.all([
+      createNotification({
+        uid: targetUid,
+        title: 'Position Settled by Admin',
+        message: `Your ${symbol} position was closed at $${exitPrice} (${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}).`,
+        type: 'trade_close',
+        link: '/positions',
+      }),
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'force_close_position',
+        targetId: posId,
+        details: `Force closed ${symbol} at $${exitPrice} (PnL $${pnl})`,
+      }),
+    ]);
+
+    return { pnl };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function manageCommunity(params: {
+  op: 'upsert' | 'delete';
+  communityId: string;
+  name?: string;
+  category?: string;
+  coin?: string;
+  badgeColor?: string;
+  description?: string;
+  botCount?: number;
+  activityLevel?: string;
+  rules?: string;
+  memberBase?: number;
+  onlineBase?: number;
+  locked?: boolean;
+  custom?: boolean;
+}): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const adminUsername = await getAdminUsername(user.uid);
+    const roomRef = doc(db, 'communities_state', communityId);
+
+    if (params.op === 'delete') {
+      await deleteDoc(roomRef);
+      await pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'delete_community',
+        targetId: communityId,
+        details: `Deleted community ${communityId}`,
+      });
+      return;
+    }
+
+    const payload: Record<string, unknown> = {
+      id: communityId,
+      name: sanitizeText(params.name, 80, communityId),
+      category: sanitizeText(params.category, 32, 'Majors'),
+      coin: sanitizeText(params.coin, 24, 'BTC').toUpperCase(),
+      badgeColor: sanitizeText(params.badgeColor, 20, '#AB9FF2'),
+      description: sanitizeText(params.description, 240, ''),
+      botCount: Math.min(200, Math.max(0, Number(params.botCount ?? 25))),
+      activityLevel: ['low', 'medium', 'high'].includes(String(params.activityLevel))
+        ? String(params.activityLevel)
+        : 'medium',
+      rules: sanitizeText(params.rules, 2000, 'Follow room guidelines.'),
+      custom: Boolean(params.custom ?? true),
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof params.memberBase === 'number') payload.memberBase = params.memberBase;
+    if (typeof params.onlineBase === 'number') payload.onlineBase = params.onlineBase;
+    if (typeof params.locked === 'boolean') payload.locked = params.locked;
+
+    const existingSnap = await getDoc(roomRef);
+    if (!existingSnap.exists()) {
+      payload.locked = Boolean(params.locked ?? false);
+      payload.memberBase = Number(params.memberBase ?? 150);
+      payload.onlineBase = Number(params.onlineBase ?? 98);
+      payload.leaseHolder = '';
+      payload.leaseUntil = 0;
+      payload.createdAt = serverTimestamp();
+    }
+    await setDoc(roomRef, payload, { merge: true });
+
+    await pushAuditLog({
+      adminUid: user.uid,
+      adminUsername,
+      action: 'upsert_community',
+      targetId: communityId,
+      details: `Updated community ${String(payload.name)}`,
+    });
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function manageCoin(params: {
+  op: 'upsert' | 'delete';
+  coinId: string;
+  symbol?: string;
+  name?: string;
+  category?: string;
+  decimals?: number;
+  spreadBps?: number;
+  maxLeverage?: number;
+  basePrice?: number;
+  customPrice?: number | null;
+  priceTarget?: number | null;
+  targetAtMs?: number | null;
+  change24h?: number;
+  high24h?: number;
+  low24h?: number;
+  volume24h?: number;
+  active?: boolean;
+  badgeColor?: string;
+}): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const coinId = sanitizeId(params.coinId, 'coin').toUpperCase();
+    const coinRef = doc(db, 'coins', coinId);
+
+    if (params.op === 'delete') {
+      await deleteDoc(coinRef);
+      return;
+    }
+
+    const adminUsername = await getAdminUsername(user.uid);
+    const coinData = {
+      id: coinId,
+      symbol: sanitizeText(params.symbol, 24, `${coinId}/USDT`).toUpperCase(),
+      name: sanitizeText(params.name, 64, coinId),
+      category: ['crypto', 'forex', 'metals', 'custom'].includes(String(params.category))
+        ? String(params.category)
+        : 'custom',
+      decimals: Math.min(8, Math.max(0, Number(params.decimals ?? 2))),
+      spreadBps: Math.min(500, Math.max(0, Number(params.spreadBps ?? 5))),
+      maxLeverage: Math.min(200, Math.max(1, Number(params.maxLeverage ?? 50))),
+      basePrice: safeNum(params.basePrice, 0.000001, 10000000, 'base price'),
+      customPrice: params.customPrice ? safeNum(params.customPrice, 0.000001, 10000000, 'custom price') : null,
+      priceTarget: params.priceTarget ? safeNum(params.priceTarget, 0.000001, 10000000, 'price target') : null,
+      targetAtMs: params.targetAtMs ? Number(params.targetAtMs) : null,
+      change24h: Number(params.change24h ?? 0),
+      high24h: Number(params.high24h ?? params.basePrice ?? 1),
+      low24h: Number(params.low24h ?? params.basePrice ?? 1),
+      volume24h: Number(params.volume24h ?? 10000000),
+      active: params.active !== false,
+      badgeColor: sanitizeText(params.badgeColor, 20, '#AB9FF2'),
+      updatedAt: serverTimestamp(),
+    };
+
+    await setDoc(coinRef, coinData, { merge: true });
+    await pushAuditLog({
+      adminUid: user.uid,
+      adminUsername,
+      action: 'upsert_coin',
+      targetId: coinId,
+      details: `Saved ${coinData.symbol} (${coinData.category})`,
+    });
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function manageScreenshot(params: {
+  op: 'upload' | 'delete';
+  shotId?: string;
+  title?: string;
+  coin?: string;
+  imageData?: string;
+}): Promise<{ id?: string }> {
+  try {
+    const user = requireAuthUser();
+    if (params.op === 'delete') {
+      const shotId = sanitizeId(params.shotId, 'screenshot');
+      await deleteDoc(doc(db, 'screenshots', shotId));
+      return {};
+    }
+
+    const title = sanitizeText(params.title, 80, 'Trade PnL');
+    const coin = sanitizeText(params.coin, 24, 'BTC').toUpperCase();
+    const imageData = typeof params.imageData === 'string' ? params.imageData : '';
+    if (!imageData.startsWith('data:image/') || imageData.length > 420000) {
+      throw new Error('Upload a valid compressed image under 400KB.');
+    }
+    const ref = await addDoc(collection(db, 'screenshots'), {
+      title,
+      coin,
+      imageData,
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+    });
+    return { id: ref.id };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function updatePlatformSettings(params: {
+  minDeposit: number;
+  maxDeposit: number;
+  minWithdrawal: number;
+  maxWithdrawal: number;
+  maxProfitPct?: number;
+  maxLossPct?: number;
+  minResultPct?: number;
+  minTradeAmount?: number;
+  maxTradeAmount?: number;
+  maxSignalProfitPct?: number;
+  maxSignalLossPct?: number;
+  minSignalResultPct?: number;
+  withdrawalFee: number;
+  gasFee: number;
+  swapFeePct: number;
+  defaultSignalDurations: number[];
+  depositAddress: string;
+  depositNetwork: string;
+  startingBonus: number;
+  referralBonus: number;
+  maintenanceMode: boolean;
+}): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const [adminDocSnap, userDocSnap] = await Promise.all([
+      getDoc(doc(db, 'admins', user.uid)),
+      getDoc(doc(db, 'users', user.uid)),
+    ]);
+    const role = String(userDocSnap.data()?.role || 'user');
+    const isSiteAdmin =
+      isOwnerEmail(user.email) || adminDocSnap.exists() || role === 'admin' || role === 'owner';
+    if (!isSiteAdmin) {
+      throw new Error('Only site administrators can edit platform settings.');
+    }
+    const adminUsername = String(userDocSnap.data()?.username || 'Admin');
+    const cleanedDurations = Array.isArray(params.defaultSignalDurations)
+      ? Array.from(
+          new Set(
+            params.defaultSignalDurations
+              .map((d) => Math.round(Number(d)))
+              .filter((d) => Number.isFinite(d) && d >= 1 && d <= 1440)
+          )
+        ).sort((a, b) => a - b)
+      : [5, 15, 30, 60];
+
+    const maxProfitPct = safeNum(
+      params.maxSignalProfitPct ?? params.maxProfitPct ?? DEFAULT_PLATFORM_SETTINGS.maxProfitPct,
+      0.01,
+      1000000,
+      'maximum profit % per signal'
+    );
+    const maxLossPct = safeNum(
+      params.maxSignalLossPct ?? params.maxLossPct ?? DEFAULT_PLATFORM_SETTINGS.maxLossPct,
+      1,
+      100,
+      'maximum loss % per signal'
+    );
+    const minResultCap = Math.min(maxProfitPct, maxLossPct);
+    const minResultPct = safeNum(
+      params.minSignalResultPct ?? params.minResultPct ?? DEFAULT_PLATFORM_SETTINGS.minResultPct,
+      0.01,
+      minResultCap,
+      'minimum result %'
+    );
+    const minTradeAmount = safeNum(
+      params.minTradeAmount ?? DEFAULT_PLATFORM_SETTINGS.minTradeAmount,
+      0.01,
+      10000000,
+      'minimum trade amount'
+    );
+    const maxTradeAmount = safeNum(
+      params.maxTradeAmount ?? DEFAULT_PLATFORM_SETTINGS.maxTradeAmount,
+      minTradeAmount,
+      100000000,
+      'maximum trade amount'
+    );
+
+    const nextSettings = {
+      minDeposit: safeNum(params.minDeposit, 1, 100000, 'min deposit'),
+      maxDeposit: safeNum(params.maxDeposit, 10, 10000000, 'max deposit'),
+      minWithdrawal: safeNum(params.minWithdrawal, 1, 100000, 'min withdrawal'),
+      maxWithdrawal: safeNum(params.maxWithdrawal, 10, 10000000, 'max withdrawal'),
+      maxProfitPct,
+      maxLossPct,
+      minResultPct,
+      minTradeAmount,
+      maxTradeAmount,
+      maxSignalProfitPct: maxProfitPct,
+      maxSignalLossPct: maxLossPct,
+      minSignalResultPct: minResultPct,
+      withdrawalFee: safeNum(params.withdrawalFee, 0, 5000, 'withdrawal fee'),
+      gasFee: safeNum(params.gasFee, 0, 5000, 'gas fee'),
+      swapFeePct: safeNum(params.swapFeePct, 0, 50, 'swap fee %'),
+      defaultSignalDurations: cleanedDurations.length > 0 ? cleanedDurations : [5, 15, 30, 60],
+      depositAddress: sanitizeText(params.depositAddress, 256, DEFAULT_PLATFORM_SETTINGS.depositAddress),
+      depositNetwork: sanitizeText(params.depositNetwork, 64, DEFAULT_PLATFORM_SETTINGS.depositNetwork),
+      startingBonus: safeNum(params.startingBonus, 0, 10000, 'starting bonus'),
+      referralBonus: safeNum(params.referralBonus, 0, 5000, 'referral bonus'),
+      maintenanceMode: Boolean(params.maintenanceMode),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(doc(db, 'settings', 'platform'), nextSettings, { merge: true });
+    await pushAuditLog({
+      adminUid: user.uid,
+      adminUsername,
+      action: 'update_settings',
+      targetId: 'platform',
+      details: `Updated platform settings (result ${minResultPct}%..+${maxProfitPct}%/-${maxLossPct}%)`,
+    });
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function adminCloseSignal(signalIdRaw: string): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const signalId = sanitizeId(signalIdRaw, 'signal');
+    const adminUsername = await getAdminUsername(user.uid);
+    const sigRef = doc(db, 'signals', signalId);
+    const snap = await getDoc(sigRef);
+    if (!snap.exists()) throw new Error('Signal not found.');
+    const sig = snap.data();
+    await updateDoc(sigRef, {
+      status: 'closed',
+      active: false,
+      closedAt: serverTimestamp(),
+    });
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'close_signal',
+        targetId: signalId,
+        details: `Closed ${String(sig.pair || signalId)} signal`,
+      }),
+      pushAdminFeed({
+        category: 'signal',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} closed ${String(sig.pair || '')} signal`,
+      }),
+    ]);
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function sendBroadcast(params: {
+  targetUid?: string;
+  title: string;
+  message: string;
+}): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const targetUid = sanitizeText(params.targetUid, 128, 'ALL');
+    const title = sanitizeText(params.title, 120);
+    const message = sanitizeText(params.message, 500);
+    if (!title || !message) {
+      throw new Error('Broadcast title and message are required.');
+    }
+    const adminUsername = await getAdminUsername(user.uid);
+    await createNotification({
+      uid: targetUid || 'ALL',
+      title,
+      message,
+      type: 'broadcast',
+      link: '/notifications',
+    });
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'broadcast',
+        targetId: targetUid || 'ALL',
+        details: `${title}: ${message}`,
+      }),
+      pushAdminFeed({
+        category: 'broadcast',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} sent broadcast "${title}"`,
+      }),
+    ]);
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function seedDefaults(): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const batch = writeBatch(db);
+    const settingsRef = doc(db, 'settings', 'platform');
+    const sSnap = await getDoc(settingsRef);
+    if (!sSnap.exists()) {
+      batch.set(settingsRef, { ...DEFAULT_PLATFORM_SETTINGS, updatedAt: serverTimestamp() });
+    }
+    for (const c of DEFAULT_COINS) {
+      batch.set(doc(db, 'coins', c.id), { ...c, updatedAt: serverTimestamp() }, { merge: true });
+    }
+    const shotsCheck = await getDocs(query(collection(db, 'screenshots'), limit(1)));
+    if (shotsCheck.empty) {
+      const defaults = [
+        { title: 'BTC Breakout Long', coin: 'BTC', pnl: '+48.6%' },
+        { title: 'SOL Momentum Scalp', coin: 'SOL', pnl: '+74.2%' },
+        { title: 'ETH Rotation Fill', coin: 'ETH', pnl: '+31.9%' },
+      ];
+      for (const item of defaults) {
+        batch.set(doc(collection(db, 'screenshots')), {
+          title: item.title,
+          coin: item.coin,
+          imageData: makeDefaultScreenshotDataUrl(item.title, item.coin, item.pnl),
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+    await batch.commit();
+  } catch (err) {
+    throw asActionError(err);
+  }
+}

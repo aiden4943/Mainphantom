@@ -1,0 +1,372 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  CandlestickSeries,
+  ColorType,
+  CrosshairMode,
+  HistogramSeries,
+  LineSeries,
+  createChart,
+  type IChartApi,
+  type ISeriesApi,
+  type UTCTimestamp,
+} from 'lightweight-charts';
+import { fetchHistoricalCandles, timeframeToSeconds, type CandlePoint } from '../lib/markets';
+import type { ActiveScenarioConfig } from '../lib/signalScenario';
+import type { CoinConfig } from '../types';
+
+const TIMEFRAMES = ['1m', '5m', '15m', '1h', '4h', '1D'] as const;
+
+export const CandlestickChart: React.FC<{
+  coin: CoinConfig;
+  livePrice: number;
+  height?: number;
+  activeScenario?: ActiveScenarioConfig | null;
+}> = ({ coin, livePrice, height = 340, activeScenario = null }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const maSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const candlesRef = useRef<CandlePoint[]>([]);
+  const activeChartIdRef = useRef(0);
+
+  const [timeframe, setTimeframe] = useState<string>('15m');
+  const [showVolume, setShowVolume] = useState(true);
+  const [showMA, setShowMA] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [hoverInfo, setHoverInfo] = useState<{ o: number; h: number; l: number; c: number } | null>(null);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    let disposed = false;
+    activeChartIdRef.current += 1;
+    const initialWidth = el.clientWidth > 0 ? el.clientWidth : 320;
+
+    const chart = createChart(el, {
+      width: initialWidth,
+      height,
+      layout: {
+        background: { type: ColorType.Solid, color: '#0E0E14' },
+        textColor: '#9CA3AF',
+        fontFamily: 'JetBrains Mono, monospace',
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: '#1A1A26' },
+        horzLines: { color: '#1A1A26' },
+      },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: { color: '#AB9FF2', width: 1, labelBackgroundColor: '#AB9FF2' },
+        horzLine: { color: '#AB9FF2', width: 1, labelBackgroundColor: '#AB9FF2' },
+      },
+      rightPriceScale: {
+        borderColor: '#23232F',
+        scaleMargins: { top: 0.12, bottom: 0.2 },
+      },
+      timeScale: {
+        borderColor: '#23232F',
+        timeVisible: true,
+        secondsVisible: timeframe === '1m',
+      },
+      localization: {
+        priceFormatter: (p: number) => p.toFixed(coin.decimals),
+      },
+    });
+
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: '#22C55E',
+      downColor: '#EF4444',
+      borderUpColor: '#22C55E',
+      borderDownColor: '#EF4444',
+      wickUpColor: '#22C55E',
+      wickDownColor: '#EF4444',
+      priceLineVisible: true,
+      priceLineColor: '#AB9FF2',
+      lastValueVisible: true,
+    });
+
+    const volumeSeries = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: '',
+    });
+    volumeSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.8, bottom: 0 },
+    });
+
+    const maSeries = chart.addSeries(LineSeries, {
+      color: '#AB9FF2',
+      lineWidth: 2,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+
+    chart.subscribeCrosshairMove((param) => {
+      if (disposed) return;
+      if (!param.time) {
+        setHoverInfo(null);
+        return;
+      }
+      const d = param.seriesData.get(candleSeries) as
+        | { open: number; high: number; low: number; close: number }
+        | undefined;
+      if (d) {
+        setHoverInfo({ o: d.open, h: d.high, l: d.low, c: d.close });
+      }
+    });
+
+    chartRef.current = chart;
+    candleSeriesRef.current = candleSeries;
+    volumeSeriesRef.current = volumeSeries;
+    maSeriesRef.current = maSeries;
+
+    const handleResize = () => {
+      if (disposed || chartRef.current !== chart || !containerRef.current) return;
+      const w = Math.floor(containerRef.current.clientWidth);
+      if (w > 0) {
+        try {
+          chart.applyOptions({ width: w });
+        } catch {
+          // ignore resize on disposed chart
+        }
+      }
+    };
+    const ro = new ResizeObserver(handleResize);
+    ro.observe(el);
+
+    return () => {
+      disposed = true;
+      activeChartIdRef.current += 1;
+      ro.disconnect();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+      volumeSeriesRef.current = null;
+      maSeriesRef.current = null;
+      try {
+        chart.remove();
+      } catch {
+        // ignore already disposed
+      }
+    };
+  }, [coin.id, coin.decimals, height, timeframe]);
+
+  // Load historical candles when coin or timeframe changes
+  useEffect(() => {
+    let active = true;
+    const startChartId = activeChartIdRef.current;
+    setLoading(true);
+    void fetchHistoricalCandles(coin, timeframe, livePrice || coin.basePrice).then((bars) => {
+      if (
+        !active ||
+        startChartId !== activeChartIdRef.current ||
+        !chartRef.current ||
+        !candleSeriesRef.current ||
+        !volumeSeriesRef.current ||
+        !maSeriesRef.current
+      ) {
+        return;
+      }
+      candlesRef.current = bars;
+
+      try {
+        candleSeriesRef.current.setData(
+          bars.map((b) => ({
+            time: b.time as UTCTimestamp,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+          }))
+        );
+
+        volumeSeriesRef.current.setData(
+          showVolume
+            ? bars.map((b) => ({
+                time: b.time as UTCTimestamp,
+                value: b.volume,
+                color: b.close >= b.open ? 'rgba(34, 197, 94, 0.25)' : 'rgba(239, 68, 68, 0.25)',
+              }))
+            : []
+        );
+
+        if (showMA && bars.length >= 20) {
+          const maData = bars.slice(19).map((_, idx) => {
+            const slice = bars.slice(idx, idx + 20);
+            const avg = slice.reduce((acc, cur) => acc + cur.close, 0) / 20;
+            return { time: bars[idx + 19].time as UTCTimestamp, value: avg };
+          });
+          maSeriesRef.current.setData(maData);
+        } else {
+          maSeriesRef.current.setData([]);
+        }
+
+        if (activeScenario && activeScenario.entryPrice > 0) {
+          candleSeriesRef.current.createPriceLine({
+            price: activeScenario.entryPrice,
+            color: '#AB9FF2',
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: 'Scenario Entry',
+          });
+        }
+
+        chartRef.current.timeScale().fitContent();
+      } catch {
+        // ignore if chart disposed concurrently
+      }
+      if (active) setLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+    // Intentionally omit livePrice from deps so history doesn't refetch on every tick
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [coin.id, timeframe, coin.customPrice, coin.priceTarget, activeScenario?.signalId]);
+
+  // Toggle volume & MA without refetching candles
+  useEffect(() => {
+    const bars = candlesRef.current;
+    if (!chartRef.current || !volumeSeriesRef.current || !maSeriesRef.current || bars.length === 0) return;
+
+    try {
+      volumeSeriesRef.current.setData(
+        showVolume
+          ? bars.map((b) => ({
+              time: b.time as UTCTimestamp,
+              value: b.volume,
+              color: b.close >= b.open ? 'rgba(34, 197, 94, 0.25)' : 'rgba(239, 68, 68, 0.25)',
+            }))
+          : []
+      );
+
+      if (showMA && bars.length >= 20) {
+        const maData = bars.slice(19).map((_, idx) => {
+          const slice = bars.slice(idx, idx + 20);
+          const avg = slice.reduce((acc, cur) => acc + cur.close, 0) / 20;
+          return { time: bars[idx + 19].time as UTCTimestamp, value: avg };
+        });
+        maSeriesRef.current.setData(maData);
+      } else {
+        maSeriesRef.current.setData([]);
+      }
+    } catch {
+      // ignore if series disposed
+    }
+  }, [showVolume, showMA]);
+
+  // Update active live candle on every price tick so chart matches order ticket price
+  useEffect(() => {
+    if (!chartRef.current || !candleSeriesRef.current || !livePrice || candlesRef.current.length === 0) return;
+    const step = timeframeToSeconds(timeframe === '1D' ? '1d' : timeframe);
+    const bucket = Math.floor(Date.now() / 1000 / step) * step;
+    const bars = candlesRef.current;
+    const last = bars[bars.length - 1];
+
+    try {
+      if (bucket > last.time) {
+        const nextBar: CandlePoint = {
+          time: bucket,
+          open: last.close,
+          high: Math.max(last.close, livePrice),
+          low: Math.min(last.close, livePrice),
+          close: livePrice,
+          volume: 100,
+        };
+        bars.push(nextBar);
+        candleSeriesRef.current.update({
+          time: nextBar.time as UTCTimestamp,
+          open: nextBar.open,
+          high: nextBar.high,
+          low: nextBar.low,
+          close: nextBar.close,
+        });
+      } else {
+        last.close = livePrice;
+        last.high = Math.max(last.high, livePrice);
+        last.low = Math.min(last.low, livePrice);
+        candleSeriesRef.current.update({
+          time: last.time as UTCTimestamp,
+          open: last.open,
+          high: last.high,
+          low: last.low,
+          close: last.close,
+        });
+      }
+    } catch {
+      // ignore if series disposed during unmount
+    }
+  }, [livePrice, timeframe]);
+
+  const latestBar = candlesRef.current[candlesRef.current.length - 1];
+  const displayBar = hoverInfo || (latestBar ? { o: latestBar.open, h: latestBar.high, l: latestBar.low, c: livePrice || latestBar.close } : null);
+
+  return (
+    <div className="rounded-2xl bg-[#0E0E14] border border-[#23232F] overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 border-b border-[#23232F]">
+        <div className="flex items-center gap-1 scroll-x-fade">
+          {TIMEFRAMES.map((tf) => (
+            <button
+              key={tf}
+              type="button"
+              onClick={() => setTimeframe(tf)}
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                timeframe === tf
+                  ? 'bg-[#AB9FF2] text-[#0B0B0F] font-semibold'
+                  : 'text-zinc-400 hover:text-white hover:bg-[#1C1C26]'
+              }`}
+            >
+              {tf}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {activeScenario && (
+            <span className="px-2 py-0.5 rounded-lg bg-[#AB9FF2]/15 border border-[#AB9FF2]/30 text-[10px] font-semibold text-[#AB9FF2] whitespace-nowrap">
+              Live signal
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowMA((v) => !v)}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              showMA ? 'bg-[#AB9FF2]/20 text-[#AB9FF2] border border-[#AB9FF2]/40' : 'text-zinc-400 bg-[#1C1C26]'
+            }`}
+          >
+            MA20
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowVolume((v) => !v)}
+            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              showVolume ? 'bg-[#22C55E]/20 text-[#22C55E] border border-[#22C55E]/40' : 'text-zinc-400 bg-[#1C1C26]'
+            }`}
+          >
+            Vol
+          </button>
+        </div>
+      </div>
+
+      {displayBar && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 text-[11px] font-mono-tabular text-zinc-400 border-b border-[#1A1A26]">
+          <span>O {displayBar.o.toFixed(coin.decimals)}</span>
+          <span>H {displayBar.h.toFixed(coin.decimals)}</span>
+          <span>L {displayBar.l.toFixed(coin.decimals)}</span>
+          <span className="text-white font-semibold">C {displayBar.c.toFixed(coin.decimals)}</span>
+        </div>
+      )}
+
+      <div className="relative w-full" style={{ height }}>
+        <div ref={containerRef} className="w-full h-full" />
+        {loading && (
+          <div className="absolute inset-0 flex items-center justify-center bg-[#0E0E14]/80">
+            <div className="h-6 w-6 rounded-full border-2 border-[#AB9FF2] border-t-transparent animate-spin" />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

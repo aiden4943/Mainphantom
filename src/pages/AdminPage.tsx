@@ -1,0 +1,1981 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  ArrowLeft,
+  Check,
+  Clock,
+  Coins,
+  Database,
+  FileCheck2,
+  HelpCircle,
+  ImagePlus,
+  LayoutDashboard,
+  Megaphone,
+  MessageSquare,
+  Radio,
+  Send,
+  Settings,
+  ShieldAlert,
+  Trash2,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
+import { Link } from 'react-router-dom';
+import { AdminRoomsManager } from '../components/admin/AdminRoomsManager';
+import { AdminUsersPanel } from '../components/admin/AdminUsersPanel';
+import { useToast } from '../components/Toast';
+import { useAuth } from '../hooks/useAuth';
+import { useMarketPrices } from '../hooks/useMarketPrices';
+import {
+  adminCloseSignal,
+  forceClosePosition,
+  manageCoin,
+  manageScreenshot,
+  reviewDeposit,
+  reviewWithdrawal,
+  seedDefaults,
+  sendBroadcast,
+  updatePlatformSettings,
+} from '../lib/actions/adminActions';
+import { closeTicket, replyTicket, reviewKyc } from '../lib/actions/kycSupportActions';
+import { db } from '../lib/firebase';
+import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { formatDateTime, formatPrice, formatSignedUsd, formatUsd } from '../lib/format';
+import { compressImageFile } from '../lib/imageCompress';
+import {
+  formatCountdown,
+  getSignalExpiresAtMs,
+  isSignalExpired,
+} from '../lib/signalScenario';
+import type {
+  CommunityState,
+  DepositRequest,
+  KycRequest,
+  PlatformSettings,
+  PositionRecord,
+  SignalData,
+  SignalParticipant,
+  SupportTicket,
+  TradeRecord,
+  UserProfile,
+  WithdrawalRequest,
+} from '../types';
+
+type AdminTab =
+  | 'overview'
+  | 'users'
+  | 'deposits'
+  | 'withdrawals'
+  | 'kyc'
+  | 'communities'
+  | 'signals'
+  | 'screenshots'
+  | 'coins'
+  | 'positions'
+  | 'support'
+  | 'settings'
+  | 'audit';
+
+interface AdminFeedItem {
+  id: string;
+  category: string;
+  actorUid: string;
+  actorUsername: string;
+  summary: string;
+  createdAt?: unknown;
+}
+
+interface AuditLogItem {
+  id: string;
+  adminUid: string;
+  adminUsername: string;
+  action: string;
+  targetId: string;
+  details: string;
+  createdAt?: unknown;
+}
+
+interface ScreenshotItem {
+  id: string;
+  title: string;
+  coin: string;
+  imageData: string;
+  createdAt?: unknown;
+}
+
+interface SupportMsg {
+  id: string;
+  authorUsername: string;
+  isAdmin: boolean;
+  text: string;
+  createdAt?: unknown;
+}
+
+export const AdminPage: React.FC = () => {
+  const { user, isSiteAdmin, isAnyAdmin, memberships, settings } = useAuth();
+  const { coins, getPrice } = useMarketPrices();
+  const { showToast } = useToast();
+
+  const managedCommunityIds = useMemo(
+    () =>
+      Object.values(memberships)
+        .filter((m) => m.status === 'approved' && m.role === 'admin')
+        .map((m) => m.communityId),
+    [memberships]
+  );
+
+  const [tab, setTab] = useState<AdminTab>(isSiteAdmin ? 'overview' : 'communities');
+  const [liveRooms, setLiveRooms] = useState<Record<string, CommunityState>>({});
+
+  // Site-admin live states
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [deposits, setDeposits] = useState<DepositRequest[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
+  const [kycs, setKycs] = useState<KycRequest[]>([]);
+  const [openPositions, setOpenPositions] = useState<PositionRecord[]>([]);
+  const [trades, setTrades] = useState<TradeRecord[]>([]);
+  const [signalsList, setSignalsList] = useState<SignalData[]>([]);
+  const [selectedSignalId, setSelectedSignalId] = useState<string | null>(null);
+  const [signalParticipants, setSignalParticipants] = useState<SignalParticipant[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [feed, setFeed] = useState<AdminFeedItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [feedFilter, setFeedFilter] = useState<string>('all');
+
+  // Review note + KYC image preview
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
+  const [previewKyc, setPreviewKyc] = useState<KycRequest | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Screenshot upload
+  const [shotTitle, setShotTitle] = useState('');
+  const [shotCoin, setShotCoin] = useState('BTC');
+  const [shotImage, setShotImage] = useState('');
+
+  // Coin form
+  const [coinId, setCoinId] = useState('');
+  const [coinSymbol, setCoinSymbol] = useState('');
+  const [coinName, setCoinName] = useState('');
+  const [coinCat, setCoinCat] = useState<'crypto' | 'forex' | 'metals' | 'custom'>('custom');
+  const [coinBasePrice, setCoinBasePrice] = useState('100');
+  const [coinCustomPrice, setCoinCustomPrice] = useState('');
+  const [coinPriceTarget, setCoinPriceTarget] = useState('');
+  const [coinTargetMins, setCoinTargetMins] = useState('30');
+  const [coinLeverage, setCoinLeverage] = useState('50');
+
+  // Support inbox selection
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
+  const [ticketMsgs, setTicketMsgs] = useState<SupportMsg[]>([]);
+  const [ticketReply, setTicketReply] = useState('');
+
+  // Settings & Broadcast forms
+  const [settingsDraft, setSettingsDraft] = useState<PlatformSettings>(settings);
+  const [durationsInput, setDurationsInput] = useState(() =>
+    (settings.defaultSignalDurations || [5, 15, 30, 60]).join(', ')
+  );
+  const [bcTarget, setBcTarget] = useState('ALL');
+  const [bcTitle, setBcTitle] = useState('');
+  const [bcMessage, setBcMessage] = useState('');
+
+  useEffect(() => {
+    setSettingsDraft(settings);
+    setDurationsInput((settings.defaultSignalDurations || [5, 15, 30, 60]).join(', '));
+  }, [settings]);
+
+  // Communities state (readable by any signed-in admin)
+  useEffect(() => {
+    if (!user || !isAnyAdmin) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'communities_state'), limit(100)),
+      (snap) => {
+        const map: Record<string, CommunityState> = {};
+        snap.forEach((d) => {
+          map[d.id] = { id: d.id, ...(d.data() as Omit<CommunityState, 'id'>) };
+        });
+        setLiveRooms(map);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'communities_state')
+    );
+    return unsub;
+  }, [user, isAnyAdmin]);
+
+  // Site-admin-only subscriptions
+  useEffect(() => {
+    if (!user || !isSiteAdmin) return;
+
+    const unsubs = [
+      onSnapshot(
+        query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(80)),
+        (s) => setUsers(s.docs.map((d) => d.data() as UserProfile)),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/users')
+      ),
+      onSnapshot(
+        query(collection(db, 'deposits'), orderBy('createdAt', 'desc'), limit(60)),
+        (s) => setDeposits(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DepositRequest, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/deposits')
+      ),
+      onSnapshot(
+        query(collection(db, 'withdrawals'), orderBy('createdAt', 'desc'), limit(60)),
+        (s) => setWithdrawals(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<WithdrawalRequest, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/withdrawals')
+      ),
+      onSnapshot(
+        query(collection(db, 'kyc_requests'), orderBy('createdAt', 'desc'), limit(60)),
+        (s) => setKycs(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<KycRequest, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/kyc_requests')
+      ),
+      onSnapshot(
+        query(collection(db, 'positions'), where('status', '==', 'open'), orderBy('openedAt', 'desc'), limit(60)),
+        (s) => setOpenPositions(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PositionRecord, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/positions')
+      ),
+      onSnapshot(
+        query(collection(db, 'trades'), orderBy('closedAt', 'desc'), limit(60)),
+        (s) => setTrades(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TradeRecord, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/trades')
+      ),
+      onSnapshot(
+        query(collection(db, 'screenshots'), orderBy('createdAt', 'desc'), limit(40)),
+        (s) => setScreenshots(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ScreenshotItem, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/screenshots')
+      ),
+      onSnapshot(
+        query(collection(db, 'support_tickets'), orderBy('updatedAt', 'desc'), limit(50)),
+        (s) => setTickets(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SupportTicket, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/support_tickets')
+      ),
+      onSnapshot(
+        query(collection(db, 'admin_feed'), orderBy('createdAt', 'desc'), limit(60)),
+        (s) => setFeed(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdminFeedItem, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/admin_feed')
+      ),
+      onSnapshot(
+        query(collection(db, 'audit_log'), orderBy('createdAt', 'desc'), limit(60)),
+        (s) => setAuditLogs(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLogItem, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/audit_log')
+      ),
+    ];
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [user, isSiteAdmin]);
+
+  // Signals list (site admins see all; community admins see signals for managed rooms)
+  useEffect(() => {
+    if (!user || !isAnyAdmin) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'signals'), orderBy('createdAt', 'desc'), limit(60)),
+      (s) => setSignalsList(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignalData, 'id'>) }))),
+      (e) => handleFirestoreError(e, OperationType.LIST, 'admin/signals')
+    );
+    return unsub;
+  }, [user, isAnyAdmin]);
+
+  useEffect(() => {
+    if (!isAnyAdmin || tab !== 'signals') return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isAnyAdmin, tab]);
+
+  useEffect(() => {
+    if (!isAnyAdmin || !selectedSignalId) {
+      setSignalParticipants([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(collection(db, 'signals', selectedSignalId, 'participants'), limit(100)),
+      (snap) => {
+        setSignalParticipants(snap.docs.map((d) => d.data() as SignalParticipant));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `signals/${selectedSignalId}/participants`)
+    );
+    return unsub;
+  }, [isAnyAdmin, selectedSignalId]);
+
+  useEffect(() => {
+    if (!isSiteAdmin || !selectedTicketId) {
+      setTicketMsgs([]);
+      return;
+    }
+    const unsub = onSnapshot(
+      query(
+        collection(db, 'support_tickets', selectedTicketId, 'messages'),
+        orderBy('createdAt', 'asc'),
+        limit(100)
+      ),
+      (snap) => {
+        setTicketMsgs(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SupportMsg, 'id'>) })));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, `support_tickets/${selectedTicketId}/messages`)
+    );
+    return unsub;
+  }, [isSiteAdmin, selectedTicketId]);
+
+  if (!isAnyAdmin) {
+    return (
+      <div className="max-w-lg mx-auto p-6 mt-12 rounded-3xl bg-[#14141B] border border-[#23232F] text-center space-y-4">
+        <ShieldAlert className="w-10 h-10 text-amber-400 mx-auto" />
+        <h1 className="text-xl font-bold">Admin Access Required</h1>
+        <p className="text-sm text-zinc-400">
+          This area is restricted to site administrators and assigned community moderators.
+        </p>
+        <Link
+          to="/"
+          className="inline-flex items-center gap-2 min-h-[44px] px-5 rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-sm"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>Return Home</span>
+        </Link>
+      </div>
+    );
+  }
+
+  const pendingDeposits = deposits.filter((d) => d.status === 'pending');
+  const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
+  const pendingKycs = kycs.filter((k) => k.status === 'pending');
+  const visibleSignals = isSiteAdmin
+    ? signalsList
+    : signalsList.filter((s) => managedCommunityIds.includes(s.communityId));
+  const activeSignalsCount = visibleSignals.filter((s) => !isSignalExpired(s, nowMs)).length;
+
+  const handleReviewDeposit = async (depositId: string, decision: 'approved' | 'rejected') => {
+    setBusyId(depositId);
+    try {
+      await reviewDeposit({
+        depositId,
+        decision,
+        adminNote: reviewNotes[depositId] || '',
+      });
+      showToast(`Deposit ${decision}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to review deposit.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleReviewWithdrawal = async (withdrawalId: string, decision: 'approved' | 'rejected') => {
+    setBusyId(withdrawalId);
+    try {
+      await reviewWithdrawal({
+        withdrawalId,
+        decision,
+        adminNote: reviewNotes[withdrawalId] || '',
+      });
+      showToast(`Withdrawal ${decision}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to review withdrawal.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleReviewKyc = async (kycId: string, decision: 'approved' | 'rejected') => {
+    setBusyId(kycId);
+    try {
+      await reviewKyc({
+        kycId,
+        decision,
+        adminNote: reviewNotes[kycId] || '',
+      });
+      setPreviewKyc(null);
+      showToast(`KYC ${decision}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to review KYC.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleForceClose = async (pos: PositionRecord) => {
+    const exitPrice = getPrice(pos.coinId) || pos.entryPrice;
+    setBusyId(pos.id);
+    try {
+      const res = await forceClosePosition({
+        positionId: pos.id,
+        exitPrice,
+      });
+      showToast(`Settled ${pos.symbol} (${formatSignedUsd(res.pnl)}).`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to close position.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleUploadScreenshotFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const img = await compressImageFile(file, {
+        maxWidth: 800,
+        maxHeight: 800,
+        quality: 0.72,
+        maxBytes: 300_000,
+      });
+      setShotImage(img);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Invalid image.', 'error');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleSaveScreenshot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shotImage) {
+      showToast('Select an image file first.', 'error');
+      return;
+    }
+    setBusyId('shot');
+    try {
+      await manageScreenshot({
+        op: 'upload',
+        title: shotTitle.trim() || 'Trade Result',
+        coin: shotCoin.trim().toUpperCase() || 'BTC',
+        imageData: shotImage,
+      });
+      setShotTitle('');
+      setShotImage('');
+      showToast('Screenshot added to community drop pool.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Upload failed.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveCoin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = coinId.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (id.length < 2) {
+      showToast('Enter a valid coin ID (e.g. TOMXUSDT).', 'error');
+      return;
+    }
+    setBusyId('coin');
+    try {
+      await manageCoin({
+        op: 'upsert',
+        coinId: id,
+        symbol: coinSymbol.trim().toUpperCase() || `${id}/USDT`,
+        name: coinName.trim() || id,
+        category: coinCat,
+        basePrice: Number(coinBasePrice || 1),
+        customPrice: coinCustomPrice ? Number(coinCustomPrice) : null,
+        priceTarget: coinPriceTarget ? Number(coinPriceTarget) : null,
+        targetAtMs: coinPriceTarget
+          ? Date.now() + Math.max(1, Number(coinTargetMins || 30)) * 60_000
+          : null,
+        maxLeverage: Number(coinLeverage || 50),
+        active: true,
+      });
+      showToast(`Coin ${id} saved.`, 'success');
+      setCoinId('');
+      setCoinSymbol('');
+      setCoinName('');
+      setCoinCustomPrice('');
+      setCoinPriceTarget('');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save coin.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCloseSignalNow = async (signalId: string) => {
+    setBusyId(`close_${signalId}`);
+    try {
+      await adminCloseSignal(signalId);
+      showToast('Signal closed for new entries.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to close signal.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const minTrade = Number(settingsDraft.minTradeAmount);
+    const maxTrade = Number(settingsDraft.maxTradeAmount);
+    const minRes = Number(settingsDraft.minSignalResultPct);
+    const maxProf = Number(settingsDraft.maxSignalProfitPct);
+    const maxLoss = Number(settingsDraft.maxSignalLossPct);
+
+    if (!Number.isFinite(minTrade) || minTrade <= 0) {
+      showToast('Minimum trade amount must be greater than $0.', 'error');
+      return;
+    }
+    if (!Number.isFinite(maxTrade) || maxTrade < minTrade) {
+      showToast('Maximum trade amount must be at least Minimum trade amount.', 'error');
+      return;
+    }
+    if (!Number.isFinite(minRes) || minRes <= 0) {
+      showToast('Minimum result % must be greater than 0.', 'error');
+      return;
+    }
+    if (!Number.isFinite(maxProf) || maxProf < minRes) {
+      showToast('Maximum profit % per signal must be at least Minimum result %.', 'error');
+      return;
+    }
+    if (!Number.isFinite(maxLoss) || maxLoss < 1 || maxLoss > 100) {
+      showToast('Maximum loss % per signal must be between 1 and 100.', 'error');
+      return;
+    }
+    if (minRes > maxLoss) {
+      showToast('Minimum result % cannot exceed Maximum loss % per signal.', 'error');
+      return;
+    }
+
+    setBusyId('settings');
+    try {
+      const parsedDurations = durationsInput
+        .split(',')
+        .map((v) => Math.round(Number(v.trim())))
+        .filter((v) => Number.isFinite(v) && v >= 1 && v <= 1440);
+
+      await updatePlatformSettings({
+        ...settingsDraft,
+        defaultSignalDurations: parsedDurations.length > 0 ? parsedDurations : [5, 15, 30, 60],
+      });
+      showToast('Platform settings saved.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save settings.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSeedDefaults = async () => {
+    setBusyId('seed');
+    try {
+      await seedDefaults();
+      showToast('Default coins, screenshots, and settings seeded.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Seed failed.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSendBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bcTitle.trim() || !bcMessage.trim()) return;
+    setBusyId('bc');
+    try {
+      await sendBroadcast({
+        targetUid: bcTarget.trim() || 'ALL',
+        title: bcTitle.trim(),
+        message: bcMessage.trim(),
+      });
+      setBcTitle('');
+      setBcMessage('');
+      showToast('Broadcast sent in real time.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Broadcast failed.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSupportReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTicketId || !ticketReply.trim()) return;
+    setBusyId('ticketReply');
+    try {
+      await replyTicket({
+        ticketId: selectedTicketId,
+        text: ticketReply.trim(),
+        isAdmin: true,
+      });
+      setTicketReply('');
+      showToast('Reply sent.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Reply failed.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const tabs: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }[] =
+    isSiteAdmin
+      ? [
+          { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+          { id: 'users', label: 'Users', icon: Users, badge: users.length },
+          { id: 'deposits', label: 'Deposits', icon: Wallet, badge: pendingDeposits.length },
+          { id: 'withdrawals', label: 'Withdrawals', icon: Wallet, badge: pendingWithdrawals.length },
+          { id: 'kyc', label: 'KYC', icon: FileCheck2, badge: pendingKycs.length },
+          { id: 'communities', label: 'Communities', icon: MessageSquare },
+          { id: 'signals', label: 'Signals', icon: Radio, badge: activeSignalsCount },
+          { id: 'screenshots', label: 'Screenshots', icon: ImagePlus },
+          { id: 'coins', label: 'Coins & Targets', icon: Coins },
+          { id: 'positions', label: 'Positions & Trades', icon: Activity, badge: openPositions.length },
+          { id: 'support', label: 'Support Inbox', icon: HelpCircle, badge: tickets.filter((t) => t.status === 'open').length },
+          { id: 'settings', label: 'Settings & Broadcast', icon: Settings },
+          { id: 'audit', label: 'Audit Log', icon: Database },
+        ]
+      : [
+          { id: 'communities', label: 'Assigned Communities', icon: MessageSquare },
+          { id: 'signals', label: 'Signals', icon: Radio, badge: activeSignalsCount },
+        ];
+
+  const activityBars = [
+    { label: 'Users', count: users.length, color: '#AB9FF2' },
+    { label: 'Deposits', count: deposits.length, color: '#22C55E' },
+    { label: 'Withdraws', count: withdrawals.length, color: '#F59E0B' },
+    { label: 'KYC', count: kycs.length, color: '#38BDF8' },
+    { label: 'Open Pos', count: openPositions.length, color: '#EC4899' },
+    { label: 'Trades', count: trades.length, color: '#14F195' },
+  ];
+  const maxBar = Math.max(1, ...activityBars.map((b) => b.count));
+
+  const filteredFeed =
+    feedFilter === 'all' ? feed : feed.filter((f) => f.category === feedFilter);
+
+  return (
+    <div className="max-w-7xl mx-auto p-4 lg:p-6 space-y-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-6 h-6 text-[#AB9FF2]" />
+            <h1 className="text-2xl font-bold tracking-tight">
+              {isSiteAdmin ? 'Site Administration' : 'Community Moderator Desk'}
+            </h1>
+          </div>
+          <p className="text-sm text-zinc-400">
+            {isSiteAdmin
+              ? 'Full operational control across balances, markets, verification, desks, and live activity.'
+              : `Managing ${managedCommunityIds.length} assigned trading communities.`}
+          </p>
+        </div>
+
+        <Link
+          to="/"
+          className="min-h-[40px] px-4 rounded-xl bg-[#14141B] border border-[#23232F] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>Switch to User App</span>
+        </Link>
+      </div>
+
+      {/* Horizontal Tab Bar */}
+      <div className="flex items-center gap-2 overflow-x-auto pb-1 scroll-x-fade">
+        {tabs.map((item) => {
+          const Icon = item.icon;
+          const active = tab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                active
+                  ? 'bg-[#AB9FF2] text-[#0B0B0F]'
+                  : 'bg-[#14141B] border border-[#23232F] text-zinc-300 hover:text-white'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{item.label}</span>
+              {typeof item.badge === 'number' && item.badge > 0 && (
+                <span
+                  className={`font-mono-tabular px-1.5 py-0.5 rounded-md text-[10px] ${
+                    active ? 'bg-[#0B0B0F]/20 text-[#0B0B0F]' : 'bg-[#1C1C26] text-[#AB9FF2]'
+                  }`}
+                >
+                  {item.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB: OVERVIEW */}
+      {isSiteAdmin && tab === 'overview' && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+            <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4">
+              <div className="text-xs text-zinc-400">Total Users</div>
+              <div className="text-2xl font-bold font-mono-tabular mt-1">{users.length}</div>
+            </div>
+            <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4">
+              <div className="text-xs text-zinc-400">Pending Deposits</div>
+              <div className="text-2xl font-bold font-mono-tabular text-[#22C55E] mt-1">
+                {pendingDeposits.length}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4">
+              <div className="text-xs text-zinc-400">Pending Withdrawals</div>
+              <div className="text-2xl font-bold font-mono-tabular text-amber-400 mt-1">
+                {pendingWithdrawals.length}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4">
+              <div className="text-xs text-zinc-400">Pending KYC</div>
+              <div className="text-2xl font-bold font-mono-tabular text-[#AB9FF2] mt-1">
+                {pendingKycs.length}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4">
+              <div className="text-xs text-zinc-400">Open Positions</div>
+              <div className="text-2xl font-bold font-mono-tabular mt-1">{openPositions.length}</div>
+            </div>
+            <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4">
+              <div className="text-xs text-zinc-400">Open Support</div>
+              <div className="text-2xl font-bold font-mono-tabular mt-1">
+                {tickets.filter((t) => t.status === 'open').length}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+            {/* SVG Activity Breakdown */}
+            <div className="lg:col-span-2 rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-4">
+              <h2 className="font-semibold text-sm">Platform Activity Volume</h2>
+              <svg viewBox="0 0 320 170" className="w-full h-44">
+                {activityBars.map((bar, idx) => {
+                  const h = Math.max(8, Math.round((bar.count / maxBar) * 115));
+                  const x = 14 + idx * 50;
+                  const y = 135 - h;
+                  return (
+                    <g key={bar.label}>
+                      <rect x={x} y={y} width={30} height={h} rx={6} fill={bar.color} opacity={0.9} />
+                      <text
+                        x={x + 15}
+                        y={y - 6}
+                        textAnchor="middle"
+                        fill="#F4F4F8"
+                        fontSize="10"
+                        fontFamily="monospace"
+                      >
+                        {bar.count}
+                      </text>
+                      <text
+                        x={x + 15}
+                        y={155}
+                        textAnchor="middle"
+                        fill="#9CA3AF"
+                        fontSize="9"
+                      >
+                        {bar.label}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+
+            {/* Live Activity Feed */}
+            <div className="lg:col-span-3 rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-semibold text-sm">Live Activity Feed</h2>
+                <select
+                  value={feedFilter}
+                  onChange={(e) => setFeedFilter(e.target.value)}
+                  className="min-h-[34px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-2.5 text-xs text-white"
+                >
+                  <option value="all">All Events</option>
+                  <option value="trade">Trades</option>
+                  <option value="deposit">Deposits</option>
+                  <option value="withdrawal">Withdrawals</option>
+                  <option value="kyc">KYC</option>
+                  <option value="signal">Signals</option>
+                  <option value="auth">Signups</option>
+                </select>
+              </div>
+
+              <div className="max-h-64 overflow-y-auto space-y-2 pr-1">
+                {filteredFeed.length === 0 ? (
+                  <div className="text-xs text-zinc-400 py-8 text-center">No recent events.</div>
+                ) : (
+                  filteredFeed.map((item) => (
+                    <div
+                      key={item.id}
+                      className="rounded-2xl bg-[#1C1C26] px-3.5 py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs text-zinc-200">{item.summary}</div>
+                        <div className="text-[11px] font-mono-tabular text-zinc-500">
+                          {item.category} · {formatDateTime(item.createdAt)}
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: USERS */}
+      {isSiteAdmin && tab === 'users' && user && (
+        <AdminUsersPanel users={users} currentAdminUid={user.uid} />
+      )}
+
+      {/* TAB: DEPOSITS */}
+      {isSiteAdmin && tab === 'deposits' && (
+        <div className="space-y-3">
+          {deposits.length === 0 ? (
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center text-sm text-zinc-400">
+              No deposit requests yet.
+            </div>
+          ) : (
+            deposits.map((dep) => (
+              <div
+                key={dep.id}
+                className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 flex flex-wrap items-center justify-between gap-4"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold font-mono-tabular text-lg text-[#22C55E]">
+                      {formatUsd(dep.amount)}
+                    </span>
+                    <span className="text-sm font-semibold">@{dep.username}</span>
+                    <span className="text-xs text-zinc-400 capitalize">({dep.status})</span>
+                  </div>
+                  <div className="text-xs text-zinc-400">
+                    {dep.network} · Note: {dep.txNote || 'None'} · {formatDateTime(dep.createdAt)}
+                  </div>
+                </div>
+
+                {dep.status === 'pending' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={reviewNotes[dep.id] || ''}
+                      onChange={(e) => setReviewNotes((p) => ({ ...p, [dep.id]: e.target.value }))}
+                      placeholder="Optional admin note"
+                      className="min-h-[38px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyId === dep.id}
+                      onClick={() => void handleReviewDeposit(dep.id, 'approved')}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold flex items-center gap-1"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Approve</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === dep.id}
+                      onClick={() => void handleReviewDeposit(dep.id, 'rejected')}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-red-500/15 text-red-400 text-xs font-bold flex items-center gap-1"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Reject</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* TAB: WITHDRAWALS */}
+      {isSiteAdmin && tab === 'withdrawals' && (
+        <div className="space-y-3">
+          {withdrawals.length === 0 ? (
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center text-sm text-zinc-400">
+              No withdrawal requests yet.
+            </div>
+          ) : (
+            withdrawals.map((wd) => (
+              <div
+                key={wd.id}
+                className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 flex flex-wrap items-center justify-between gap-4"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold font-mono-tabular text-lg text-white">
+                      {formatUsd(wd.amount)}
+                    </span>
+                    <span className="text-sm font-semibold">@{wd.username}</span>
+                    <span className="text-xs text-zinc-400 capitalize">({wd.status})</span>
+                  </div>
+                  <div className="text-xs text-zinc-400 font-mono-tabular break-all">
+                    {wd.network} → {wd.address} (Hold: {formatUsd(wd.totalHold)})
+                  </div>
+                  <div className="text-[11px] text-zinc-500">{formatDateTime(wd.createdAt)}</div>
+                </div>
+
+                {wd.status === 'pending' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={reviewNotes[wd.id] || ''}
+                      onChange={(e) => setReviewNotes((p) => ({ ...p, [wd.id]: e.target.value }))}
+                      placeholder="Optional admin note"
+                      className="min-h-[38px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyId === wd.id}
+                      onClick={() => void handleReviewWithdrawal(wd.id, 'approved')}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold flex items-center gap-1"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Approve</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === wd.id}
+                      onClick={() => void handleReviewWithdrawal(wd.id, 'rejected')}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-red-500/15 text-red-400 text-xs font-bold flex items-center gap-1"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Reject &amp; Refund</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* TAB: KYC QUEUE */}
+      {isSiteAdmin && tab === 'kyc' && (
+        <div className="space-y-4">
+          {kycs.length === 0 ? (
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center text-sm text-zinc-400">
+              No KYC submissions yet.
+            </div>
+          ) : (
+            kycs.map((k) => (
+              <div
+                key={k.id}
+                className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 flex flex-wrap items-center justify-between gap-4"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-white">{k.fullName}</span>
+                    <span className="text-xs text-[#AB9FF2]">@{k.username}</span>
+                    <span className="text-xs capitalize text-zinc-400">({k.status})</span>
+                  </div>
+                  <div className="text-xs text-zinc-400">
+                    {k.country} · {k.idType} #{k.idNumber} · Community: {k.communityName}
+                  </div>
+                  <div className="text-[11px] text-zinc-500">{formatDateTime(k.createdAt)}</div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewKyc(k)}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold"
+                  >
+                    Inspect Docs
+                  </button>
+
+                  {k.status === 'pending' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busyId === k.id}
+                        onClick={() => void handleReviewKyc(k.id, 'approved')}
+                        className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold"
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyId === k.id}
+                        onClick={() => void handleReviewKyc(k.id, 'rejected')}
+                        className="min-h-[38px] px-3.5 rounded-xl bg-red-500/15 text-red-400 text-xs font-bold"
+                      >
+                        Reject
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+
+          {previewKyc && (
+            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="max-w-2xl w-full rounded-3xl bg-[#14141B] border border-[#2C2C3D] p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="font-bold">
+                      {previewKyc.fullName} (@{previewKyc.username})
+                    </h3>
+                    <p className="text-xs text-zinc-400">
+                      {previewKyc.idType} #{previewKyc.idNumber} · {previewKyc.country}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewKyc(null)}
+                    className="p-2 rounded-xl bg-[#1C1C26]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <div className="text-xs text-zinc-400 mb-1">ID Document</div>
+                    <img
+                      src={previewKyc.idPhotoData}
+                      alt="ID Document"
+                      className="w-full h-56 object-contain rounded-2xl bg-[#0B0B0F]"
+                    />
+                  </div>
+                  <div>
+                    <div className="text-xs text-zinc-400 mb-1">Selfie</div>
+                    <img
+                      src={previewKyc.selfiePhotoData}
+                      alt="Selfie"
+                      className="w-full h-56 object-contain rounded-2xl bg-[#0B0B0F]"
+                    />
+                  </div>
+                </div>
+
+                {previewKyc.status === 'pending' && (
+                  <div className="flex flex-wrap items-center gap-2 pt-2">
+                    <input
+                      type="text"
+                      value={reviewNotes[previewKyc.id] || ''}
+                      onChange={(e) =>
+                        setReviewNotes((p) => ({ ...p, [previewKyc.id]: e.target.value }))
+                      }
+                      placeholder="Optional rejection / approval note"
+                      className="flex-1 min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyId === previewKyc.id}
+                      onClick={() => void handleReviewKyc(previewKyc.id, 'approved')}
+                      className="min-h-[40px] px-4 rounded-xl bg-[#22C55E] text-[#0B0B0F] font-bold text-xs"
+                    >
+                      Approve &amp; Grant Access
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === previewKyc.id}
+                      onClick={() => void handleReviewKyc(previewKyc.id, 'rejected')}
+                      className="min-h-[40px] px-4 rounded-xl bg-red-500/20 text-red-400 font-bold text-xs"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB: COMMUNITIES */}
+      {tab === 'communities' && (
+        <AdminRoomsManager
+          isSiteAdmin={isSiteAdmin}
+          managedCommunityIds={managedCommunityIds}
+          liveRooms={liveRooms}
+        />
+      )}
+
+      {/* TAB: SIGNAL MANAGER */}
+      {isAnyAdmin && tab === 'signals' && (
+        <div className="space-y-4">
+          {visibleSignals.length === 0 ? (
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center text-sm text-zinc-400">
+              No signals dropped yet. Drop a timed signal from Communities.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {visibleSignals.map((sig) => {
+                const expMs = getSignalExpiresAtMs(sig);
+                const remMs = Math.max(0, expMs - nowMs);
+                const closed = isSignalExpired(sig, nowMs);
+                const outcomeProfit = sig.scenarioOutcome !== 'loss';
+                return (
+                  <div
+                    key={sig.id}
+                    className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 space-y-3"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-base font-bold text-white">{sig.pair}</span>
+                          <span
+                            className={`text-xs font-bold font-mono-tabular ${
+                              sig.direction === 'buy' ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                            }`}
+                          >
+                            {sig.direction.toUpperCase()} {sig.leverage}x
+                          </span>
+                        </div>
+                        <div className="text-xs text-zinc-400">
+                          {sig.communityName || sig.communityId} · @{sig.authorUsername}
+                        </div>
+                      </div>
+                      {closed ? (
+                        <span className="px-2.5 py-1 rounded-lg bg-zinc-800 border border-[#23232F] text-[11px] font-bold text-zinc-400">
+                          Closed
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#22C55E]/15 border border-[#22C55E]/30 text-[11px] font-bold font-mono-tabular text-[#22C55E]">
+                          <Clock className="w-3 h-3" />
+                          <span>{formatCountdown(remMs)}</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 rounded-xl bg-[#1C1C26] p-2.5 text-xs font-mono-tabular">
+                      <div>
+                        <span className="text-[10px] text-zinc-500 block">Required Stake</span>
+                        <span className="text-white font-semibold">
+                          {formatUsd(sig.requiredBalanceUsd || 0)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-zinc-500 block">Target</span>
+                        <span className={`font-bold ${outcomeProfit ? 'text-[#22C55E]' : 'text-[#EF4444]'}`}>
+                          {outcomeProfit ? '+' : '-'}
+                          {sig.scenarioPct ?? 20}%
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-zinc-500 block">Participants</span>
+                        <span className="text-[#AB9FF2] font-bold">{sig.participantsCount || 0}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedSignalId(sig.id)}
+                        className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-white"
+                      >
+                        Participants ({sig.participantsCount || 0})
+                      </button>
+                      {!closed && (
+                        <button
+                          type="button"
+                          disabled={busyId === `close_${sig.id}`}
+                          onClick={() => void handleCloseSignalNow(sig.id)}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-red-500/15 border border-red-500/30 text-xs font-bold text-red-400"
+                        >
+                          Close Now
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {selectedSignalId && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+              <div className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-4 max-h-[82dvh] flex flex-col">
+                <div className="flex items-center justify-between shrink-0">
+                  <div>
+                    <h3 className="text-base font-bold text-white">Signal Participants</h3>
+                    <p className="text-xs text-zinc-400">
+                      {visibleSignals.find((s) => s.id === selectedSignalId)?.pair || selectedSignalId}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSignalId(null)}
+                    className="p-2 rounded-xl bg-[#1C1C26] text-zinc-400"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="overflow-y-auto space-y-2 flex-1 pr-0.5">
+                  {signalParticipants.length === 0 ? (
+                    <div className="text-center py-8 text-xs text-zinc-400">
+                      No traders have joined this signal yet.
+                    </div>
+                  ) : (
+                    signalParticipants.map((pt) => (
+                      <div
+                        key={pt.uid}
+                        className="rounded-2xl bg-[#1C1C26] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div>
+                          <div className="font-semibold text-white">@{pt.username}</div>
+                          <div className="text-[11px] font-mono-tabular text-zinc-400">
+                            Stake {formatUsd(pt.stakeUsd)} · {pt.settled ? 'Settled' : 'Active'}
+                          </div>
+                        </div>
+                        <div
+                          className={`font-bold font-mono-tabular ${
+                            pt.settled
+                              ? pt.pnl >= 0
+                                ? 'text-[#22C55E]'
+                                : 'text-[#EF4444]'
+                              : 'text-[#AB9FF2]'
+                          }`}
+                        >
+                          {pt.settled ? formatSignedUsd(pt.pnl) : 'Pending'}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB: SCREENSHOTS */}
+      {isSiteAdmin && tab === 'screenshots' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={(e) => void handleSaveScreenshot(e)}
+            className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+          >
+            <div>
+              <label className="text-xs text-zinc-400">Label / Title</label>
+              <input
+                type="text"
+                value={shotTitle}
+                onChange={(e) => setShotTitle(e.target.value)}
+                placeholder="BTC Breakout Long"
+                className="w-full min-h-[42px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-zinc-400">Coin</label>
+              <input
+                type="text"
+                value={shotCoin}
+                onChange={(e) => setShotCoin(e.target.value)}
+                placeholder="BTC"
+                className="w-full min-h-[42px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+              />
+            </div>
+            <label className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-dashed border-[#2C2C3D] px-3 flex items-center justify-center gap-1.5 text-xs cursor-pointer">
+              {shotImage && <Check className="w-3.5 h-3.5 text-[#22C55E]" />}
+              <span>{shotImage ? 'Image Ready' : 'Pick Screenshot'}</span>
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={(e) => void handleUploadScreenshotFile(e)}
+                className="hidden"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={busyId === 'shot'}
+              className="min-h-[42px] rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs"
+            >
+              Add to Drop Pool
+            </button>
+          </form>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {screenshots.map((s) => (
+              <div
+                key={s.id}
+                className="rounded-2xl bg-[#14141B] border border-[#23232F] overflow-hidden"
+              >
+                <img src={s.imageData} alt={s.title} className="w-full h-44 object-cover bg-[#0B0B0F]" />
+                <div className="p-3 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold truncate">{s.title}</div>
+                    <div className="text-xs text-zinc-400">{s.coin}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void manageScreenshot({
+                        op: 'delete',
+                        shotId: s.id,
+                      }).then(() => showToast('Screenshot removed.', 'info'))
+                    }
+                    className="p-2 rounded-xl bg-red-500/10 text-red-400"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: COINS & PRICE TARGETS */}
+      {isSiteAdmin && tab === 'coins' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={(e) => void handleSaveCoin(e)}
+            className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3"
+          >
+            <h2 className="font-semibold text-sm">Add / Update Market Asset or Price Target</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <input
+                type="text"
+                required
+                value={coinId}
+                onChange={(e) => setCoinId(e.target.value)}
+                placeholder="ID (e.g. BTCUSDT)"
+                className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+              />
+              <input
+                type="text"
+                value={coinSymbol}
+                onChange={(e) => setCoinSymbol(e.target.value)}
+                placeholder="Symbol (BTC/USDT)"
+                className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+              />
+              <input
+                type="text"
+                value={coinName}
+                onChange={(e) => setCoinName(e.target.value)}
+                placeholder="Asset Name"
+                className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+              />
+              <select
+                value={coinCat}
+                onChange={(e) =>
+                  setCoinCat(e.target.value as 'crypto' | 'forex' | 'metals' | 'custom')
+                }
+                className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+              >
+                <option value="custom">Custom</option>
+                <option value="crypto">Crypto</option>
+                <option value="forex">Forex</option>
+                <option value="metals">Metals</option>
+              </select>
+              <input
+                type="number"
+                step="any"
+                value={coinBasePrice}
+                onChange={(e) => setCoinBasePrice(e.target.value)}
+                placeholder="Base Price"
+                className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+              />
+              <input
+                type="number"
+                step="any"
+                value={coinCustomPrice}
+                onChange={(e) => setCoinCustomPrice(e.target.value)}
+                placeholder="Override Price (opt)"
+                className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+              />
+              <input
+                type="number"
+                step="any"
+                value={coinPriceTarget}
+                onChange={(e) => setCoinPriceTarget(e.target.value)}
+                placeholder="Scheduled Target (opt)"
+                className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+              />
+              <input
+                type="number"
+                min={1}
+                value={coinTargetMins}
+                onChange={(e) => setCoinTargetMins(e.target.value)}
+                placeholder="Minutes to target"
+                className="min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={coinLeverage}
+                onChange={(e) => setCoinLeverage(e.target.value)}
+                placeholder="Max Leverage"
+                className="w-full sm:w-36 min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+              />
+              <button
+                type="submit"
+                disabled={busyId === 'coin'}
+                className="w-full sm:w-auto min-h-[42px] px-5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs"
+              >
+                Save Asset Config
+              </button>
+            </div>
+          </form>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {coins.map((c) => (
+              <div
+                key={c.id}
+                className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 flex items-center justify-between gap-2"
+              >
+                <div>
+                  <div className="font-semibold text-sm">
+                    {c.symbol} <span className="text-xs text-zinc-400">({c.category})</span>
+                  </div>
+                  <div className="text-xs font-mono-tabular text-zinc-300">
+                    Live: ${formatPrice(getPrice(c.id) || c.basePrice, c.decimals)} · Max {c.maxLeverage}x
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCoinId(c.id);
+                    setCoinSymbol(c.symbol);
+                    setCoinName(c.name);
+                    setCoinCat(c.category);
+                    setCoinBasePrice(String(c.basePrice));
+                    setCoinCustomPrice(c.customPrice ? String(c.customPrice) : '');
+                    setCoinPriceTarget(c.priceTarget ? String(c.priceTarget) : '');
+                    setCoinLeverage(String(c.maxLeverage));
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-[#1C1C26] text-xs font-semibold text-[#AB9FF2]"
+                >
+                  Edit
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: POSITIONS & TRADES */}
+      {isSiteAdmin && tab === 'positions' && (
+        <div className="space-y-6">
+          <div className="space-y-2.5">
+            <h2 className="font-semibold text-sm">Open Positions ({openPositions.length})</h2>
+            {openPositions.length === 0 ? (
+              <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-6 text-center text-xs text-zinc-400">
+                No open leveraged positions right now.
+              </div>
+            ) : (
+              openPositions.map((pos) => {
+                const live = getPrice(pos.coinId) || pos.entryPrice;
+                const pct =
+                  pos.side === 'buy'
+                    ? (live - pos.entryPrice) / pos.entryPrice
+                    : (pos.entryPrice - live) / pos.entryPrice;
+                const upnl = pos.sizeUsd * pct;
+                return (
+                  <div
+                    key={pos.id}
+                    className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div>
+                      <div className="text-sm font-semibold flex items-center gap-2">
+                        <span className={pos.side === 'buy' ? 'text-[#22C55E]' : 'text-[#EF4444]'}>
+                          {pos.side.toUpperCase()}
+                        </span>
+                        <span>{pos.symbol}</span>
+                        <span className="text-xs text-[#AB9FF2]">@{pos.username}</span>
+                        <span className="text-xs font-mono-tabular text-zinc-400">
+                          {pos.leverage}x · {formatUsd(pos.sizeUsd)}
+                        </span>
+                      </div>
+                      <div className="text-xs font-mono-tabular text-zinc-400">
+                        Entry ${formatPrice(pos.entryPrice)} · Mark ${formatPrice(live)} · uPnL{' '}
+                        <span className={upnl >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'}>
+                          {formatSignedUsd(upnl)}
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busyId === pos.id}
+                      onClick={() => void handleForceClose(pos)}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-red-500/15 text-red-400 text-xs font-bold"
+                    >
+                      Force Close at Live
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="space-y-2.5">
+            <h2 className="font-semibold text-sm">Recent Trade Executions ({trades.length})</h2>
+            <div className="space-y-2">
+              {trades.slice(0, 30).map((t) => (
+                <div
+                  key={t.id}
+                  className="rounded-2xl bg-[#14141B] border border-[#23232F] px-4 py-3 flex items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="text-sm font-semibold">
+                      @{t.username} · {t.side.toUpperCase()} {t.symbol} ({t.leverage}x)
+                    </div>
+                    <div className="text-xs font-mono-tabular text-zinc-400">
+                      ${formatPrice(t.entryPrice)} → ${formatPrice(t.exitPrice)} · {t.closeReason}
+                    </div>
+                  </div>
+                  <div
+                    className={`font-bold font-mono-tabular text-sm ${
+                      t.pnl >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                    }`}
+                  >
+                    {formatSignedUsd(t.pnl)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: SUPPORT INBOX */}
+      {isSiteAdmin && tab === 'support' && (
+        <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+          <div className="lg:col-span-2 rounded-3xl bg-[#14141B] border border-[#23232F] p-4 space-y-2 max-h-[520px] overflow-y-auto">
+            {tickets.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setSelectedTicketId(t.id)}
+                className={`w-full text-left rounded-2xl p-3 border ${
+                  selectedTicketId === t.id
+                    ? 'bg-[#1C1C26] border-[#AB9FF2]'
+                    : 'bg-[#1C1C26]/50 border-[#23232F]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold truncate">{t.subject}</span>
+                  <span className="text-[11px] text-[#AB9FF2] capitalize">{t.status}</span>
+                </div>
+                <div className="text-xs text-zinc-400 truncate">
+                  @{t.username} · {t.lastMessage}
+                </div>
+              </button>
+            ))}
+          </div>
+
+          <div className="lg:col-span-3 rounded-3xl bg-[#14141B] border border-[#23232F] flex flex-col min-h-[420px]">
+            {!selectedTicketId ? (
+              <div className="flex-1 flex items-center justify-center text-sm text-zinc-400">
+                Select a ticket to reply.
+              </div>
+            ) : (
+              <>
+                <div className="p-4 border-b border-[#23232F] flex items-center justify-between">
+                  <div className="font-semibold text-sm">
+                    {tickets.find((x) => x.id === selectedTicketId)?.subject}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void closeTicket(selectedTicketId).then(() => showToast('Ticket closed.', 'info'))
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-[#1C1C26] text-xs font-semibold text-zinc-300"
+                  >
+                    Close Ticket
+                  </button>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[340px]">
+                  {ticketMsgs.map((m) => (
+                    <div
+                      key={m.id}
+                      className={`rounded-2xl p-3 max-w-[85%] ${
+                        m.isAdmin ? 'bg-[#AB9FF2]/15 ml-auto' : 'bg-[#1C1C26] mr-auto'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold mb-0.5">@{m.authorUsername}</div>
+                      <div className="text-sm text-zinc-200">{m.text}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleSupportReply(e)}
+                  className="p-3 border-t border-[#23232F] flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={ticketReply}
+                    onChange={(e) => setTicketReply(e.target.value)}
+                    placeholder="Reply to trader..."
+                    className="flex-1 min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busyId === 'ticketReply'}
+                    className="min-h-[42px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs flex items-center gap-1"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Send</span>
+                  </button>
+                </form>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: SETTINGS & BROADCAST */}
+      {isSiteAdmin && tab === 'settings' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <form
+            onSubmit={(e) => void handleSaveSettings(e)}
+            className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-semibold text-sm">Platform Limits &amp; Wallet Settings</h2>
+              <button
+                type="button"
+                disabled={busyId === 'seed'}
+                onClick={() => void handleSeedDefaults()}
+                className="px-3 py-1.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-[#AB9FF2]"
+              >
+                Seed Default Config &amp; Coins
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs text-zinc-400">Min Deposit ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={settingsDraft.minDeposit}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, minDeposit: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Max Deposit ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={settingsDraft.maxDeposit}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, maxDeposit: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Min Withdrawal ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={settingsDraft.minWithdrawal}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, minWithdrawal: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Max Withdrawal ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={settingsDraft.maxWithdrawal}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, maxWithdrawal: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Withdrawal Fee ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={settingsDraft.withdrawalFee}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, withdrawalFee: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Gas Fee ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={settingsDraft.gasFee}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, gasFee: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="text-xs text-zinc-400">Referral Bonus ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={settingsDraft.referralBonus}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, referralBonus: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs text-zinc-400">Minimum result %</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.01}
+                  value={settingsDraft.minResultPct}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, minResultPct: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Maximum profit % per signal</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.01}
+                  value={settingsDraft.maxProfitPct}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, maxProfitPct: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Maximum loss % per signal (1–100)</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={1}
+                  max={100}
+                  value={settingsDraft.maxLossPct}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, maxLossPct: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Profit Swap Fee (%)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0}
+                  max={50}
+                  value={settingsDraft.swapFeePct}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, swapFeePct: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="text-xs text-zinc-400">Signal Durations (mins)</label>
+                <input
+                  type="text"
+                  value={durationsInput}
+                  onChange={(e) => setDurationsInput(e.target.value)}
+                  placeholder="5, 15, 30, 60"
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 pt-1 border-t border-[#23232F]">
+              <div>
+                <label className="text-xs text-zinc-400">Minimum trade amount ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.01}
+                  value={settingsDraft.minTradeAmount}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, minTradeAmount: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Maximum trade amount ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.01}
+                  value={settingsDraft.maxTradeAmount}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, maxTradeAmount: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="text-xs text-zinc-400">Minimum result %</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.01}
+                  value={settingsDraft.minSignalResultPct}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, minSignalResultPct: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Maximum profit % per signal</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.01}
+                  value={settingsDraft.maxSignalProfitPct}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, maxSignalProfitPct: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Maximum loss % per signal</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={1}
+                  max={100}
+                  value={settingsDraft.maxSignalLossPct}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({ ...p, maxSignalLossPct: Number(e.target.value) }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+                <span className="text-[10px] text-zinc-500 block mt-0.5">Allowed range: 1 to 100</span>
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs text-zinc-400">Deposit Reference</label>
+              <input
+                type="text"
+                value={settingsDraft.depositAddress}
+                onChange={(e) =>
+                  setSettingsDraft((p) => ({ ...p, depositAddress: e.target.value }))
+                }
+                className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs text-zinc-400">Deposit Channel Label</label>
+              <input
+                type="text"
+                value={settingsDraft.depositNetwork}
+                onChange={(e) =>
+                  setSettingsDraft((p) => ({ ...p, depositNetwork: e.target.value }))
+                }
+                className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyId === 'settings'}
+              className="w-full min-h-[44px] rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-sm"
+            >
+              Save Platform Settings
+            </button>
+          </form>
+
+          {/* Broadcast Form */}
+          <form
+            onSubmit={(e) => void handleSendBroadcast(e)}
+            className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3 h-fit"
+          >
+            <div className="flex items-center gap-2 font-semibold text-sm">
+              <Megaphone className="w-4 h-4 text-[#AB9FF2]" />
+              <h2>Broadcast Notification</h2>
+            </div>
+
+            <div>
+              <label className="text-xs text-zinc-400">Recipient (&quot;ALL&quot; or user UID)</label>
+              <input
+                type="text"
+                value={bcTarget}
+                onChange={(e) => setBcTarget(e.target.value)}
+                className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs text-zinc-400">Title</label>
+              <input
+                type="text"
+                required
+                value={bcTitle}
+                onChange={(e) => setBcTitle(e.target.value)}
+                placeholder="Platform Update"
+                className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+              />
+            </div>
+
+            <div>
+              <label className="text-xs text-zinc-400">Message</label>
+              <textarea
+                required
+                rows={4}
+                value={bcMessage}
+                onChange={(e) => setBcMessage(e.target.value)}
+                placeholder="Write a real-time announcement..."
+                className="w-full mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-3 text-sm text-white"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyId === 'bc'}
+              className="w-full min-h-[44px] rounded-2xl bg-[#22C55E] text-[#0B0B0F] font-bold text-sm"
+            >
+              Send Live Broadcast
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* TAB: AUDIT LOG */}
+      {isSiteAdmin && tab === 'audit' && (
+        <div className="space-y-2">
+          {auditLogs.length === 0 ? (
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center text-sm text-zinc-400">
+              No audit log entries recorded yet.
+            </div>
+          ) : (
+            auditLogs.map((log) => (
+              <div
+                key={log.id}
+                className="rounded-2xl bg-[#14141B] border border-[#23232F] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-white">
+                    @{log.adminUsername} · <span className="text-[#AB9FF2]">{log.action}</span>
+                  </div>
+                  <div className="text-xs text-zinc-400">{log.details}</div>
+                </div>
+                <div className="text-[11px] font-mono-tabular text-zinc-500">
+                  {formatDateTime(log.createdAt)}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

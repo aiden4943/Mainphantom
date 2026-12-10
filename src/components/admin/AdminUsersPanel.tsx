@@ -1,0 +1,374 @@
+import React, { useMemo, useState } from 'react';
+import { Ban, CheckCircle2, DollarSign, Lock, Search, Shield, Trash2, Unlock } from 'lucide-react';
+import { doc, getDoc } from 'firebase/firestore';
+import { UserAvatar } from '../Avatar';
+import { useToast } from '../Toast';
+import { adjustBalance, updateUserStatus } from '../../lib/actions/adminActions';
+import { db } from '../../lib/firebase';
+import { formatUsd } from '../../lib/format';
+import type { UserProfile, UserWallet } from '../../types';
+
+interface AdminUsersPanelProps {
+  users: UserProfile[];
+  currentAdminUid: string;
+}
+
+export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({ users, currentAdminUid }) => {
+  const { showToast } = useToast();
+  const [search, setSearch] = useState('');
+  const [selectedUid, setSelectedUid] = useState<string | null>(null);
+  const [wallet, setWallet] = useState<UserWallet | null>(null);
+  const [loadingWallet, setLoadingWallet] = useState(false);
+
+  const [balType, setBalType] = useState<'main' | 'profit'>('main');
+  const [balMode, setBalMode] = useState<'delta' | 'set'>('delta');
+  const [balAmount, setBalAmount] = useState('');
+  const [balReason, setBalReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
+
+  const selectedUser = useMemo(
+    () => (selectedUid ? users.find((u) => u.uid === selectedUid) || null : null),
+    [users, selectedUid]
+  );
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase().replace(/^@/, '');
+    if (!q) return users;
+    return users.filter(
+      (u) =>
+        u.username.toLowerCase().includes(q) ||
+        (u.displayName || '').toLowerCase().includes(q) ||
+        u.uid.toLowerCase().includes(q)
+    );
+  }, [users, search]);
+
+  const inspectUser = async (u: UserProfile) => {
+    setSelectedUid(u.uid);
+    setLoadingWallet(true);
+    setWallet(null);
+    try {
+      const snap = await getDoc(doc(db, 'users', u.uid, 'private', 'wallet'));
+      setWallet(snap.exists() ? (snap.data() as UserWallet) : null);
+    } catch {
+      showToast('Could not load user wallet.', 'error');
+    } finally {
+      setLoadingWallet(false);
+    }
+  };
+
+  const handleAdjustBalance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedUser) return;
+    const amt = Number(balAmount);
+    if (!Number.isFinite(amt) || balReason.trim().length < 3) {
+      showToast('Enter a valid amount and mandatory reason (3+ chars).', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await adjustBalance({
+        targetUid: selectedUser.uid,
+        balanceType: balType,
+        mode: balMode,
+        amount: amt,
+        reason: balReason.trim(),
+      });
+      setBalAmount('');
+      setBalReason('');
+      await inspectUser(selectedUser);
+      showToast(`Balance updated to ${formatUsd(res.nextBal)}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to adjust balance.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStatusAction = async (
+    u: UserProfile,
+    subAction: 'freeze' | 'unfreeze' | 'ban' | 'unban' | 'set_role' | 'delete',
+    role?: 'admin' | 'user'
+  ) => {
+    if (subAction === 'delete' && confirmDeleteUid !== u.uid) {
+      setConfirmDeleteUid(u.uid);
+      setTimeout(() => setConfirmDeleteUid(null), 4000);
+      return;
+    }
+    setBusy(true);
+    setConfirmDeleteUid(null);
+    try {
+      await updateUserStatus({
+        targetUid: u.uid,
+        subAction,
+        role,
+      });
+      if (subAction === 'delete' && selectedUser?.uid === u.uid) {
+        setSelectedUid(null);
+      }
+      showToast(
+        subAction === 'set_role'
+          ? `Role updated to ${role === 'admin' ? 'Site Admin' : 'Standard User'}.`
+          : `Account updated (${subAction}).`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update user.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+      {/* User Directory */}
+      <div className="lg:col-span-2 rounded-3xl bg-[#14141B] border border-[#23232F] p-4 space-y-3">
+        <div className="relative">
+          <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search @username or UID..."
+            className="w-full min-h-[42px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] pl-10 pr-3 text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
+          />
+        </div>
+
+        <div className="max-h-[520px] overflow-y-auto space-y-2 pr-1">
+          {filtered.map((u) => (
+            <button
+              key={u.uid}
+              type="button"
+              onClick={() => void inspectUser(u)}
+              className={`w-full text-left rounded-2xl p-3 border flex items-center justify-between gap-2 transition-colors ${
+                selectedUser?.uid === u.uid
+                  ? 'bg-[#1C1C26] border-[#AB9FF2]'
+                  : 'bg-[#1C1C26]/50 border-[#23232F] hover:border-[#2C2C3D]'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <UserAvatar src={u.avatar} name={u.username} size="sm" color="#AB9FF2" />
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold truncate">@{u.username}</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    {u.role} · KYC {u.kycStatus}
+                  </div>
+                </div>
+              </div>
+              <div className="text-[11px] font-semibold shrink-0">
+                {u.banned ? (
+                  <span className="text-[#EF4444]">Banned</span>
+                ) : u.frozen ? (
+                  <span className="text-amber-400">Frozen</span>
+                ) : (
+                  <span className="text-[#22C55E]">Active</span>
+                )}
+              </div>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Selected User Controls */}
+      <div className="lg:col-span-3 rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-5">
+        {!selectedUser ? (
+          <div className="py-20 text-center text-sm text-zinc-400">
+            Select a user on the left to view balances, adjust funds, or manage permissions.
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#23232F]">
+              <div className="flex items-center gap-3 min-w-0">
+                <UserAvatar
+                  src={selectedUser.avatar}
+                  name={selectedUser.displayName || selectedUser.username}
+                  color="#AB9FF2"
+                />
+                <div className="min-w-0">
+                  <div className="font-bold truncate">@{selectedUser.username}</div>
+                  <div className="text-xs font-mono-tabular text-zinc-400 truncate">
+                    {selectedUser.uid}
+                  </div>
+                  {wallet?.email && (
+                    <div className="text-xs text-zinc-400 truncate">{wallet.email}</div>
+                  )}
+                </div>
+              </div>
+
+              <div className="text-xs font-semibold text-[#AB9FF2] uppercase">
+                {selectedUser.role}
+              </div>
+            </div>
+
+            {/* Wallet Balances */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-2xl bg-[#1C1C26] p-3">
+                <div className="text-[11px] text-zinc-400">Main Balance</div>
+                <div className="text-base font-bold font-mono-tabular mt-0.5">
+                  {loadingWallet ? '...' : formatUsd(wallet?.mainBalance ?? 0)}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-[#1C1C26] p-3">
+                <div className="text-[11px] text-zinc-400">Trade Profit</div>
+                <div className="text-base font-bold font-mono-tabular text-[#22C55E] mt-0.5">
+                  {loadingWallet ? '...' : formatUsd(wallet?.tradeProfitBalance ?? 0)}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-[#1C1C26] p-3">
+                <div className="text-[11px] text-zinc-400">Deposited</div>
+                <div className="text-base font-bold font-mono-tabular mt-0.5">
+                  {loadingWallet ? '...' : formatUsd(wallet?.totalDeposited ?? 0)}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-[#1C1C26] p-3">
+                <div className="text-[11px] text-zinc-400">Withdrawn</div>
+                <div className="text-base font-bold font-mono-tabular mt-0.5">
+                  {loadingWallet ? '...' : formatUsd(wallet?.totalWithdrawn ?? 0)}
+                </div>
+              </div>
+            </div>
+
+            {/* Adjust Balance Form */}
+            <form
+              onSubmit={(e) => void handleAdjustBalance(e)}
+              className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-3"
+            >
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <DollarSign className="w-4 h-4 text-[#AB9FF2]" />
+                <span>Adjust or Set Balance</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <select
+                  value={balType}
+                  onChange={(e) => setBalType(e.target.value === 'profit' ? 'profit' : 'main')}
+                  className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white"
+                >
+                  <option value="main">Main Balance</option>
+                  <option value="profit">Trade Profit</option>
+                </select>
+                <select
+                  value={balMode}
+                  onChange={(e) => setBalMode(e.target.value === 'set' ? 'set' : 'delta')}
+                  className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white"
+                >
+                  <option value="delta">Add / Subtract (+/-)</option>
+                  <option value="set">Set Exact Amount</option>
+                </select>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  value={balAmount}
+                  onChange={(e) => setBalAmount(e.target.value)}
+                  placeholder="Amount USD"
+                  className="min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+              <input
+                type="text"
+                required
+                value={balReason}
+                onChange={(e) => setBalReason(e.target.value)}
+                placeholder="Mandatory audit reason (e.g. Deposit reconciliation)"
+                className="w-full min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm text-white"
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="min-h-[42px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs"
+              >
+                Apply Balance Update
+              </button>
+            </form>
+
+            {/* Moderation & Role Controls */}
+            {selectedUser.role !== 'owner' && selectedUser.uid !== currentAdminUid && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void handleStatusAction(
+                      selectedUser,
+                      selectedUser.frozen ? 'unfreeze' : 'freeze'
+                    )
+                  }
+                  className="min-h-[40px] px-3.5 rounded-xl bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  {selectedUser.frozen ? (
+                    <>
+                      <Unlock className="w-3.5 h-3.5" />
+                      <span>Unfreeze</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Freeze</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void handleStatusAction(selectedUser, selectedUser.banned ? 'unban' : 'ban')
+                  }
+                  className="min-h-[40px] px-3.5 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  {selectedUser.banned ? (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Unban</span>
+                    </>
+                  ) : (
+                    <>
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>Ban Account</span>
+                    </>
+                  )}
+                </button>
+
+                {selectedUser.role !== 'admin' && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleStatusAction(selectedUser, 'set_role', 'admin')}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[#AB9FF2]/15 text-[#AB9FF2] border border-[#AB9FF2]/30 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Shield className="w-3.5 h-3.5" />
+                    <span>Make Site Admin</span>
+                  </button>
+                )}
+
+                {(selectedUser.role === 'admin' || selectedUser.role === 'community_admin') && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleStatusAction(selectedUser, 'set_role', 'user')}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Shield className="w-3.5 h-3.5" />
+                    <span>Remove Admin Access</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleStatusAction(selectedUser, 'delete')}
+                  className="min-h-[40px] px-3.5 rounded-xl bg-red-500/15 text-red-400 text-xs font-semibold flex items-center gap-1.5 sm:ml-auto"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>
+                    {confirmDeleteUid === selectedUser.uid ? 'Confirm Delete' : 'Delete User'}
+                  </span>
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
