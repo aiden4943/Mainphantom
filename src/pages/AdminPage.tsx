@@ -3,10 +3,12 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Bell,
   Check,
   Clock,
   Coins,
   Database,
+  DollarSign,
   ExternalLink,
   HelpCircle,
   ImagePlus,
@@ -27,6 +29,7 @@ import {
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -37,7 +40,9 @@ import {
   where,
 } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
+import { AdminManageBalancePanel } from '../components/admin/AdminManageBalancePanel';
 import { AdminRoomsManager } from '../components/admin/AdminRoomsManager';
+import { AdminSendNotificationPanel } from '../components/admin/AdminSendNotificationPanel';
 import { AdminUsersPanel } from '../components/admin/AdminUsersPanel';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../hooks/useAuth';
@@ -79,12 +84,15 @@ import type {
   SupportTicket,
   TradeRecord,
   UserProfile,
+  UserWallet,
   WithdrawalRequest,
 } from '../types';
 
 type AdminTab =
   | 'overview'
   | 'users'
+  | 'balance'
+  | 'notify'
   | 'deposits'
   | 'withdrawals'
   | 'communities'
@@ -149,6 +157,9 @@ export const AdminPage: React.FC = () => {
 
   // Site-admin live states
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [discoveredUsers, setDiscoveredUsers] = useState<Record<string, UserProfile>>({});
+  const [walletsByUid, setWalletsByUid] = useState<Record<string, UserWallet | null>>({});
+  const loadedWalletsRef = useRef<Set<string>>(new Set());
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
   const [openPositions, setOpenPositions] = useState<PositionRecord[]>([]);
@@ -316,6 +327,61 @@ export const AdminPage: React.FC = () => {
       unsubs.forEach((u) => u());
     };
   }, [user, isSiteAdmin]);
+
+  // Load private wallets (for email & balance search) for human accounts on site-admin access
+  useEffect(() => {
+    if (!user || !isSiteAdmin) return;
+    const missing = users.filter(
+      (u) => !u.uid.startsWith('bot_') && !loadedWalletsRef.current.has(u.uid)
+    );
+    if (missing.length === 0) return;
+    missing.forEach((u) => loadedWalletsRef.current.add(u.uid));
+
+    let cancelled = false;
+    void Promise.all(
+      missing.slice(0, 100).map(async (u) => {
+        try {
+          const snap = await getDoc(doc(db, 'users', u.uid, 'private', 'wallet'));
+          return [u.uid, snap.exists() ? (snap.data() as UserWallet) : null] as const;
+        } catch {
+          return [u.uid, null] as const;
+        }
+      })
+    ).then((entries) => {
+      if (cancelled) return;
+      setWalletsByUid((prev) => {
+        const next = { ...prev };
+        for (const [uid, walletData] of entries) {
+          next[uid] = walletData;
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isSiteAdmin, users]);
+
+  const allSearchableUsers = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    for (const u of users) map.set(u.uid, u);
+    for (const u of Object.values(discoveredUsers)) {
+      if (!map.has(u.uid)) map.set(u.uid, u);
+    }
+    return Array.from(map.values());
+  }, [users, discoveredUsers]);
+
+  const handleWalletUpdated = useCallback((uid: string, walletData: UserWallet | null) => {
+    loadedWalletsRef.current.add(uid);
+    setWalletsByUid((prev) => ({ ...prev, [uid]: walletData }));
+  }, []);
+
+  const handleUserDiscovered = useCallback((u: UserProfile, walletData: UserWallet | null) => {
+    setDiscoveredUsers((prev) => ({ ...prev, [u.uid]: u }));
+    loadedWalletsRef.current.add(u.uid);
+    setWalletsByUid((prev) => ({ ...prev, [u.uid]: walletData }));
+  }, []);
 
   // Signals list (site admins see all; community admins see signals for managed rooms)
   useEffect(() => {
@@ -834,6 +900,8 @@ export const AdminPage: React.FC = () => {
       ? [
           { id: 'overview', label: 'Overview', icon: LayoutDashboard },
           { id: 'users', label: 'Users', icon: Users, badge: users.length },
+          { id: 'balance', label: 'Manage Balance', icon: DollarSign },
+          { id: 'notify', label: 'Send Notification', icon: Bell },
           { id: 'deposits', label: 'Deposits', icon: Wallet, badge: pendingDeposits.length },
           { id: 'withdrawals', label: 'Withdrawals', icon: Wallet, badge: pendingWithdrawals.length },
           { id: 'communities', label: 'Communities', icon: MessageSquare, badge: pendingRoomJoinTotal },
@@ -1038,12 +1106,75 @@ export const AdminPage: React.FC = () => {
               </div>
             </div>
           </div>
+          {/* Quick Admin Actions */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 font-bold text-sm text-white">
+                  <DollarSign className="w-4 h-4 text-[#22C55E]" />
+                  <span>Manage User Balance</span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Search any user by username, email, or ID and credit USD directly to Main Balance.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('balance')}
+                className="min-h-[40px] px-4 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold shrink-0"
+              >
+                Open
+              </button>
+            </div>
+
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 font-bold text-sm text-white">
+                  <Bell className="w-4 h-4 text-[#AB9FF2]" />
+                  <span>Send Notification</span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Deliver direct notifications to a specific user&apos;s inbox labeled From: Admin.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('notify')}
+                className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold shrink-0"
+              >
+                Open
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
       {/* TAB: USERS */}
       {isSiteAdmin && tab === 'users' && user && (
-        <AdminUsersPanel users={users} currentAdminUid={user.uid} />
+        <AdminUsersPanel
+          users={allSearchableUsers}
+          currentAdminUid={user.uid}
+          walletsByUid={walletsByUid}
+        />
+      )}
+
+      {/* TAB: MANAGE USER BALANCE */}
+      {isSiteAdmin && tab === 'balance' && user && (
+        <AdminManageBalancePanel
+          users={allSearchableUsers}
+          walletsByUid={walletsByUid}
+          onWalletUpdated={handleWalletUpdated}
+          onUserDiscovered={handleUserDiscovered}
+        />
+      )}
+
+      {/* TAB: SEND NOTIFICATION */}
+      {isSiteAdmin && tab === 'notify' && user && (
+        <AdminSendNotificationPanel
+          users={allSearchableUsers}
+          walletsByUid={walletsByUid}
+          onUserDiscovered={handleUserDiscovered}
+        />
       )}
 
       {/* TAB: DEPOSITS */}

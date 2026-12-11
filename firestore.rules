@@ -107,10 +107,21 @@ service cloud.firestore {
 
     function isValidNotification(data) {
       return data.keys().hasAll(['uid', 'title', 'message', 'read', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'title', 'message', 'type', 'opRef', 'communityId', 'read', 'link', 'createdAt'])
+        && data.keys().hasOnly([
+          'uid', 'title', 'message', 'type', 'opRef', 'communityId', 'read', 'link',
+          'fromLabel', 'senderRole', 'senderUsername', 'adminUid', 'createdAt'
+        ])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
         && data.title is string && data.title.size() <= 120
         && data.message is string && data.message.size() <= 500
+        && (!('type' in data) || (data.type is string && data.type.size() <= 48))
+        && (!('opRef' in data) || (data.opRef is string && data.opRef.size() <= 128))
+        && (!('communityId' in data) || (data.communityId is string && data.communityId.size() <= 128))
+        && (!('link' in data) || (data.link is string && data.link.size() <= 200))
+        && (!('fromLabel' in data) || (data.fromLabel is string && data.fromLabel.size() <= 40))
+        && (!('senderRole' in data) || (data.senderRole is string && data.senderRole in ['admin', 'system']))
+        && (!('senderUsername' in data) || (data.senderUsername is string && data.senderUsername.size() <= 48))
+        && (!('adminUid' in data) || (data.adminUid is string && data.adminUid.size() <= 128))
         && data.read is bool;
     }
 
@@ -643,7 +654,27 @@ service cloud.firestore {
         && incoming().keys().hasAll(['uid', 'type', 'amount', 'status', 'createdAt'])
         && incoming().createdAt == request.time
         && (
-          isAdmin() ||
+          (
+            isAdmin() &&
+            (
+              incoming().type != 'admin_credit' ||
+              (
+                !exists(/databases/$(database)/documents/transactions/$(txId))
+                && isValidId(incoming().uid)
+                && incoming().balanceType == 'main'
+                && incoming().status == 'completed'
+                && incoming().amount is number && incoming().amount > 0 && incoming().amount <= 10000000
+                && incoming().previousBalance is number && incoming().previousBalance >= 0
+                && incoming().newBalance is number
+                && approxEq(incoming().newBalance, incoming().previousBalance + incoming().amount)
+                && incoming().adminUid == request.auth.uid
+                && 'opRef' in incoming()
+                && isValidId(incoming().opRef)
+                && getAfter(walletPath(incoming().uid)).data.lastOpRef == txId
+                && approxEq(getAfter(walletPath(incoming().uid)).data.mainBalance, incoming().newBalance)
+              )
+            )
+          ) ||
           (
             incoming().uid == request.auth.uid
             && incoming().type in ['deposit', 'withdrawal', 'transfer_out', 'trade_open', 'trade_close', 'profit_transfer', 'bonus']
@@ -838,33 +869,57 @@ service cloud.firestore {
         && incoming().read == false
         && incoming().createdAt == request.time
         && (
-          isAdmin() ||
-          incoming().uid == request.auth.uid ||
           (
-            incoming().type == 'transfer_received'
-            && 'opRef' in incoming()
-            && isValidId(incoming().opRef)
-            && existsAfter(/databases/$(database)/documents/transfers/$(incoming().opRef))
-            && getAfter(/databases/$(database)/documents/transfers/$(incoming().opRef)).data.fromUid == request.auth.uid
-            && getAfter(/databases/$(database)/documents/transfers/$(incoming().opRef)).data.toUid == incoming().uid
+            isAdmin() &&
+            (
+              incoming().get('type', '') != 'admin_direct' ||
+              (
+                !exists(/databases/$(database)/documents/notifications/$(notifId))
+                && incoming().uid != 'ALL'
+                && isValidId(incoming().uid)
+                && incoming().title.size() >= 1
+                && incoming().message.size() >= 1
+                && incoming().get('fromLabel', '') == 'Admin'
+                && incoming().get('senderRole', '') == 'admin'
+                && incoming().get('adminUid', '') == request.auth.uid
+              )
+            )
           ) ||
           (
-            incoming().type == 'referral'
-            && existsAfter(/databases/$(database)/documents/referral_claims/$(request.auth.uid))
-            && getAfter(/databases/$(database)/documents/referral_claims/$(request.auth.uid)).data.referrerUid == incoming().uid
-          ) ||
-          (
-            'communityId' in incoming()
-            && isValidId(incoming().communityId)
-            && isRoomAdmin(incoming().communityId)
-            && incoming().type in [
-              'signal',
-              'community_approved',
-              'community_rejected',
-              'community_kick',
-              'community_mute',
-              'community_unmute'
-            ]
+            !('senderRole' in incoming())
+            && !('fromLabel' in incoming())
+            && !('adminUid' in incoming())
+            && !('senderUsername' in incoming())
+            && incoming().get('type', '') != 'admin_direct'
+            && (
+              incoming().uid == request.auth.uid ||
+              (
+                incoming().type == 'transfer_received'
+                && 'opRef' in incoming()
+                && isValidId(incoming().opRef)
+                && existsAfter(/databases/$(database)/documents/transfers/$(incoming().opRef))
+                && getAfter(/databases/$(database)/documents/transfers/$(incoming().opRef)).data.fromUid == request.auth.uid
+                && getAfter(/databases/$(database)/documents/transfers/$(incoming().opRef)).data.toUid == incoming().uid
+              ) ||
+              (
+                incoming().type == 'referral'
+                && existsAfter(/databases/$(database)/documents/referral_claims/$(request.auth.uid))
+                && getAfter(/databases/$(database)/documents/referral_claims/$(request.auth.uid)).data.referrerUid == incoming().uid
+              ) ||
+              (
+                'communityId' in incoming()
+                && isValidId(incoming().communityId)
+                && isRoomAdmin(incoming().communityId)
+                && incoming().type in [
+                  'signal',
+                  'community_approved',
+                  'community_rejected',
+                  'community_kick',
+                  'community_mute',
+                  'community_unmute'
+                ]
+              )
+            )
           )
         );
 

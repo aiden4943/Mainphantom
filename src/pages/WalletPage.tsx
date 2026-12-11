@@ -1359,16 +1359,22 @@ export const WalletPage: React.FC = () => {
           <div className="rounded-3xl bg-[#14141B] border border-[#23232F] divide-y divide-[#23232F]">
             {transactions.slice(0, 8).map((tx) => {
               const positive =
-                ['deposit', 'transfer_in', 'bonus', 'referral', 'referral_bonus'].includes(tx.type) ||
+                ['deposit', 'transfer_in', 'bonus', 'referral', 'referral_bonus', 'admin_credit'].includes(tx.type) ||
                 (tx.amount > 0 && tx.type === 'trade_close');
               const isPeerTransfer = tx.type === 'transfer_out' || tx.type === 'transfer_in';
+              const typeLabel = tx.type === 'admin_credit' ? 'Admin Credit' : tx.type.replace('_', ' ');
               return (
                 <div key={tx.id} className="p-4 flex items-center justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-sm font-medium text-white truncate">{tx.note || tx.type}</div>
+                    <div className="text-sm font-medium text-white truncate">{tx.note || typeLabel}</div>
                     <div className="text-xs text-zinc-500">
-                      {tx.type.replace('_', ' ')} · {formatDateTime(tx.createdAt)}
+                      {typeLabel} · {formatDateTime(tx.createdAt)}
                     </div>
+                    {tx.type === 'admin_credit' && typeof tx.previousBalance === 'number' && typeof tx.newBalance === 'number' && (
+                      <div className="text-[11px] font-mono-tabular text-zinc-500">
+                        {formatUsd(tx.previousBalance)} → {formatUsd(tx.newBalance)} · Ref: {tx.opRef || tx.id}
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-2.5 shrink-0">
                     {isPeerTransfer && (
@@ -1393,7 +1399,9 @@ export const WalletPage: React.FC = () => {
                               : 'text-zinc-200'
                         }`}
                       >
-                        {tx.type === 'trade_close' ? formatSignedUsd(tx.amount) : formatUsd(tx.amount)}
+                        {tx.type === 'trade_close' || tx.type === 'admin_credit'
+                          ? formatSignedUsd(tx.amount)
+                          : formatUsd(tx.amount)}
                       </div>
                       <div className="text-[11px] text-zinc-500 capitalize">{tx.status}</div>
                     </div>

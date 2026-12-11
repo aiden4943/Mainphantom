@@ -1,23 +1,35 @@
 import React, { useState } from 'react';
-import { Bell, BellRing, CheckCheck, ChevronRight } from 'lucide-react';
+import { Bell, BellRing, CheckCheck, ChevronRight, ShieldCheck, X } from 'lucide-react';
 import { doc, updateDoc, writeBatch } from 'firebase/firestore';
 import { useNavigate } from 'react-router-dom';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../hooks/useAuth';
 import { db } from '../lib/firebase';
 import { formatDateTime } from '../lib/format';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type { NotificationItem } from '../types';
+
+function isAdminNotification(item: NotificationItem): boolean {
+  return (
+    item.senderRole === 'admin' ||
+    item.fromLabel === 'Admin' ||
+    item.type === 'admin_direct'
+  );
+}
 
 export const NotificationsPage: React.FC = () => {
   const { user, notifications, unreadCount } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
   const [busyAll, setBusyAll] = useState(false);
+  const [activeNotif, setActiveNotif] = useState<NotificationItem | null>(null);
   const [permState, setPermState] = useState<string>(
     typeof window !== 'undefined' && 'Notification' in window
       ? Notification.permission
       : 'unsupported'
   );
+
+  useBodyScrollLock(Boolean(activeNotif));
 
   const markOneRead = async (item: NotificationItem) => {
     if (!user || item.uid !== user.uid || item.read) return;
@@ -30,9 +42,11 @@ export const NotificationsPage: React.FC = () => {
 
   const handleOpen = async (item: NotificationItem) => {
     await markOneRead(item);
-    if (item.link) {
+    if (item.link && item.link !== '/notifications' && !isAdminNotification(item)) {
       navigate(item.link);
+      return;
     }
+    setActiveNotif({ ...item, read: true });
   };
 
   const handleMarkAllRead = async () => {
@@ -119,6 +133,7 @@ export const NotificationsPage: React.FC = () => {
         <div className="space-y-2.5">
           {notifications.map((item) => {
             const isUnread = item.uid === user?.uid && !item.read;
+            const fromAdmin = isAdminNotification(item);
             return (
               <div
                 key={item.id}
@@ -126,7 +141,10 @@ export const NotificationsPage: React.FC = () => {
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleOpen(item);
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    void handleOpen(item);
+                  }
                 }}
                 className={`rounded-2xl border p-4 flex items-start justify-between gap-3 cursor-pointer transition-colors ${
                   isUnread
@@ -134,26 +152,118 @@ export const NotificationsPage: React.FC = () => {
                     : 'bg-[#14141B] border-[#23232F] hover:border-[#2C2C3D]'
                 }`}
               >
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center gap-2">
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     {isUnread && <span className="w-2 h-2 rounded-full bg-[#AB9FF2] shrink-0" />}
                     <h2 className="text-sm font-semibold text-white truncate">{item.title}</h2>
+                    {fromAdmin && (
+                      <>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#AB9FF2]/15 border border-[#AB9FF2]/30 text-[#AB9FF2] text-[10px] font-bold uppercase shrink-0">
+                          <ShieldCheck className="w-3 h-3" />
+                          Admin
+                        </span>
+                        <span className="text-[11px] font-semibold text-zinc-300 shrink-0">
+                          From: Admin
+                        </span>
+                      </>
+                    )}
                     {item.uid === 'ALL' && (
                       <span className="text-[11px] font-medium text-[#AB9FF2] shrink-0">
                         Announcement
                       </span>
                     )}
                   </div>
-                  <p className="text-sm text-zinc-300 leading-relaxed">{item.message}</p>
+                  <p className="text-sm text-zinc-300 leading-relaxed whitespace-pre-wrap">
+                    {item.message}
+                  </p>
                   <div className="text-[11px] font-mono-tabular text-zinc-500">
                     {formatDateTime(item.createdAt)}
                   </div>
                 </div>
 
-                {item.link && <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0 mt-1" />}
+                <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0 mt-1" />
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Notification Reader Modal */}
+      {activeNotif && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setActiveNotif(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-3xl bg-[#14141B] border border-[#2C2C3D] p-5 sm:p-6 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  {isAdminNotification(activeNotif) && (
+                    <>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#AB9FF2]/15 border border-[#AB9FF2]/30 text-[#AB9FF2] text-[11px] font-bold uppercase">
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        Admin
+                      </span>
+                      <span className="text-xs font-semibold text-zinc-200">
+                        From: Admin
+                      </span>
+                    </>
+                  )}
+                  {activeNotif.uid === 'ALL' && (
+                    <span className="px-2 py-0.5 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-[11px] font-semibold">
+                      Announcement
+                    </span>
+                  )}
+                </div>
+                <h3 className="text-lg font-bold text-white break-words">{activeNotif.title}</h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close notification"
+                onClick={() => setActiveNotif(null)}
+                className="p-2 rounded-xl bg-[#1C1C26] text-zinc-400 hover:text-white shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl bg-[#1C1C26] border border-[#23232F] p-4 text-sm text-zinc-200 leading-relaxed whitespace-pre-wrap break-words">
+              {activeNotif.message}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
+              <span className="font-mono-tabular">{formatDateTime(activeNotif.createdAt)}</span>
+              {activeNotif.opRef && (
+                <span className="font-mono-tabular">Ref: {activeNotif.opRef}</span>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              {activeNotif.link && activeNotif.link !== '/notifications' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = activeNotif.link!;
+                    setActiveNotif(null);
+                    navigate(target);
+                  }}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold"
+                >
+                  View Related Page
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setActiveNotif(null)}
+                className="min-h-[40px] px-4 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-zinc-200 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

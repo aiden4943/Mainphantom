@@ -11,9 +11,14 @@ import type { UserProfile, UserWallet } from '../../types';
 interface AdminUsersPanelProps {
   users: UserProfile[];
   currentAdminUid: string;
+  walletsByUid?: Record<string, UserWallet | null>;
 }
 
-export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({ users, currentAdminUid }) => {
+export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
+  users,
+  currentAdminUid,
+  walletsByUid = {},
+}) => {
   const { showToast } = useToast();
   const [search, setSearch] = useState('');
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
@@ -33,15 +38,19 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({ users, current
   );
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase().replace(/^@/, '');
+    const raw = search.trim().toLowerCase();
+    const q = raw.replace(/^@/, '');
     if (!q) return users;
-    return users.filter(
-      (u) =>
+    return users.filter((u) => {
+      const email = (walletsByUid[u.uid]?.email || '').toLowerCase();
+      return (
         u.username.toLowerCase().includes(q) ||
         (u.displayName || '').toLowerCase().includes(q) ||
-        u.uid.toLowerCase().includes(q)
-    );
-  }, [users, search]);
+        u.uid.toLowerCase().includes(q) ||
+        email.includes(raw)
+      );
+    });
+  }, [users, walletsByUid, search]);
 
   const inspectUser = async (u: UserProfile) => {
     setSelectedUid(u.uid);
@@ -137,7 +146,7 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({ users, current
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search @username or UID..."
+            placeholder="Search @username, email, or UID..."
             className="w-full min-h-[42px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] pl-10 pr-3 text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
           />
         </div>

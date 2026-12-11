@@ -9,6 +9,7 @@ import type { TransactionRecord } from '../types';
 
 const TYPE_FILTERS = [
   'all',
+  'admin_credit',
   'deposit',
   'withdrawal',
   'transfer_in',
@@ -20,6 +21,11 @@ const TYPE_FILTERS = [
   'profit_transfer',
   'admin_adjust',
 ] as const;
+
+function formatTxTypeLabel(type: string): string {
+  if (type === 'admin_credit') return 'Admin Credit';
+  return type.replace('_', ' ');
+}
 
 export const TransactionsPage: React.FC = () => {
   const { user } = useAuth();
@@ -59,7 +65,7 @@ export const TransactionsPage: React.FC = () => {
     <div className="max-w-5xl mx-auto p-4 lg:p-6 space-y-5">
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Transactions</h1>
-        <p className="text-sm text-zinc-400">Complete ledger of deposits, withdrawals, transfers, trades &amp; bonuses</p>
+        <p className="text-sm text-zinc-400">Complete ledger of deposits, withdrawals, transfers, trades, admin credits &amp; bonuses</p>
       </div>
 
       <div className="flex items-center gap-2 scroll-x-fade pb-1">
@@ -74,7 +80,7 @@ export const TransactionsPage: React.FC = () => {
                 : 'bg-[#14141B] border border-[#23232F] text-zinc-300 hover:text-white'
             }`}
           >
-            {t.replace('_', ' ')}
+            {formatTxTypeLabel(t)}
           </button>
         ))}
       </div>
@@ -87,42 +93,73 @@ export const TransactionsPage: React.FC = () => {
         </div>
       ) : (
         <div className="rounded-3xl bg-[#14141B] border border-[#23232F] divide-y divide-[#23232F]">
-          {filtered.map((tx) => (
-            <div key={tx.id} className="p-4 flex items-center justify-between gap-4">
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-white truncate">{tx.note || tx.type}</div>
-                <div className="text-xs text-zinc-400">
-                  {tx.type.replace('_', ' ')} · {tx.balanceType} balance · {formatDateTime(tx.createdAt)}
+          {filtered.map((tx) => {
+            const isPositive =
+              tx.type === 'deposit' ||
+              tx.type === 'transfer_in' ||
+              tx.type === 'bonus' ||
+              tx.type === 'referral' ||
+              tx.type === 'referral_bonus' ||
+              tx.type === 'admin_credit';
+            return (
+              <div key={tx.id} className="p-4 flex items-center justify-between gap-4">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-white truncate">
+                      {tx.note || formatTxTypeLabel(tx.type)}
+                    </span>
+                    {tx.type === 'admin_credit' && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#22C55E]/15 text-[#22C55E] text-[10px] font-bold uppercase">
+                        Admin Credit
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-zinc-400">
+                    {formatTxTypeLabel(tx.type)} · {tx.balanceType} balance · {formatDateTime(tx.createdAt)}
+                  </div>
+                  {tx.type === 'admin_credit' && (
+                    <div className="text-[11px] font-mono-tabular text-zinc-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                      {typeof tx.previousBalance === 'number' && typeof tx.newBalance === 'number' && (
+                        <span>
+                          Balance: {formatUsd(tx.previousBalance)} → {formatUsd(tx.newBalance)}
+                        </span>
+                      )}
+                      {tx.adminUsername && <span>By: @{tx.adminUsername}</span>}
+                      <span>Ref: {tx.opRef || tx.id}</span>
+                    </div>
+                  )}
+                </div>
+                <div className="text-right shrink-0">
+                  <div
+                    className={`text-sm font-bold font-mono-tabular ${
+                      tx.type === 'trade_close'
+                        ? tx.amount >= 0
+                          ? 'text-[#22C55E]'
+                          : 'text-[#EF4444]'
+                        : isPositive
+                          ? 'text-[#22C55E]'
+                          : 'text-white'
+                    }`}
+                  >
+                    {tx.type === 'trade_close' || tx.type === 'admin_credit'
+                      ? formatSignedUsd(tx.amount)
+                      : formatUsd(tx.amount)}
+                  </div>
+                  <div
+                    className={`text-[11px] capitalize ${
+                      tx.status === 'completed'
+                        ? 'text-[#22C55E]'
+                        : tx.status === 'rejected'
+                          ? 'text-[#EF4444]'
+                          : 'text-amber-400'
+                    }`}
+                  >
+                    {tx.status}
+                  </div>
                 </div>
               </div>
-              <div className="text-right shrink-0">
-                <div
-                  className={`text-sm font-bold font-mono-tabular ${
-                    tx.type === 'trade_close'
-                      ? tx.amount >= 0
-                        ? 'text-[#22C55E]'
-                        : 'text-[#EF4444]'
-                      : tx.type === 'deposit' || tx.type === 'transfer_in' || tx.type === 'bonus' || tx.type === 'referral' || tx.type === 'referral_bonus'
-                        ? 'text-[#22C55E]'
-                        : 'text-white'
-                  }`}
-                >
-                  {tx.type === 'trade_close' ? formatSignedUsd(tx.amount) : formatUsd(tx.amount)}
-                </div>
-                <div
-                  className={`text-[11px] capitalize ${
-                    tx.status === 'completed'
-                      ? 'text-[#22C55E]'
-                      : tx.status === 'rejected'
-                        ? 'text-[#EF4444]'
-                        : 'text-amber-400'
-                  }`}
-                >
-                  {tx.status}
-                </div>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

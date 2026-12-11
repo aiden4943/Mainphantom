@@ -17,7 +17,12 @@ import {
 import { BOT_PERSONAS, makeDefaultScreenshotDataUrl } from '../botContent';
 import { callApi } from '../apiClient';
 import { db } from '../firebase';
-import type { DepositCryptoCoin, DepositTxVerification } from '../../types';
+import type {
+  DepositCryptoCoin,
+  DepositTxVerification,
+  UserProfile,
+  UserWallet,
+} from '../../types';
 import { buildTxClaimId } from './walletActions';
 import {
   asActionError,
@@ -36,6 +41,26 @@ import {
 async function getAdminUsername(uid: string): Promise<string> {
   const snap = await getDoc(doc(db, 'users', uid));
   return String(snap.data()?.username || 'Admin');
+}
+
+async function verifySiteAdminAccess(
+  uid: string,
+  email?: string | null
+): Promise<{ adminUsername: string }> {
+  const [adminDocSnap, userDocSnap] = await Promise.all([
+    getDoc(doc(db, 'admins', uid)),
+    getDoc(doc(db, 'users', uid)),
+  ]);
+  const userData = userDocSnap.data();
+  const role = String(userData?.role || 'user');
+  const allowed =
+    isOwnerEmail(email) || adminDocSnap.exists() || role === 'admin' || role === 'owner';
+  if (!allowed) {
+    throw new Error('Only authorized site admins can perform this action.');
+  }
+  return {
+    adminUsername: String(userData?.username || 'Admin'),
+  };
 }
 
 export async function verifyDepositOnChain(depositIdRaw: string): Promise<DepositTxVerification> {
@@ -416,6 +441,239 @@ export async function adjustBalance(params: {
     return { nextBal };
   } catch (err) {
     throw asActionError(err);
+  }
+}
+
+export interface AdminCreditResult {
+  txId: string;
+  targetUid: string;
+  targetUsername: string;
+  amount: number;
+  previousBalance: number;
+  newBalance: number;
+  adminUid: string;
+  adminUsername: string;
+  reason: string;
+}
+
+export async function adminCreditUserBalance(params: {
+  targetUid: string;
+  amount: number;
+  reason?: string;
+  requestId: string;
+}): Promise<AdminCreditResult> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+    const targetUid = sanitizeId(params.targetUid, 'user');
+    const rawAmount = safeNum(params.amount, 0.01, 10000000, 'credit amount');
+    const amount = Number(rawAmount.toFixed(2));
+    if (amount <= 0) {
+      throw new Error('Credit amount must be greater than $0.00.');
+    }
+    const reason = sanitizeText(params.reason, 200, '');
+    const reqId = sanitizeId(params.requestId, 'submission reference');
+    const txDocId = sanitizeId(`ac_${reqId}`, 'transaction reference');
+
+    const targetUserRef = doc(db, 'users', targetUid);
+    const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
+    const txRef = doc(db, 'transactions', txDocId);
+
+    let targetUsername = 'Trader';
+    let previousBalance = 0;
+    let newBalance = 0;
+
+    await runTransaction(db, async (tx) => {
+      const [uSnap, wSnap, existingTxSnap] = await Promise.all([
+        tx.get(targetUserRef),
+        tx.get(walletRef),
+        tx.get(txRef),
+      ]);
+
+      if (existingTxSnap.exists()) {
+        throw new Error('Duplicate credit prevented: this submission reference was already processed.');
+      }
+      if (!uSnap.exists() || !wSnap.exists()) {
+        throw new Error('Selected user account or wallet was not found.');
+      }
+
+      targetUsername = String(uSnap.data().username || 'Trader');
+      previousBalance = Number(Number(wSnap.data().mainBalance || 0).toFixed(2));
+      newBalance = Number((previousBalance + amount).toFixed(2));
+
+      tx.update(walletRef, {
+        mainBalance: newBalance,
+        lastOpType: 'admin_credit',
+        lastOpRef: txDocId,
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(txRef, {
+        uid: targetUid,
+        username: targetUsername,
+        type: 'admin_credit',
+        amount,
+        previousBalance,
+        newBalance,
+        balanceType: 'main',
+        status: 'completed',
+        note: reason ? `Admin Credit — ${reason}` : 'Admin Credit to Main Balance',
+        reason,
+        counterpartyUsername: adminUsername,
+        adminUid: user.uid,
+        adminUsername,
+        opRef: txDocId,
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'admin_credit',
+        targetId: targetUid,
+        details: `Credited $${amount.toFixed(2)} to @${targetUsername} Main Balance ($${previousBalance.toFixed(2)} -> $${newBalance.toFixed(2)}, ref: ${txDocId})${reason ? ` — ${reason}` : ''}`,
+      }),
+      pushAdminFeed({
+        category: 'admin',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} credited $${amount.toFixed(2)} to @${targetUsername}'s Main Balance (${txDocId})`,
+      }),
+    ]);
+
+    return {
+      txId: txDocId,
+      targetUid,
+      targetUsername,
+      amount,
+      previousBalance,
+      newBalance,
+      adminUid: user.uid,
+      adminUsername,
+      reason,
+    };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export interface AdminDirectNotificationResult {
+  notifId: string;
+  targetUid: string;
+  targetUsername: string;
+  title: string;
+  message: string;
+  adminUid: string;
+  adminUsername: string;
+}
+
+export async function sendAdminUserNotification(params: {
+  targetUid: string;
+  title: string;
+  message: string;
+  requestId: string;
+}): Promise<AdminDirectNotificationResult> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+    const targetUid = sanitizeId(params.targetUid, 'recipient user');
+    if (targetUid === 'ALL') {
+      throw new Error('Select a specific individual user recipient.');
+    }
+    const title = sanitizeText(params.title, 120);
+    const message = sanitizeText(params.message, 500);
+    if (!title) {
+      throw new Error('Notification title is required.');
+    }
+    if (!message) {
+      throw new Error('Notification message is required.');
+    }
+    const reqId = sanitizeId(params.requestId, 'notification reference');
+    const notifId = sanitizeId(`adn_${reqId}`, 'notification reference');
+
+    const targetUserRef = doc(db, 'users', targetUid);
+    const notifRef = doc(db, 'notifications', notifId);
+    let targetUsername = 'Trader';
+
+    await runTransaction(db, async (tx) => {
+      const [uSnap, existingNotifSnap] = await Promise.all([
+        tx.get(targetUserRef),
+        tx.get(notifRef),
+      ]);
+      if (existingNotifSnap.exists()) {
+        throw new Error('Duplicate notification prevented: this message was already sent.');
+      }
+      if (!uSnap.exists()) {
+        throw new Error('Selected recipient user was not found.');
+      }
+      targetUsername = String(uSnap.data().username || 'Trader');
+
+      tx.set(notifRef, {
+        uid: targetUid,
+        title,
+        message,
+        type: 'admin_direct',
+        fromLabel: 'Admin',
+        senderRole: 'admin',
+        senderUsername: adminUsername,
+        adminUid: user.uid,
+        opRef: notifId,
+        read: false,
+        link: '/notifications',
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'admin_send_notification',
+        targetId: targetUid,
+        details: `Sent notification "${title}" to @${targetUsername} (ref: ${notifId})`,
+      }),
+      pushAdminFeed({
+        category: 'admin',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} sent direct notification "${title}" to @${targetUsername}`,
+      }),
+    ]);
+
+    return {
+      notifId,
+      targetUid,
+      targetUsername,
+      title,
+      message,
+      adminUid: user.uid,
+      adminUsername,
+    };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function adminLookupUserRecord(
+  uidRaw: string
+): Promise<{ profile: UserProfile; wallet: UserWallet | null } | null> {
+  try {
+    const user = requireAuthUser();
+    await verifySiteAdminAccess(user.uid, user.email);
+    const uid = sanitizeId(uidRaw, 'user ID');
+    const [uSnap, wSnap] = await Promise.all([
+      getDoc(doc(db, 'users', uid)),
+      getDoc(doc(db, 'users', uid, 'private', 'wallet')),
+    ]);
+    if (!uSnap.exists()) return null;
+    return {
+      profile: uSnap.data() as UserProfile,
+      wallet: wSnap.exists() ? (wSnap.data() as UserWallet) : null,
+    };
+  } catch {
+    return null;
   }
 }
 

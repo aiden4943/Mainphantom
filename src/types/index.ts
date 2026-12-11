@@ -127,11 +127,16 @@ export interface TransactionRecord {
   username: string;
   type: string;
   amount: number;
+  previousBalance?: number;
+  newBalance?: number;
   fee?: number;
   balanceType: 'main' | 'profit';
   status: 'pending' | 'completed' | 'rejected';
   note: string;
+  reason?: string;
   counterpartyUsername?: string;
+  adminUid?: string;
+  adminUsername?: string;
   opRef?: string;
   createdAt?: unknown;
 }
@@ -258,6 +263,10 @@ export interface NotificationItem {
   type: string;
   communityId?: string;
   opRef?: string;
+  fromLabel?: string;
+  senderRole?: 'admin' | 'system';
+  senderUsername?: string;
+  adminUid?: string;
   read: boolean;
   link?: string;
   createdAt?: unknown;
