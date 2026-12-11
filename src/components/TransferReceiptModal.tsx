@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
   CheckCircle2,
   Copy,
   Download,
+  ExternalLink,
   FileText,
   Image as ImageIcon,
   MessageCircle,
@@ -12,11 +13,10 @@ import {
 } from 'lucide-react';
 import { useToast } from './Toast';
 import {
-  buildWhatsAppShareUrl,
+  copyReceiptImageToClipboard,
   downloadBlob,
   formatReceiptCurrency,
   formatReceiptDateTime,
-  formatReceiptSummaryText,
   receiptToPdfBlob,
   receiptToPngBlob,
   shareOrDownloadReceiptFile,
@@ -35,6 +35,13 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
   const { showToast } = useToast();
   const [exporting, setExporting] = useState<string | null>(null);
   const [copiedTx, setCopiedTx] = useState(false);
+  const [whatsappNotice, setWhatsappNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setWhatsappNotice(null);
+    setCopiedTx(false);
+    setExporting(null);
+  }, [receipt?.transactionId]);
 
   if (!receipt) return null;
 
@@ -42,7 +49,6 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
   const cleanTo = `@${receipt.toUsername.replace(/^@/, '')}`;
   const shortId = receipt.transactionId.slice(0, 10);
   const formattedDate = formatReceiptDateTime(receipt.timestampMs);
-  const whatsappUrl = buildWhatsAppShareUrl(receipt);
 
   const handleCopyTxId = async () => {
     try {
@@ -55,12 +61,21 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
     }
   };
 
-  const handleCopySummary = async () => {
+  const handleCopyReceiptImage = async () => {
+    setExporting('copy-img');
     try {
-      await navigator.clipboard.writeText(formatReceiptSummaryText(receipt));
-      showToast('Full receipt details copied', 'success');
-    } catch {
-      showToast('Unable to copy receipt details.', 'error');
+      const blob = await receiptToPngBlob(receipt);
+      const copied = await copyReceiptImageToClipboard(blob);
+      if (copied) {
+        showToast('Receipt image copied — paste directly into WhatsApp or any chat', 'success');
+      } else {
+        downloadBlob(blob, `PhantomTradex-Receipt-${shortId}.png`);
+        showToast('Clipboard image unavailable here — PNG downloaded instead', 'info');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to copy receipt image.', 'error');
+    } finally {
+      setExporting(null);
     }
   };
 
@@ -82,9 +97,45 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
     try {
       const blob = await receiptToPdfBlob(receipt);
       downloadBlob(blob, `PhantomTradex-Receipt-${shortId}.pdf`);
-      showToast('Receipt saved as PDF', 'success');
+      showToast('Image-form PDF receipt saved', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to generate PDF.', 'error');
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const handleShareWhatsAppImage = async () => {
+    setExporting('whatsapp-img');
+    setWhatsappNotice(null);
+    try {
+      const blob = await receiptToPngBlob(receipt);
+      const filename = `PhantomTradex-Receipt-${shortId}.png`;
+      const outcome = await shareOrDownloadReceiptFile({
+        blob,
+        filename,
+        mimeType: 'image/png',
+      });
+      if (outcome === 'shared') {
+        showToast('Receipt image shared', 'success');
+        return;
+      }
+      if (outcome === 'cancelled') return;
+
+      const copied = await copyReceiptImageToClipboard(blob);
+      setWhatsappNotice(
+        copied
+          ? 'Receipt PNG copied to clipboard and downloaded. Open WhatsApp and paste or attach the image.'
+          : 'Receipt PNG downloaded. Open WhatsApp and attach the saved PNG image.'
+      );
+      showToast(
+        copied
+          ? 'Receipt image copied & saved — paste or attach in WhatsApp'
+          : 'Receipt image saved — attach the PNG in WhatsApp',
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to prepare receipt image.', 'error');
     } finally {
       setExporting(null);
     }
@@ -98,12 +149,17 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
         blob,
         filename: `PhantomTradex-Receipt-${shortId}.png`,
         mimeType: 'image/png',
-        receipt,
       });
-      if (outcome === 'downloaded') {
-        showToast('PNG image downloaded — attach it in WhatsApp or any app.', 'info');
-      } else if (outcome === 'shared') {
+      if (outcome === 'shared') {
         showToast('Receipt image shared', 'success');
+      } else if (outcome === 'downloaded') {
+        const copied = await copyReceiptImageToClipboard(blob);
+        showToast(
+          copied
+            ? 'PNG image copied & saved — paste or attach in any app'
+            : 'PNG image saved — attach it in any app',
+          'info'
+        );
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to share image.', 'error');
@@ -120,34 +176,17 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
         blob,
         filename: `PhantomTradex-Receipt-${shortId}.pdf`,
         mimeType: 'application/pdf',
-        receipt,
       });
-      if (outcome === 'downloaded') {
-        showToast('PDF receipt downloaded — attach it in WhatsApp or any app.', 'info');
-      } else if (outcome === 'shared') {
-        showToast('Receipt PDF shared', 'success');
+      if (outcome === 'shared') {
+        showToast('Image-form PDF receipt shared', 'success');
+      } else if (outcome === 'downloaded') {
+        showToast('Image-form PDF downloaded — attach it in WhatsApp or any app', 'info');
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to share PDF.', 'error');
     } finally {
       setExporting(null);
     }
-  };
-
-  const handleShareAnywhere = async () => {
-    const text = formatReceiptSummaryText(receipt);
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      try {
-        await navigator.share({
-          title: 'PhantomTradex Transfer Receipt',
-          text,
-        });
-        return;
-      } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
-      }
-    }
-    await handleCopySummary();
   };
 
   return (
@@ -251,11 +290,40 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
             )}
           </div>
 
-          {/* Share & Download Controls */}
+          {/* Share & Download Controls (Image PNG + Image-based PDF) */}
           <div className="space-y-2.5 pt-1">
             <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Save or Share Receipt
+              Share or Save Receipt (Image &amp; PDF)
             </div>
+
+            <button
+              type="button"
+              onClick={() => void handleShareWhatsAppImage()}
+              disabled={exporting !== null}
+              className="w-full min-h-[46px] px-4 rounded-2xl bg-[#22C55E]/15 border border-[#22C55E]/40 hover:bg-[#22C55E]/25 text-[#4ADE80] font-bold text-xs flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-60 transition-colors"
+            >
+              <MessageCircle className="w-4 h-4 shrink-0" />
+              <span>
+                {exporting === 'whatsapp-img'
+                  ? 'Preparing Receipt Image...'
+                  : 'Share Receipt Image to WhatsApp'}
+              </span>
+            </button>
+
+            {whatsappNotice && (
+              <div className="rounded-2xl bg-[#1B1B26] border border-[#22C55E]/30 p-3 text-xs text-zinc-200 flex items-center justify-between gap-3">
+                <span className="leading-snug">{whatsappNotice}</span>
+                <a
+                  href="https://wa.me/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[34px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] font-bold text-[11px] flex items-center gap-1 whitespace-nowrap shrink-0"
+                >
+                  <span>Open WhatsApp</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2.5">
               <button
@@ -264,7 +332,7 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
                 disabled={exporting !== null}
                 className="min-h-[44px] px-3 rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60 transition-colors"
               >
-                <ImageIcon className="w-4 h-4 shrink-0" />
+                <Share2 className="w-4 h-4 shrink-0" />
                 <span>{exporting === 'share-png' ? 'Preparing...' : 'Share Image'}</span>
               </button>
 
@@ -299,34 +367,14 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <a
-                href={whatsappUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[44px] px-3 rounded-2xl bg-[#22C55E]/15 border border-[#22C55E]/35 hover:bg-[#22C55E]/25 text-[#4ADE80] font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-              >
-                <MessageCircle className="w-4 h-4 shrink-0" />
-                <span>WhatsApp</span>
-              </a>
-
-              <button
-                type="button"
-                onClick={() => void handleShareAnywhere()}
-                className="min-h-[44px] px-3 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-white font-semibold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-              >
-                <Share2 className="w-4 h-4 text-[#AB9FF2] shrink-0" />
-                <span>Share Anywhere</span>
-              </button>
-            </div>
-
             <button
               type="button"
-              onClick={() => void handleCopySummary()}
-              className="w-full min-h-[40px] rounded-xl bg-transparent hover:bg-[#1C1C26] text-zinc-400 hover:text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+              onClick={() => void handleCopyReceiptImage()}
+              disabled={exporting !== null}
+              className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] hover:bg-[#232330] border border-[#2C2C3D] text-zinc-200 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-60 transition-colors"
             >
-              <Copy className="w-3.5 h-3.5" />
-              <span>Copy Text Summary</span>
+              <ImageIcon className="w-3.5 h-3.5 text-[#AB9FF2]" />
+              <span>{exporting === 'copy-img' ? 'Copying Image...' : 'Copy Receipt Image'}</span>
             </button>
           </div>
         </div>

@@ -322,12 +322,12 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
 
 /**
  * Wraps the crisp high-DPI receipt canvas JPEG image stream inside a standards-compliant
- * standalone PDF 1.4 binary document so it opens reliably in Chrome, Safari, iOS, Android,
- * Adobe Acrobat, and WhatsApp document sharing without relying on popup windows.
+ * standalone PDF 1.4 binary document sized edge-to-edge to the receipt image so the
+ * exported PDF renders cleanly in image form without blank page margins.
  */
 export async function receiptToPdfBlob(receipt: TransferReceiptData): Promise<Blob> {
   const canvas = renderReceiptCanvas(receipt);
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.95);
   const base64 = dataUrl.split(',')[1] || '';
   const binary = atob(base64);
   const imgBytes = new Uint8Array(binary.length);
@@ -339,15 +339,11 @@ export async function receiptToPdfBlob(receipt: TransferReceiptData): Promise<Bl
   const imgW = canvas.width;
   const imgH = canvas.height;
 
-  // Center receipt cleanly on a US Letter page (612 x 792 pt) with generous breathing margin
-  const pageW = 612;
-  const pageH = 792;
-  const targetW = 390;
-  const targetH = Math.round((targetW * imgH) / imgW);
-  const posX = Math.round((pageW - targetW) / 2);
-  const posY = Math.round((pageH - targetH) / 2);
+  // Full-bleed PDF page dimensions matching the receipt image (1 pt = 2 px at 2x scale)
+  const pageW = Math.round(imgW / 2);
+  const pageH = Math.round(imgH / 2);
 
-  const contentStream = `q\n${targetW} 0 0 ${targetH} ${posX} ${posY} cm\n/Im0 Do\nQ\n`;
+  const contentStream = `q\n${pageW} 0 0 ${pageH} 0 0 cm\n/Im0 Do\nQ\n`;
 
   const objects: Array<{ id: number; body: Uint8Array }> = [
     {
@@ -424,13 +420,29 @@ export function downloadBlob(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
+export async function copyReceiptImageToClipboard(blob: Blob): Promise<boolean> {
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.write === 'function' &&
+      typeof ClipboardItem !== 'undefined'
+    ) {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export async function shareOrDownloadReceiptFile(params: {
   blob: Blob;
   filename: string;
   mimeType: string;
-  receipt: TransferReceiptData;
 }): Promise<'shared' | 'downloaded' | 'cancelled'> {
-  const { blob, filename, mimeType, receipt } = params;
+  const { blob, filename, mimeType } = params;
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
       const file = new File([blob], filename, { type: mimeType });
@@ -439,7 +451,6 @@ export async function shareOrDownloadReceiptFile(params: {
       if (canShareFiles) {
         await navigator.share({
           title: 'PhantomTradex Transfer Receipt',
-          text: formatReceiptSummaryText(receipt),
           files: [file],
         });
         return 'shared';
