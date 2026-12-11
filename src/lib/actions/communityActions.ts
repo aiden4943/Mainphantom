@@ -28,9 +28,11 @@ import {
 } from '../botContent';
 import { getSeededCommunityCounts } from '../communityCounts';
 import { db } from '../firebase';
+import type { CommunityRuleItem, CommunitySystemEvent } from '../../types';
 import {
   asActionError,
   createNotification,
+  isOwnerEmail,
   normalizePlatformSettings,
   pushAdminFeed,
   pushAuditLog,
@@ -39,6 +41,42 @@ import {
   sanitizeId,
   sanitizeText,
 } from './common';
+
+async function emitSystemMessage(params: {
+  communityId: string;
+  actorUid: string;
+  systemEvent: CommunitySystemEvent;
+  text: string;
+  targetUid?: string;
+  targetUsername?: string;
+  deterministicId?: string;
+}): Promise<void> {
+  const payload = {
+    authorId: params.actorUid,
+    authorUsername: 'System',
+    authorAvatar: '',
+    isAdmin: false,
+    isBot: false,
+    isSystem: true,
+    systemEvent: params.systemEvent,
+    ...(params.targetUid ? { targetUid: params.targetUid } : {}),
+    ...(params.targetUsername ? { targetUsername: params.targetUsername } : {}),
+    text: sanitizeText(params.text, 500),
+    visibleAt: Date.now(),
+    cancelled: false,
+    createdAt: serverTimestamp(),
+  };
+
+  if (params.deterministicId) {
+    const ref = doc(db, 'communities_state', params.communityId, 'messages', params.deterministicId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, payload);
+    }
+  } else {
+    await addDoc(collection(db, 'communities_state', params.communityId, 'messages'), payload);
+  }
+}
 
 async function cancelPendingBotMessages(communityId: string): Promise<number> {
   const now = Date.now();
@@ -93,6 +131,11 @@ export async function ensureRoom(params: {
     if (snap.exists()) return;
 
     const seed = getSeededCommunityCounts(communityId);
+    const defaultRulesList: CommunityRuleItem[] = [
+      { id: 'rule_1', title: 'Respect every trader', body: 'Keep discussions constructive across all sessions.', updatedAtMs: Date.now() },
+      { id: 'rule_2', title: 'Manage your own risk', body: 'Verify entries, leverage, and stop-loss levels before trading.', updatedAtMs: Date.now() },
+      { id: 'rule_3', title: 'Zero spam or phishing', body: 'No external referral links, impersonation, or unsolicited DMs.', updatedAtMs: Date.now() },
+    ];
     await setDoc(roomRef, {
       id: communityId,
       name: sanitizeText(params.name, 80, communityId),
@@ -106,7 +149,8 @@ export async function ensureRoom(params: {
       botCount: 24,
       activityLevel: 'medium',
       rules:
-        '1. Be respectful to all traders.\n2. Manage your own risk and verify entries.\n3. No spam, external referral links, or unsolicited DMs.',
+        '1. Respect every trader — Keep discussions constructive across all sessions.\n2. Manage your own risk — Verify entries, leverage, and stop-loss levels before trading.\n3. Zero spam or phishing — No external referral links, impersonation, or unsolicited DMs.',
+      rulesList: defaultRulesList,
       pinnedMessage: null,
       leaseHolder: '',
       leaseUntil: 0,
@@ -115,6 +159,263 @@ export async function ensureRoom(params: {
     });
   } catch {
     // Non-fatal
+  }
+}
+
+export async function saveCommunityRules(params: {
+  communityId: string;
+  rulesList: Array<{ id?: string; title: string; body: string }>;
+}): Promise<{ rulesList: CommunityRuleItem[]; rulesText: string }> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const userSnap = await getDoc(doc(db, 'users', user.uid));
+    const actorUsername = String(userSnap.data()?.username || 'Admin');
+
+    const now = Date.now();
+    const cleaned: CommunityRuleItem[] = params.rulesList
+      .slice(0, 30)
+      .map((item, idx) => ({
+        id: sanitizeId(item.id || `rule_${idx + 1}_${now}`, 'rule'),
+        title: sanitizeText(item.title, 80, ''),
+        body: sanitizeText(item.body, 280, ''),
+        updatedAtMs: now,
+      }))
+      .filter((r) => r.title.length > 0 || r.body.length > 0);
+
+    const rulesText =
+      cleaned.length > 0
+        ? cleaned
+            .map((r, idx) => `${idx + 1}. ${r.title}${r.body ? ` — ${r.body}` : ''}`)
+            .join('\n')
+            .slice(0, 3900)
+        : 'Follow community guidelines and manage risk responsibly.';
+
+    await updateDoc(doc(db, 'communities_state', communityId), {
+      rulesList: cleaned,
+      rules: rulesText,
+      updatedAt: serverTimestamp(),
+    });
+
+    await Promise.all([
+      emitSystemMessage({
+        communityId,
+        actorUid: user.uid,
+        systemEvent: 'rules_updated',
+        text: `@${actorUsername} updated the community rules (${cleaned.length} rule${cleaned.length === 1 ? '' : 's'})`,
+      }),
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername: actorUsername,
+        action: 'update_community_rules',
+        targetId: communityId,
+        details: `Saved ${cleaned.length} rules for ${communityId}`,
+      }),
+    ]);
+
+    return { rulesList: cleaned, rulesText };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function syncCommunityBots(params: {
+  communityId: string;
+  count?: number;
+}): Promise<{ added: number; totalBots: number }> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const targetCount = Math.min(BOT_PERSONAS.length, Math.max(1, Number(params.count || 12)));
+
+    const [roomSnap, existingMembersSnap] = await Promise.all([
+      getDoc(doc(db, 'communities_state', communityId)),
+      getDocs(query(collection(db, 'communities_state', communityId, 'members'), limit(200))),
+    ]);
+
+    const existingIds = new Set(existingMembersSnap.docs.map((d) => d.id));
+    const existingBotDocs = existingMembersSnap.docs.filter((d) => Boolean(d.data().isBot));
+    const toAdd = BOT_PERSONAS.filter((p) => !existingIds.has(p.id)).slice(
+      0,
+      Math.max(0, targetCount - existingBotDocs.length)
+    );
+
+    if (toAdd.length === 0) {
+      return { added: 0, totalBots: existingBotDocs.length };
+    }
+
+    const batch = writeBatch(db);
+    const now = Date.now();
+    for (let i = 0; i < toAdd.length; i++) {
+      const bot = toAdd[i];
+      batch.set(doc(db, 'communities_state', communityId, 'members', bot.id), {
+        uid: bot.id,
+        username: bot.username,
+        displayName: bot.username,
+        avatar: '',
+        isBot: true,
+        botStyle: bot.style,
+        status: 'approved',
+        role: 'member',
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'communities_state', communityId, 'messages', `sys_bot_join_${bot.id}`), {
+        authorId: user.uid,
+        authorUsername: 'System',
+        authorAvatar: '',
+        isAdmin: false,
+        isBot: false,
+        isSystem: true,
+        systemEvent: 'bot_join',
+        targetUid: bot.id,
+        targetUsername: bot.username,
+        text: `${bot.username} was added to the group.`,
+        visibleAt: now,
+        cancelled: false,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    const totalBots = existingBotDocs.length + toAdd.length;
+    if (roomSnap.exists()) {
+      batch.update(doc(db, 'communities_state', communityId), {
+        botCount: totalBots,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+
+    return { added: toAdd.length, totalBots };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function addCommunityBot(params: {
+  communityId: string;
+  username: string;
+  style?: 'cautious' | 'hype' | 'newbie' | 'veteran' | 'skeptic';
+}): Promise<{ botId: string; username: string }> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const cleanHandle = sanitizeText(params.username, 32)
+      .replace(/^@/, '')
+      .replace(/[^a-zA-Z0-9_]/g, '_')
+      .toLowerCase();
+    if (cleanHandle.length < 2) {
+      throw new Error('Enter a valid bot username (at least 2 alphanumeric characters).');
+    }
+
+    const botId = cleanHandle.startsWith('bot_') ? cleanHandle : `bot_${cleanHandle}`;
+    if (botId.length > 64) {
+      throw new Error('Bot username is too long.');
+    }
+
+    const botRef = doc(db, 'communities_state', communityId, 'members', botId);
+    const roomRef = doc(db, 'communities_state', communityId);
+    const joinMsgRef = doc(db, 'communities_state', communityId, 'messages', `sys_bot_join_${botId}`);
+
+    await runTransaction(db, async (tx) => {
+      const [botSnap, roomSnap, joinMsgSnap] = await Promise.all([
+        tx.get(botRef),
+        tx.get(roomRef),
+        tx.get(joinMsgRef),
+      ]);
+      if (botSnap.exists()) {
+        throw new Error(`Bot @${cleanHandle} is already a member of this community.`);
+      }
+
+      tx.set(botRef, {
+        uid: botId,
+        username: cleanHandle,
+        displayName: cleanHandle,
+        avatar: '',
+        isBot: true,
+        botStyle: params.style || 'veteran',
+        status: 'approved',
+        role: 'member',
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (roomSnap.exists()) {
+        tx.update(roomRef, {
+          memberBase: increment(1),
+          botCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (!joinMsgSnap.exists()) {
+        tx.set(joinMsgRef, {
+          authorId: user.uid,
+          authorUsername: 'System',
+          authorAvatar: '',
+          isAdmin: false,
+          isBot: false,
+          isSystem: true,
+          systemEvent: 'bot_join',
+          targetUid: botId,
+          targetUsername: cleanHandle,
+          text: `${cleanHandle} was added to the group.`,
+          visibleAt: Date.now(),
+          cancelled: false,
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+
+    return { botId, username: cleanHandle };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function removeCommunityBot(params: {
+  communityId: string;
+  botId: string;
+}): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const botId = sanitizeId(params.botId, 'bot');
+    if (!botId.startsWith('bot_')) {
+      throw new Error('Only bot participant records can be removed with this control.');
+    }
+
+    const botRef = doc(db, 'communities_state', communityId, 'members', botId);
+    const roomRef = doc(db, 'communities_state', communityId);
+    let botUsername = botId;
+
+    await runTransaction(db, async (tx) => {
+      const [botSnap, roomSnap] = await Promise.all([tx.get(botRef), tx.get(roomRef)]);
+      if (!botSnap.exists()) throw new Error('Bot member not found.');
+      botUsername = String(botSnap.data().username || botId);
+
+      tx.delete(botRef);
+      if (roomSnap.exists()) {
+        const curBots = Math.max(0, Number(roomSnap.data().botCount || 0) - 1);
+        const curMembers = Math.max(1, Number(roomSnap.data().memberBase || 1) - 1);
+        tx.update(roomRef, {
+          botCount: curBots,
+          memberBase: curMembers,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+
+    await emitSystemMessage({
+      communityId,
+      actorUid: user.uid,
+      systemEvent: 'member_remove',
+      targetUid: botId,
+      targetUsername: botUsername,
+      text: `${botUsername} left the group.`,
+    });
+  } catch (err) {
+    throw asActionError(err);
   }
 }
 
@@ -856,14 +1157,29 @@ export async function adminMemberAction(params: {
     const targetUid = sanitizeId(params.targetUid, 'member');
     const memberAction = params.memberAction;
 
-    const adminSnap = await getDoc(doc(db, 'users', user.uid));
+    const [adminSnap, adminRegistrySnap] = await Promise.all([
+      getDoc(doc(db, 'users', user.uid)),
+      getDoc(doc(db, 'admins', user.uid)),
+    ]);
     const adminUsername = String(adminSnap.data()?.username || 'Admin');
+    const callerRole = String(adminSnap.data()?.role || 'user');
+    const isSiteAdmin =
+      isOwnerEmail(user.email) ||
+      adminRegistrySnap.exists() ||
+      callerRole === 'admin' ||
+      callerRole === 'owner';
+
+    if ((memberAction === 'promote' || memberAction === 'demote') && !isSiteAdmin) {
+      throw new Error('Only platform administrators can promote or demote Community Admins.');
+    }
+
     const roomRef = doc(db, 'communities_state', communityId);
     const targetUserRef = doc(db, 'users', targetUid);
     const roomMemRef = doc(db, 'communities_state', communityId, 'members', targetUid);
     const userMemRef = doc(db, 'users', targetUid, 'memberships', communityId);
 
     let targetUsername = 'Trader';
+    let targetDisplayName = 'Trader';
     let roomName = communityId;
 
     await runTransaction(db, async (tx) => {
@@ -874,6 +1190,7 @@ export async function adminMemberAction(params: {
       ]);
       if (!targetUserSnap.exists()) throw new Error('Member account not found.');
       targetUsername = String(targetUserSnap.data().username || 'Trader');
+      targetDisplayName = String(targetUserSnap.data().displayName || targetUsername);
       roomName = String(roomSnap.data()?.name || communityId);
 
       if (memberAction === 'kick') {
@@ -898,8 +1215,15 @@ export async function adminMemberAction(params: {
           },
           { merge: true }
         );
-        if (roomSnap.exists() && roomMemSnap.exists() && roomMemSnap.data().status === 'approved') {
-          tx.update(roomRef, { memberBase: increment(-1), updatedAt: serverTimestamp() });
+        if (
+          roomSnap.exists() &&
+          roomMemSnap.exists() &&
+          (roomMemSnap.data().status === 'approved' || roomMemSnap.data().status === 'muted')
+        ) {
+          tx.update(roomRef, {
+            memberBase: Math.max(1, Number(roomSnap.data().memberBase || 1) - 1),
+            updatedAt: serverTimestamp(),
+          });
         }
         return;
       }
@@ -930,6 +1254,49 @@ export async function adminMemberAction(params: {
         throw new Error('Unsupported member action.');
       }
     });
+
+    // If demoted from Community Admin and user has no remaining admin rooms, return role cleanly to 'user'
+    if (memberAction === 'demote') {
+      const remainingAdminRooms = await getDocs(
+        query(collection(db, 'users', targetUid, 'memberships'), where('role', '==', 'admin'), limit(1))
+      ).catch(() => null);
+      if (remainingAdminRooms && remainingAdminRooms.empty) {
+        const refreshedTarget = await getDoc(targetUserRef);
+        if (refreshedTarget.exists() && refreshedTarget.data().role === 'community_admin') {
+          await updateDoc(targetUserRef, { role: 'user', updatedAt: serverTimestamp() }).catch(() => {});
+        }
+      }
+    }
+
+    // Emit chronological room notice for kicks and admin role updates
+    if (memberAction === 'kick') {
+      await emitSystemMessage({
+        communityId,
+        actorUid: user.uid,
+        systemEvent: 'member_remove',
+        targetUid,
+        targetUsername,
+        text: `${targetDisplayName} left the group.`,
+      }).catch(() => {});
+    } else if (memberAction === 'promote') {
+      await emitSystemMessage({
+        communityId,
+        actorUid: user.uid,
+        systemEvent: 'admin_updated',
+        targetUid,
+        targetUsername,
+        text: `@${targetUsername} is now a Community Admin.`,
+      }).catch(() => {});
+    } else if (memberAction === 'demote') {
+      await emitSystemMessage({
+        communityId,
+        actorUid: user.uid,
+        systemEvent: 'admin_updated',
+        targetUid,
+        targetUsername,
+        text: `@${targetUsername} is no longer a Community Admin.`,
+      }).catch(() => {});
+    }
 
     const notifMessages: Record<string, string> = {
       kick: `You were removed from ${roomName}.`,

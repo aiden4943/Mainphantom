@@ -1,51 +1,127 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
+  ArrowDownLeft,
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
+  CandlestickChart,
   Check,
+  Clock,
   Copy,
+  ExternalLink,
+  Receipt,
+  RefreshCw,
   Search,
+  Send,
   Wallet,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { SkeletonBox } from '../components/Skeleton';
 import { useToast } from '../components/Toast';
+import { TransferReceiptModal } from '../components/TransferReceiptModal';
 import { useAuth } from '../hooks/useAuth';
+import { useLiveCryptoPrices } from '../hooks/useLiveCryptoPrices';
+import { callApi } from '../lib/apiClient';
 import {
   lookupRecipient,
   moveProfitBalance,
   requestDeposit,
   requestWithdrawal,
+  submitDepositTxHash,
   transferUser,
 } from '../lib/actions/walletActions';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
-import { formatDateTime, formatSignedUsd, formatUsd } from '../lib/format';
-import type { DepositRequest, TransactionRecord, WithdrawalRequest } from '../types';
+import { formatDateTime, formatSignedUsd, formatUsd, toMillis } from '../lib/format';
+import type { TransferReceiptData } from '../lib/receiptExport';
+import type { DepositCryptoCoin, DepositRequest, DepositStatus, TransactionRecord, WithdrawalRequest } from '../types';
 
-type WalletTab = 'overview' | 'deposit' | 'withdraw' | 'transfer' | 'profit';
+type WalletTab = 'overview' | 'deposit' | 'withdraw' | 'transfer' | 'receive' | 'profit';
+
+interface ServerQuoteResponse {
+  ok: boolean;
+  quote: {
+    quoteId: string;
+    coin: DepositCryptoCoin;
+    usdAmount: number;
+    quotedPriceUsd: number;
+    cryptoAmount: number;
+    provider: string;
+    priceUpdatedAtMs: number;
+    issuedAtMs: number;
+    expiresAtMs: number;
+    signature: string;
+  };
+}
+
+function statusLabel(status: DepositStatus | string): { label: string; cls: string } {
+  switch (status) {
+    case 'confirmed':
+    case 'approved':
+      return { label: 'Confirmed', cls: 'bg-[#22C55E]/15 text-[#4ADE80] border-[#22C55E]/30' };
+    case 'under_review':
+      return { label: 'Under Review', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' };
+    case 'rejected':
+      return { label: 'Rejected', cls: 'bg-[#EF4444]/15 text-[#F87171] border-[#EF4444]/30' };
+    default:
+      return { label: 'Pending', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' };
+  }
+}
+
+function explorerTxUrl(coin: string | undefined, txHash: string): string {
+  const clean = txHash.trim();
+  if (String(coin).toUpperCase() === 'SOL') {
+    return `https://solscan.io/tx/${clean}`;
+  }
+  return `https://mempool.space/tx/${clean}`;
+}
 
 export const WalletPage: React.FC = () => {
-  const { user, wallet, walletLoading, settings } = useAuth();
+  const { user, profile, wallet, walletLoading, settings } = useAuth();
   const { showToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const activeTab = (searchParams.get('tab') as WalletTab) || 'overview';
+  const rawTab = searchParams.get('tab') as WalletTab | null;
+  const activeTab: WalletTab =
+    rawTab && ['overview', 'deposit', 'withdraw', 'transfer', 'receive', 'profit'].includes(rawTab)
+      ? rawTab
+      : 'overview';
   const setTab = (tab: WalletTab) => setSearchParams(tab === 'overview' ? {} : { tab });
 
   const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
 
-  // Virtual top-up form
+  // Live crypto prices (zero hardcoded fallback!)
+  const livePrices = useLiveCryptoPrices(settings.priceRefreshSeconds);
+  const activeDepositCoin: DepositCryptoCoin = settings.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
+  const activeReceivingAddress = (
+    activeDepositCoin === 'SOL'
+      ? settings.solDepositAddress || settings.depositAddress
+      : settings.btcDepositAddress || settings.depositAddress
+  ).trim();
+  const activeLivePriceUsd = activeDepositCoin === 'SOL' ? livePrices.solUsd : livePrices.btcUsd;
+  const activePriceUpdatedMs =
+    activeDepositCoin === 'SOL' ? livePrices.solUpdatedAtMs : livePrices.btcUpdatedAtMs;
+  const cryptoDecimals = activeDepositCoin === 'BTC' ? 8 : 6;
+
+  // Deposit form + txHash submission
   const [depAmount, setDepAmount] = useState('100');
+  const [depTxHash, setDepTxHash] = useState('');
   const [depNote, setDepNote] = useState('');
   const [copiedAddr, setCopiedAddr] = useState(false);
+  const [copiedCryptoAmt, setCopiedCryptoAmt] = useState<string | null>(null);
+  const [txDraftByDeposit, setTxDraftByDeposit] = useState<Record<string, string>>({});
+  const [submittingTxFor, setSubmittingTxFor] = useState<string | null>(null);
 
-  // Withdraw form (virtual payout channels only)
+  // Receive tab copy state
+  const [copiedHandle, setCopiedHandle] = useState(false);
+  const [copiedUid, setCopiedUid] = useState(false);
+
+  // Withdraw form
   const [wdAmount, setWdAmount] = useState('50');
   const [wdAddress, setWdAddress] = useState('');
   const [wdNetwork, setWdNetwork] = useState('Desk Payout');
@@ -59,6 +135,7 @@ export const WalletPage: React.FC = () => {
   // Profit swap form
   const [profitAmt, setProfitAmt] = useState('20');
   const [profitDirection, setProfitDirection] = useState<'profit_to_main' | 'main_to_profit'>('profit_to_main');
+  const [activeReceipt, setActiveReceipt] = useState<TransferReceiptData | null>(null);
 
   const [busy, setBusy] = useState(false);
 
@@ -70,7 +147,7 @@ export const WalletPage: React.FC = () => {
       (err) => handleFirestoreError(err, OperationType.LIST, 'transactions/wallet')
     );
     const unsubDep = onSnapshot(
-      query(collection(db, 'deposits'), where('uid', '==', user.uid), orderBy('createdAt', 'desc'), limit(15)),
+      query(collection(db, 'deposits'), where('uid', '==', user.uid), orderBy('createdAt', 'desc'), limit(20)),
       (snap) => setDeposits(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<DepositRequest, 'id'>) }))),
       (err) => handleFirestoreError(err, OperationType.LIST, 'deposits/wallet')
     );
@@ -90,6 +167,16 @@ export const WalletPage: React.FC = () => {
   const profitBalance = Number(wallet?.tradeProfitBalance ?? 0);
   const swapFeePct = Number(settings.swapFeePct ?? 5);
 
+  const parsedDepUsd = useMemo(() => {
+    const val = Number(depAmount);
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  }, [depAmount]);
+
+  const liveConvertedCrypto = useMemo(() => {
+    if (!parsedDepUsd || !activeLivePriceUsd || activeLivePriceUsd <= 0) return null;
+    return Number((parsedDepUsd / activeLivePriceUsd).toFixed(cryptoDecimals));
+  }, [parsedDepUsd, activeLivePriceUsd, cryptoDecimals]);
+
   const swapCalculations = useMemo(() => {
     const amt = Math.max(0, Number(profitAmt) || 0);
     const fee = profitDirection === 'profit_to_main' ? Number(((amt * swapFeePct) / 100).toFixed(2)) : 0;
@@ -100,12 +187,11 @@ export const WalletPage: React.FC = () => {
     return { amt, fee, netMainDelta, insufficientFee, insufficientSource };
   }, [profitAmt, profitDirection, swapFeePct, mainBalance, profitBalance]);
 
-  const handleCopyRef = async () => {
+  const copyText = async (text: string, onDone: () => void, label: string) => {
     try {
-      await navigator.clipboard.writeText(settings.depositAddress);
-      setCopiedAddr(true);
-      showToast('Funding reference copied', 'success');
-      setTimeout(() => setCopiedAddr(false), 2000);
+      await navigator.clipboard.writeText(text);
+      onDone();
+      showToast(`${label} copied`, 'success');
     } catch {
       showToast('Copy failed. Please copy manually.', 'error');
     }
@@ -118,20 +204,80 @@ export const WalletPage: React.FC = () => {
       showToast(`Deposit must be between $${settings.minDeposit} and $${settings.maxDeposit}.`, 'error');
       return;
     }
+    if (!settings.depositCryptoActive || settings.maintenanceMode) {
+      showToast('Deposits are currently paused by the administrator.', 'error');
+      return;
+    }
+    if (!activeReceivingAddress) {
+      showToast(`No ${activeDepositCoin} receiving wallet address has been configured yet.`, 'error');
+      return;
+    }
+    if (livePrices.error || !activeLivePriceUsd || livePrices.stale) {
+      showToast('Live market prices are currently unavailable or stale. Refresh prices before creating a deposit.', 'error');
+      return;
+    }
+
     setBusy(true);
     try {
-      await requestDeposit({
+      // Lock authoritative conversion quote strictly on the server from live market API
+      const quoteResp = await callApi<ServerQuoteResponse>(
+        'deposit-quote',
+        { coin: activeDepositCoin, usdAmount: amt },
+        { includeRequestId: false, retries: 1 }
+      );
+      if (!quoteResp.ok || !quoteResp.quote) {
+        throw new Error('Unable to generate live deposit quote.');
+      }
+
+      const res = await requestDeposit({
         amount: amt,
-        network: settings.depositNetwork,
+        coin: quoteResp.quote.coin,
+        quoteId: quoteResp.quote.quoteId,
+        quotedPriceUsd: quoteResp.quote.quotedPriceUsd,
+        cryptoAmount: quoteResp.quote.cryptoAmount,
+        quoteExpiresAtMs: quoteResp.quote.expiresAtMs,
+        priceUpdatedAtMs: quoteResp.quote.priceUpdatedAtMs,
+        priceProvider: quoteResp.quote.provider,
+        quoteSignature: quoteResp.quote.signature,
+        txHash: depTxHash.trim() || undefined,
         txNote: depNote,
       });
-      showToast('Deposit request submitted and awaiting admin approval.', 'success');
+
+      showToast(
+        res.status === 'under_review'
+          ? `Deposit submitted (${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}) — Under Review.`
+          : `Quote locked for ${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}. Send funds & submit your tx hash below.`,
+        'success'
+      );
+      setDepTxHash('');
       setDepNote('');
-      setTab('overview');
+      await livePrices.refresh(false);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to submit deposit request.', 'error');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleAttachTxHash = async (depositId: string) => {
+    const hash = (txDraftByDeposit[depositId] || '').trim();
+    if (!hash) {
+      showToast('Paste your blockchain transaction hash first.', 'error');
+      return;
+    }
+    setSubmittingTxFor(depositId);
+    try {
+      await submitDepositTxHash({ depositId, txHash: hash });
+      setTxDraftByDeposit((prev) => {
+        const copy = { ...prev };
+        delete copy[depositId];
+        return copy;
+      });
+      showToast('Transaction hash submitted! Status is now Under Review.', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to submit transaction hash.', 'error');
+    } finally {
+      setSubmittingTxFor(null);
     }
   };
 
@@ -188,6 +334,18 @@ export const WalletPage: React.FC = () => {
         note: transferNote,
       });
       showToast(`Sent $${amt.toFixed(2)} to @${res.recipientUsername}`, 'success');
+      setActiveReceipt({
+        transactionId: res.transferId,
+        direction: 'sent',
+        amount: res.amount,
+        fee: res.fee,
+        fromUsername: res.fromUsername,
+        toUsername: res.recipientUsername,
+        note: res.note,
+        timestampMs: res.timestampMs,
+        status: res.status,
+        channel: 'Main Balance · Instant P2P',
+      });
       setRecipientInput('');
       setLookedUpUser(null);
       setTransferNote('');
@@ -197,6 +355,29 @@ export const WalletPage: React.FC = () => {
     } finally {
       setBusy(false);
     }
+  };
+
+  const openTransferReceiptFromTx = (tx: TransactionRecord) => {
+    const isIncoming = tx.type === 'transfer_in';
+    const ownUsername = tx.username || profile?.username || 'You';
+    const counterparty = tx.counterpartyUsername || (isIncoming ? 'Sender' : 'Recipient');
+    setActiveReceipt({
+      transactionId: tx.opRef || tx.id,
+      direction: isIncoming ? 'received' : 'sent',
+      amount: Number(tx.amount || 0),
+      fee: Number(tx.fee ?? 0),
+      fromUsername: isIncoming ? counterparty : ownUsername,
+      toUsername: isIncoming ? ownUsername : counterparty,
+      note:
+        tx.note &&
+        tx.note !== `Sent to @${counterparty}` &&
+        tx.note !== `Received from @${counterparty}`
+          ? tx.note
+          : undefined,
+      timestampMs: toMillis(tx.createdAt),
+      status: tx.status === 'rejected' ? 'rejected' : tx.status === 'pending' ? 'pending' : 'completed',
+      channel: 'Main Balance · Instant P2P',
+    });
   };
 
   const handleProfitMove = async (e: React.FormEvent) => {
@@ -230,37 +411,64 @@ export const WalletPage: React.FC = () => {
     }
   };
 
+  const openPendingDeposits = deposits.filter(
+    (d) => (d.status === 'pending' || d.status === 'under_review') && !d.txHash
+  );
+
+  const actionItems: Array<{
+    id: WalletTab;
+    label: string;
+    subtitle: string;
+    icon: React.FC<{ className?: string }>;
+    accent?: boolean;
+  }> = [
+    { id: 'overview', label: 'Overview', subtitle: 'Balances & ledger', icon: Wallet },
+    { id: 'deposit', label: 'Deposit', subtitle: `${activeDepositCoin} live rate`, icon: ArrowDownToLine, accent: true },
+    { id: 'transfer', label: 'Send to User', subtitle: 'Instant P2P', icon: Send },
+    { id: 'receive', label: 'Receive', subtitle: 'Share @handle', icon: ArrowDownLeft },
+    { id: 'withdraw', label: 'Withdraw', subtitle: 'Desk payout', icon: ArrowUpFromLine },
+    { id: 'profit', label: 'Swap Balances', subtitle: 'Profit ↔ Main', icon: ArrowLeftRight },
+  ];
+
   return (
     <div className="max-w-5xl mx-auto p-4 lg:p-6 space-y-6">
+      {/* Header + Trade Now link */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Wallet</h1>
           <p className="text-sm text-zinc-400">
-            Balances, deposits, withdrawals, swaps &amp; instant peer transfers
+            Manage Main Balance, Trade Profit Balance, live crypto deposits &amp; peer transfers
           </p>
         </div>
+        <Link
+          to="/trade"
+          className="min-h-[42px] px-4 rounded-2xl bg-[#14141B] border border-[#22C55E]/40 hover:border-[#22C55E] text-white font-semibold text-xs sm:text-sm flex items-center gap-2 transition-colors whitespace-nowrap"
+        >
+          <CandlestickChart className="w-4 h-4 text-[#22C55E]" />
+          <span>Trade Now</span>
+        </Link>
       </div>
 
       {/* Balances */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-1.5">
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-2">
           <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Main Balance (Trading &amp; Swap Fees)</span>
+            <span>Main Balance (Trading &amp; Transfers)</span>
             <Wallet className="w-4 h-4 text-[#AB9FF2]" />
           </div>
           {walletLoading ? (
             <SkeletonBox className="h-9 w-36" />
           ) : (
-            <div className="text-3xl font-bold font-mono-tabular text-white">
+            <div className="text-3xl sm:text-4xl font-bold font-mono-tabular text-white">
               {formatUsd(mainBalance)}
             </div>
           )}
           <div className="text-xs text-zinc-500">
-            Deposits {formatUsd(wallet?.totalDeposited ?? 0)} · Withdrawals {formatUsd(wallet?.totalWithdrawn ?? 0)}
+            Confirmed Deposits {formatUsd(wallet?.totalDeposited ?? 0)} · Withdrawals {formatUsd(wallet?.totalWithdrawn ?? 0)}
           </div>
         </div>
 
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-1.5">
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-2">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span>Trade Profit Balance</span>
             <ArrowLeftRight className="w-4 h-4 text-[#22C55E]" />
@@ -269,7 +477,7 @@ export const WalletPage: React.FC = () => {
             <SkeletonBox className="h-9 w-36" />
           ) : (
             <div
-              className={`text-3xl font-bold font-mono-tabular ${
+              className={`text-3xl sm:text-4xl font-bold font-mono-tabular ${
                 profitBalance >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
               }`}
             >
@@ -277,123 +485,499 @@ export const WalletPage: React.FC = () => {
             </div>
           )}
           <div className="text-xs text-zinc-500">
-            Settled P&amp;L · Cannot open trades directly (swap to Main Balance)
+            Settled P&amp;L · swap to Main Balance to trade or withdraw
           </div>
         </div>
       </div>
 
-      {/* Tab Switcher */}
-      <div className="flex items-center gap-2 scroll-x-fade pb-1">
-        {[
-          { id: 'overview', label: 'Overview', icon: Wallet },
-          { id: 'deposit', label: 'Deposit', icon: ArrowDownToLine },
-          { id: 'withdraw', label: 'Withdraw', icon: ArrowUpFromLine },
-          { id: 'transfer', label: 'Send to User', icon: ArrowLeftRight },
-          { id: 'profit', label: 'Swap Balances', icon: ArrowLeftRight },
-        ].map((t) => {
-          const Icon = t.icon;
-          const active = activeTab === t.id;
+      {/* Always-Visible Responsive Action Grid (Replaces hidden horizontal slider) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        {actionItems.map((item) => {
+          const Icon = item.icon;
+          const active = activeTab === item.id;
           return (
             <button
-              key={t.id}
+              key={item.id}
               type="button"
-              onClick={() => setTab(t.id as WalletTab)}
-              className={`min-h-[42px] px-4 rounded-2xl text-xs font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors ${
+              onClick={() => setTab(item.id)}
+              className={`rounded-2xl p-3 text-left flex items-center gap-2.5 border transition-all ${
                 active
-                  ? 'bg-[#AB9FF2] text-[#0B0B0F]'
-                  : 'bg-[#14141B] border border-[#23232F] text-zinc-300 hover:text-white'
+                  ? 'bg-[#AB9FF2] border-[#AB9FF2] text-[#0B0B0F] shadow-lg shadow-[#AB9FF2]/15'
+                  : item.accent
+                    ? 'bg-[#14141B] border-[#AB9FF2]/45 hover:border-[#AB9FF2] text-white'
+                    : 'bg-[#14141B] border-[#23232F] hover:border-[#AB9FF2]/50 hover:bg-[#1C1C26] text-white'
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{t.label}</span>
+              <div
+                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                  active ? 'bg-[#0B0B0F]/15 text-[#0B0B0F]' : 'bg-[#1C1C26] text-[#AB9FF2]'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs font-bold leading-tight truncate">{item.label}</div>
+                <div
+                  className={`text-[10px] truncate ${active ? 'text-[#0B0B0F]/75' : 'text-zinc-400'}`}
+                >
+                  {item.subtitle}
+                </div>
+              </div>
             </button>
           );
         })}
       </div>
 
-      {/* Deposit View */}
+      {/* Deposit View (Live Market Rates + Server-Signed Quote + Blockchain Verification Flow) */}
       {activeTab === 'deposit' && (
-        <form
-          onSubmit={handleSubmitDeposit}
-          className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-5"
-        >
-          <div>
-            <h2 className="text-lg font-bold">Request Deposit</h2>
-            <p className="text-xs text-zinc-400">
-              Limits: {formatUsd(settings.minDeposit)} – {formatUsd(settings.maxDeposit)} · Deposits are credited to Main Balance upon confirmation
-            </p>
-          </div>
+        <div className="space-y-5">
+          <form
+            onSubmit={handleSubmitDeposit}
+            className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-lg font-bold">Deposit {activeDepositCoin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)'}</h2>
+                  <span
+                    className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                      settings.depositCryptoActive && !settings.maintenanceMode
+                        ? 'bg-[#22C55E]/15 text-[#4ADE80]'
+                        : 'bg-red-500/15 text-red-300'
+                    }`}
+                  >
+                    {settings.depositCryptoActive && !settings.maintenanceMode ? 'Active Method' : 'Paused'}
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Limits: {formatUsd(settings.minDeposit)} – {formatUsd(settings.maxDeposit)} · Converted strictly via live market prices
+                </p>
+              </div>
 
-          <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-2">
-            <div className="text-xs text-zinc-400">
-              Funding Channel: <span className="text-white font-semibold">{settings.depositNetwork}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <code className="text-xs sm:text-sm font-mono-tabular text-[#AB9FF2] break-all">
-                {settings.depositAddress}
-              </code>
               <button
                 type="button"
-                onClick={() => void handleCopyRef()}
-                className="min-h-[38px] px-3 rounded-xl bg-[#23232F] hover:bg-[#2F2F40] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                onClick={() => void livePrices.refresh(true)}
+                disabled={livePrices.loading}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 disabled:opacity-60"
               >
-                {copiedAddr ? <Check className="w-3.5 h-3.5 text-[#22C55E]" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedAddr ? 'Copied' : 'Copy Ref'}</span>
+                <RefreshCw className={`w-3.5 h-3.5 ${livePrices.loading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
+                <span>{livePrices.loading ? 'Updating Price...' : 'Refresh Live Price'}</span>
               </button>
             </div>
-            <p className="text-[11px] text-zinc-400">
-              Include your username or transaction reference so your deposit can be matched promptly.
+
+            {/* Live Market Price Feed Strip */}
+            <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <div className="text-[11px] text-zinc-400">Live {activeDepositCoin} / USD Market Rate</div>
+                {livePrices.loading && activeLivePriceUsd === null ? (
+                  <SkeletonBox className="h-6 w-28 mt-1" />
+                ) : activeLivePriceUsd ? (
+                  <div className="text-lg font-bold font-mono-tabular text-white mt-0.5">
+                    1 {activeDepositCoin} = {formatUsd(activeLivePriceUsd)}
+                  </div>
+                ) : (
+                  <div className="text-sm font-semibold text-[#EF4444] mt-0.5">Unavailable</div>
+                )}
+              </div>
+
+              <div>
+                <div className="text-[11px] text-zinc-400">Calculated Crypto Amount</div>
+                <div className="text-lg font-bold font-mono-tabular text-[#AB9FF2] mt-0.5">
+                  {liveConvertedCrypto !== null
+                    ? `${liveConvertedCrypto.toFixed(cryptoDecimals)} ${activeDepositCoin}`
+                    : '—'}
+                </div>
+              </div>
+
+              <div>
+                <div className="text-[11px] text-zinc-400">Last Price Update</div>
+                <div className="text-xs font-mono-tabular text-zinc-200 mt-1 flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  <span>
+                    {activePriceUpdatedMs
+                      ? new Date(activePriceUpdatedMs).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })
+                      : livePrices.loading
+                        ? 'Fetching...'
+                        : 'Not synced'}
+                  </span>
+                </div>
+                {livePrices.provider && (
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Source: {livePrices.provider}</div>
+                )}
+              </div>
+            </div>
+
+            {/* Live Price Warning or Deposit Paused Warning */}
+            {(livePrices.error || livePrices.stale) && (
+              <div className="rounded-2xl bg-red-500/10 border border-red-500/30 p-3.5 text-xs text-red-200 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold">Live market price unavailable or stale</div>
+                  <div className="text-red-200/80 mt-0.5">
+                    {livePrices.error || 'Market feed has not updated recently.'} Deposits require a verified live rate and will not fall back to fixed rates.
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {(!settings.depositCryptoActive || settings.maintenanceMode) && (
+              <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3.5 text-xs text-amber-200 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Deposits are currently paused by the administrator. Please check back shortly.</span>
+              </div>
+            )}
+
+            {/* Receiving Address Box */}
+            <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-zinc-400">
+                  Official Receiving Address:{' '}
+                  <strong className="text-white">
+                    {activeDepositCoin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)'}
+                  </strong>
+                </span>
+                <span className="text-[11px] text-amber-300">Send {activeDepositCoin} only on mainnet</span>
+              </div>
+
+              {activeReceivingAddress ? (
+                <div className="flex items-center justify-between gap-2">
+                  <code className="text-xs sm:text-sm font-mono-tabular text-[#AB9FF2] break-all">
+                    {activeReceivingAddress}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        activeReceivingAddress,
+                        () => {
+                          setCopiedAddr(true);
+                          setTimeout(() => setCopiedAddr(false), 2000);
+                        },
+                        `${activeDepositCoin} address`
+                      )
+                    }
+                    className="min-h-[38px] px-3 rounded-xl bg-[#23232F] hover:bg-[#2F2F40] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                  >
+                    {copiedAddr ? <Check className="w-3.5 h-3.5 text-[#22C55E]" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedAddr ? 'Copied' : 'Copy Address'}</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="text-xs text-red-300">
+                  No receiving {activeDepositCoin} wallet address is configured yet. Contact an administrator before sending funds.
+                </div>
+              )}
+
+              <ol className="text-[11px] text-zinc-400 list-decimal list-inside space-y-0.5 pt-1">
+                <li>Enter your USD deposit amount and verify the live {activeDepositCoin} conversion below.</li>
+                <li>Click <strong>Lock Quote &amp; Create Deposit</strong> to record your rate and crypto amount.</li>
+                <li>Send the exact {activeDepositCoin} amount to the address above, then submit your blockchain Transaction Hash (txHash).</li>
+                <li>Funds are credited to Main Balance only after on-chain verification &amp; confirmation.</li>
+              </ol>
+            </div>
+
+            {/* USD Amount & Conversion */}
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-zinc-400">USD Deposit Amount</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min={settings.minDeposit}
+                    max={settings.maxDeposit}
+                    value={depAmount}
+                    onChange={(e) => setDepAmount(e.target.value)}
+                    className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white font-mono-tabular focus:outline-none focus:border-[#AB9FF2]"
+                    required
+                  />
+                </label>
+
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-zinc-400">You Send ({activeDepositCoin})</span>
+                  <div className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 flex items-center justify-between gap-2">
+                    <span className="font-mono-tabular font-bold text-[#AB9FF2]">
+                      {liveConvertedCrypto !== null
+                        ? `${liveConvertedCrypto.toFixed(cryptoDecimals)} ${activeDepositCoin}`
+                        : 'Waiting for live rate...'}
+                    </span>
+                    {liveConvertedCrypto !== null && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyText(
+                            liveConvertedCrypto.toFixed(cryptoDecimals),
+                            () => {
+                              setCopiedCryptoAmt('preview');
+                              setTimeout(() => setCopiedCryptoAmt(null), 1500);
+                            },
+                            `${activeDepositCoin} amount`
+                          )
+                        }
+                        className="text-xs text-zinc-400 hover:text-white flex items-center gap-1"
+                      >
+                        {copiedCryptoAmt === 'preview' ? (
+                          <Check className="w-3.5 h-3.5 text-[#22C55E]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[50, 100, 250, 500, 1000].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setDepAmount(String(preset))}
+                    className="px-3 py-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-mono-tabular text-zinc-300"
+                  >
+                    ${preset}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-zinc-400">
+                    Transaction Hash / Signature (optional now — can submit after sending)
+                  </span>
+                  <input
+                    type="text"
+                    value={depTxHash}
+                    onChange={(e) => setDepTxHash(e.target.value)}
+                    placeholder={
+                      activeDepositCoin === 'BTC'
+                        ? '64-char BTC transaction txid...'
+                        : 'Solana transaction signature...'
+                    }
+                    className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-xs font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-zinc-400">Reference Note (optional)</span>
+                  <input
+                    type="text"
+                    value={depNote}
+                    onChange={(e) => setDepNote(e.target.value)}
+                    placeholder="e.g. Wallet funding"
+                    className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={
+                busy ||
+                !settings.depositCryptoActive ||
+                settings.maintenanceMode ||
+                !activeReceivingAddress ||
+                Boolean(livePrices.error) ||
+                livePrices.stale ||
+                !activeLivePriceUsd
+              }
+              className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {busy
+                ? 'Locking Live Quote...'
+                : liveConvertedCrypto
+                  ? `Lock Quote & Create Deposit (${liveConvertedCrypto.toFixed(cryptoDecimals)} ${activeDepositCoin})`
+                  : 'Lock Quote & Create Deposit'}
+            </button>
+          </form>
+
+          {/* Awaiting TxHash Submission Cards */}
+          {openPendingDeposits.length > 0 && (
+            <div className="rounded-3xl bg-[#14141B] border border-[#AB9FF2]/35 p-5 sm:p-6 space-y-4">
+              <div>
+                <h3 className="text-base font-bold">Submit Transaction Hash for Pending Deposits</h3>
+                <p className="text-xs text-zinc-400">
+                  Your quoted conversion rate is locked. Once you broadcast your transfer, paste the transaction hash below for on-chain verification.
+                </p>
+              </div>
+
+              <div className="space-y-3">
+                {openPendingDeposits.map((dep) => {
+                  const coin = dep.coin || 'BTC';
+                  return (
+                    <div key={dep.id} className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-sm font-bold text-white font-mono-tabular">
+                          {formatUsd(dep.usdAmount ?? dep.amount)} &rarr; {dep.cryptoAmount ?? '—'} {coin}
+                        </div>
+                        <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full border bg-amber-500/15 text-amber-300 border-amber-500/30">
+                          Awaiting TxHash
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-400 flex flex-wrap gap-x-4 gap-y-1">
+                        {dep.quotedPriceUsd && <span>Quoted Rate: {formatUsd(dep.quotedPriceUsd)}/{coin}</span>}
+                        <span className="break-all">Send To: {dep.address}</span>
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={txDraftByDeposit[dep.id] || ''}
+                          onChange={(e) =>
+                            setTxDraftByDeposit((prev) => ({ ...prev, [dep.id]: e.target.value }))
+                          }
+                          placeholder={`Paste ${coin} transaction hash...`}
+                          className="flex-1 min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleAttachTxHash(dep.id)}
+                          disabled={submittingTxFor === dep.id}
+                          className="min-h-[42px] px-4 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold shrink-0 disabled:opacity-60"
+                        >
+                          {submittingTxFor === dep.id ? 'Submitting...' : 'Submit TxHash'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Deposit History */}
+          <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-3">
+            <h3 className="text-base font-bold">Deposit History</h3>
+            {deposits.length === 0 ? (
+              <div className="text-xs text-zinc-500 py-4 text-center">No deposits created yet.</div>
+            ) : (
+              <div className="divide-y divide-[#23232F]">
+                {deposits.map((dep) => {
+                  const st = statusLabel(dep.status);
+                  const coin = dep.coin || (dep.network.toUpperCase().includes('SOL') ? 'SOL' : 'BTC');
+                  return (
+                    <div key={dep.id} className="py-3.5 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-sm font-bold text-white font-mono-tabular">
+                          {formatUsd(dep.usdAmount ?? dep.amount)}
+                          {dep.cryptoAmount ? ` · ${dep.cryptoAmount} ${coin}` : ''}
+                        </div>
+                        <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${st.cls}`}>
+                          {st.label}
+                        </span>
+                      </div>
+                      <div className="text-xs text-zinc-400 flex flex-wrap gap-x-4 gap-y-1">
+                        <span>{dep.network}</span>
+                        {dep.quotedPriceUsd && <span>Quoted @ {formatUsd(dep.quotedPriceUsd)}</span>}
+                        <span>{formatDateTime(dep.createdAt)}</span>
+                      </div>
+                      {dep.txHash && (
+                        <div className="flex items-center gap-2 text-[11px] text-[#AB9FF2] font-mono-tabular break-all">
+                          <span>Tx: {dep.txHash.slice(0, 18)}...{dep.txHash.slice(-10)}</span>
+                          <a
+                            href={explorerTxUrl(coin, dep.txHash)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-0.5 hover:underline shrink-0"
+                          >
+                            <span>Explorer</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
+                      )}
+                      {dep.adminNote && <div className="text-xs text-zinc-300">Desk Note: {dep.adminNote}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Receive View */}
+      {activeTab === 'receive' && (
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-5">
+          <div>
+            <h2 className="text-lg font-bold">Receive Funds from Another Trader</h2>
+            <p className="text-xs text-zinc-400">
+              Share your PhantomTradex username or Account ID to receive instant Main Balance transfers with zero fees.
             </p>
           </div>
 
-          <div className="space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-zinc-400">Deposit Amount (USD)</span>
-                <input
-                  type="number"
-                  step="0.01"
-                  min={settings.minDeposit}
-                  max={settings.maxDeposit}
-                  value={depAmount}
-                  onChange={(e) => setDepAmount(e.target.value)}
-                  className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white font-mono-tabular focus:outline-none focus:border-[#AB9FF2]"
-                  required
-                />
-              </label>
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-zinc-400">Request Note / Reference (optional)</span>
-                <input
-                  type="text"
-                  value={depNote}
-                  onChange={(e) => setDepNote(e.target.value)}
-                  placeholder="e.g. Session credit refill"
-                  className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white focus:outline-none focus:border-[#AB9FF2]"
-                />
-              </label>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {[50, 100, 250, 500, 1000].map((preset) => (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-2">
+              <div className="text-xs text-zinc-400">Your Username</div>
+              <div className="flex items-center justify-between gap-2">
+                <code className="text-base font-bold font-mono-tabular text-[#AB9FF2]">
+                  @{profile?.username || 'trader'}
+                </code>
                 <button
-                  key={preset}
                   type="button"
-                  onClick={() => setDepAmount(String(preset))}
-                  className="px-3 py-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-mono-tabular text-zinc-300"
+                  onClick={() =>
+                    void copyText(
+                      `@${profile?.username || ''}`,
+                      () => {
+                        setCopiedHandle(true);
+                        setTimeout(() => setCopiedHandle(false), 1800);
+                      },
+                      'Username'
+                    )
+                  }
+                  className="min-h-[36px] px-3 rounded-xl bg-[#23232F] hover:bg-[#2F2F40] text-xs font-semibold text-white flex items-center gap-1.5"
                 >
-                  ${preset}
+                  {copiedHandle ? <Check className="w-3.5 h-3.5 text-[#22C55E]" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedHandle ? 'Copied' : 'Copy'}</span>
                 </button>
-              ))}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-2">
+              <div className="text-xs text-zinc-400">Account ID (UID)</div>
+              <div className="flex items-center justify-between gap-2">
+                <code className="text-xs font-mono-tabular text-zinc-200 truncate">{user?.uid}</code>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(
+                      user?.uid || '',
+                      () => {
+                        setCopiedUid(true);
+                        setTimeout(() => setCopiedUid(false), 1800);
+                      },
+                      'Account ID'
+                    )
+                  }
+                  className="min-h-[36px] px-3 rounded-xl bg-[#23232F] hover:bg-[#2F2F40] text-xs font-semibold text-white flex items-center gap-1.5 shrink-0"
+                >
+                  {copiedUid ? <Check className="w-3.5 h-3.5 text-[#22C55E]" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedUid ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-60"
-          >
-            {busy ? 'Submitting...' : 'Request Deposit'}
-          </button>
-        </form>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setTab('deposit')}
+              className="min-h-[42px] px-4 rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold"
+            >
+              Deposit External Crypto ({activeDepositCoin})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('transfer')}
+              className="min-h-[42px] px-4 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] text-white text-xs font-semibold"
+            >
+              Send to Another User
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Withdraw View */}
@@ -430,20 +1014,20 @@ export const WalletPage: React.FC = () => {
                 onChange={(e) => setWdNetwork(e.target.value)}
                 className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white focus:outline-none focus:border-[#AB9FF2]"
               >
+                <option value="Bitcoin (BTC)">Bitcoin (BTC)</option>
+                <option value="Solana (SOL)">Solana (SOL)</option>
                 <option value="Desk Payout">Desk Payout</option>
-                <option value="Desk Settlement">Desk Settlement</option>
-                <option value="Desk Ledger Reference">Desk Ledger Reference</option>
               </select>
             </label>
           </div>
 
           <label className="block space-y-1.5">
-            <span className="text-xs font-medium text-zinc-400">Payout Reference / Label</span>
+            <span className="text-xs font-medium text-zinc-400">Destination Wallet Address / Reference</span>
             <input
               type="text"
               value={wdAddress}
               onChange={(e) => setWdAddress(e.target.value)}
-              placeholder="e.g. Desk Settlement #01"
+              placeholder="Enter destination wallet address"
               className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white focus:outline-none focus:border-[#AB9FF2]"
               required
             />
@@ -678,29 +1262,24 @@ export const WalletPage: React.FC = () => {
               ...withdrawals.map((w) => ({ ...w, kind: 'Withdrawal' })),
             ]
               .slice(0, 8)
-              .map((item) => (
-                <div key={`${item.kind}_${item.id}`} className="p-4 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-white">
-                      {item.kind} · <span className="font-mono-tabular">{formatUsd(item.amount)}</span>
+              .map((item) => {
+                const st = statusLabel(item.status);
+                return (
+                  <div key={`${item.kind}_${item.id}`} className="p-4 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-white">
+                        {item.kind} · <span className="font-mono-tabular">{formatUsd(item.amount)}</span>
+                      </div>
+                      <div className="text-xs text-zinc-400 truncate">
+                        {item.network} · {formatDateTime(item.createdAt)}
+                      </div>
                     </div>
-                    <div className="text-xs text-zinc-400 truncate">
-                      {item.network} · {formatDateTime(item.createdAt)}
-                    </div>
+                    <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border shrink-0 ${st.cls}`}>
+                      {st.label}
+                    </span>
                   </div>
-                  <span
-                    className={`text-xs font-semibold capitalize ${
-                      item.status === 'approved'
-                        ? 'text-[#22C55E]'
-                        : item.status === 'rejected'
-                          ? 'text-[#EF4444]'
-                          : 'text-amber-400'
-                    }`}
-                  >
-                    {item.status}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             {deposits.length === 0 && withdrawals.length === 0 && (
               <div className="p-6 text-center text-xs text-zinc-500">No deposit or withdrawal requests yet.</div>
             )}
@@ -714,6 +1293,7 @@ export const WalletPage: React.FC = () => {
               const positive =
                 ['deposit', 'transfer_in', 'bonus', 'referral', 'referral_bonus'].includes(tx.type) ||
                 (tx.amount > 0 && tx.type === 'trade_close');
+              const isPeerTransfer = tx.type === 'transfer_out' || tx.type === 'transfer_in';
               return (
                 <div key={tx.id} className="p-4 flex items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -722,21 +1302,33 @@ export const WalletPage: React.FC = () => {
                       {tx.type.replace('_', ' ')} · {formatDateTime(tx.createdAt)}
                     </div>
                   </div>
-                  <div className="text-right shrink-0">
-                    <div
-                      className={`text-sm font-bold font-mono-tabular ${
-                        tx.type === 'trade_close'
-                          ? tx.amount >= 0
-                            ? 'text-[#22C55E]'
-                            : 'text-[#EF4444]'
-                          : positive
-                            ? 'text-[#22C55E]'
-                            : 'text-zinc-200'
-                      }`}
-                    >
-                      {tx.type === 'trade_close' ? formatSignedUsd(tx.amount) : formatUsd(tx.amount)}
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    {isPeerTransfer && (
+                      <button
+                        type="button"
+                        onClick={() => openTransferReceiptFromTx(tx)}
+                        className="min-h-[34px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-[#AB9FF2] text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap transition-colors"
+                      >
+                        <Receipt className="w-3.5 h-3.5" />
+                        <span>Receipt</span>
+                      </button>
+                    )}
+                    <div className="text-right">
+                      <div
+                        className={`text-sm font-bold font-mono-tabular ${
+                          tx.type === 'trade_close'
+                            ? tx.amount >= 0
+                              ? 'text-[#22C55E]'
+                              : 'text-[#EF4444]'
+                            : positive
+                              ? 'text-[#22C55E]'
+                              : 'text-zinc-200'
+                        }`}
+                      >
+                        {tx.type === 'trade_close' ? formatSignedUsd(tx.amount) : formatUsd(tx.amount)}
+                      </div>
+                      <div className="text-[11px] text-zinc-500 capitalize">{tx.status}</div>
                     </div>
-                    <div className="text-[11px] text-zinc-500 capitalize">{tx.status}</div>
                   </div>
                 </div>
               );
@@ -748,6 +1340,10 @@ export const WalletPage: React.FC = () => {
         </div>
       </div>
 
+      <TransferReceiptModal
+        receipt={activeReceipt}
+        onClose={() => setActiveReceipt(null)}
+      />
     </div>
   );
 };

@@ -56,6 +56,8 @@ export interface UserMembership {
   updatedAt?: unknown;
 }
 
+export type DepositCryptoCoin = 'BTC' | 'SOL';
+
 export interface PlatformSettings {
   minDeposit: number;
   maxDeposit: number;
@@ -75,6 +77,11 @@ export interface PlatformSettings {
   defaultSignalDurations: number[];
   depositAddress: string;
   depositNetwork: string;
+  depositCryptoCoin: DepositCryptoCoin;
+  depositCryptoActive: boolean;
+  btcDepositAddress: string;
+  solDepositAddress: string;
+  priceRefreshSeconds: number;
   startingBonus: number;
   referralBonus: number;
   maintenanceMode: boolean;
@@ -126,6 +133,22 @@ export interface TransactionRecord {
   createdAt?: unknown;
 }
 
+export type DepositStatus = 'pending' | 'under_review' | 'confirmed' | 'approved' | 'rejected';
+
+export interface DepositTxVerification {
+  verified: boolean;
+  recommendedStatus: 'confirmed' | 'under_review' | 'rejected';
+  confirmations: number;
+  receivedCrypto: number;
+  expectedCrypto: number;
+  matchedAddress: boolean;
+  amountMatched: boolean;
+  provider: string;
+  explorerUrl: string;
+  checkedAtMs: number;
+  note: string;
+}
+
 export interface DepositRequest {
   id: string;
   uid: string;
@@ -134,10 +157,25 @@ export interface DepositRequest {
   amount: number;
   network: string;
   address: string;
+  coin?: DepositCryptoCoin;
+  usdAmount?: number;
+  quotedPriceUsd?: number;
+  cryptoAmount?: number;
+  quoteId?: string;
+  quoteExpiresAtMs?: number;
+  priceUpdatedAtMs?: number;
+  priceProvider?: string;
+  quoteSignature?: string;
+  txHash?: string;
+  txClaimId?: string;
+  txSubmittedAtMs?: number;
+  txVerification?: DepositTxVerification | null;
   txNote?: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: DepositStatus;
   adminNote?: string;
+  reviewedBy?: string;
   createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface WithdrawalRequest {
@@ -232,6 +270,13 @@ export interface CommunityCatalogItem {
   custom?: boolean;
 }
 
+export interface CommunityRuleItem {
+  id: string;
+  title: string;
+  body: string;
+  updatedAtMs: number;
+}
+
 export interface CommunityState {
   id: string;
   name?: string;
@@ -245,6 +290,7 @@ export interface CommunityState {
   botCount: number;
   activityLevel: 'low' | 'medium' | 'high';
   rules?: string;
+  rulesList?: CommunityRuleItem[];
   leaseHolder?: string;
   leaseUntil?: number;
   pinnedMessage?: { id: string; authorUsername: string; text: string } | null;
@@ -254,10 +300,14 @@ export interface CommunityState {
 export interface CommunityMember {
   uid: string;
   username: string;
+  displayName?: string;
   avatar?: string;
   status: 'approved' | 'pending' | 'kicked' | 'muted';
   role: 'member' | 'admin';
+  isBot?: boolean;
+  botStyle?: string;
   joinedAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface SignalData {
@@ -302,6 +352,13 @@ export interface SignalParticipant {
   joinedAt?: unknown;
 }
 
+export type CommunitySystemEvent =
+  | 'member_join'
+  | 'bot_join'
+  | 'member_remove'
+  | 'rules_updated'
+  | 'admin_updated';
+
 export interface CommunityMessage {
   id: string;
   authorId: string;
@@ -309,6 +366,8 @@ export interface CommunityMessage {
   authorAvatar?: string;
   isAdmin: boolean;
   isBot: boolean;
+  isSystem?: boolean;
+  systemEvent?: CommunitySystemEvent;
   text: string;
   imageData?: string;
   replyTo?: { id: string; authorUsername: string; text: string } | null;

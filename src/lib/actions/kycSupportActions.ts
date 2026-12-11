@@ -3,14 +3,19 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   increment,
+  limit,
+  query,
   runTransaction,
   serverTimestamp,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { getSeededCommunityCounts } from '../communityCounts';
+import { BOT_PERSONAS } from '../botContent';
 import {
   asActionError,
   createNotification,
@@ -155,12 +160,18 @@ export async function requestCommunityJoin(params: {
     const userMemRef = doc(db, 'users', user.uid, 'memberships', communityId);
     const roomRef = doc(db, 'communities_state', communityId);
     const roomMemRef = doc(db, 'communities_state', communityId, 'members', user.uid);
+    const joinMsgRef = doc(db, 'communities_state', communityId, 'messages', `sys_join_${user.uid}`);
     const seed = getSeededCommunityCounts(communityId);
+    const joinDisplay = String(userData.displayName || userData.username || 'Trader');
 
     let wasKicked = false;
 
     await runTransaction(db, async (tx) => {
-      const [roomMemSnap, roomSnap] = await Promise.all([tx.get(roomMemRef), tx.get(roomRef)]);
+      const [roomMemSnap, roomSnap, joinMsgSnap] = await Promise.all([
+        tx.get(roomMemRef),
+        tx.get(roomRef),
+        tx.get(joinMsgRef),
+      ]);
       const currentStatus = roomMemSnap.exists() ? String(roomMemSnap.data().status || '') : '';
       if (currentStatus === 'approved') return;
       if (currentStatus === 'kicked') {
@@ -201,12 +212,32 @@ export async function requestCommunityJoin(params: {
       tx.set(roomMemRef, {
         uid: user.uid,
         username: userData.username,
+        displayName: joinDisplay,
         avatar: userData.avatar || '',
+        isBot: false,
         status: 'approved',
         role: 'member',
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+
+      if (!joinMsgSnap.exists()) {
+        tx.set(joinMsgRef, {
+          authorId: user.uid,
+          authorUsername: 'System',
+          authorAvatar: '',
+          isAdmin: false,
+          isBot: false,
+          isSystem: true,
+          systemEvent: 'member_join',
+          targetUid: user.uid,
+          targetUsername: String(userData.username || joinDisplay),
+          text: `${joinDisplay} joined the group`,
+          visibleAt: Date.now(),
+          cancelled: false,
+          createdAt: serverTimestamp(),
+        });
+      }
     });
 
     if (wasKicked) {
@@ -269,13 +300,18 @@ export async function reviewKyc(params: {
       communityName = String(kyc.communityName || communityId);
 
       const targetUserRef = doc(db, 'users', targetUid);
-      const targetUserSnap = await tx.get(targetUserRef);
       const userMemRef = doc(db, 'users', targetUid, 'memberships', communityId);
       const roomRef = doc(db, 'communities_state', communityId);
-      const roomSnap = await tx.get(roomRef);
       const roomMemRef = doc(db, 'communities_state', communityId, 'members', targetUid);
-      const roomMemSnap = await tx.get(roomMemRef);
+      const joinMsgRef = doc(db, 'communities_state', communityId, 'messages', `sys_join_${targetUid}`);
+      const [targetUserSnap, roomSnap, roomMemSnap, joinMsgSnap] = await Promise.all([
+        tx.get(targetUserRef),
+        tx.get(roomRef),
+        tx.get(roomMemRef),
+        tx.get(joinMsgRef),
+      ]);
       const seed = getSeededCommunityCounts(communityId);
+      const joinDisplay = String(targetUserSnap.data()?.displayName || targetUsername);
 
       tx.update(kycRef, {
         status: decision,
@@ -325,12 +361,32 @@ export async function reviewKyc(params: {
         tx.set(roomMemRef, {
           uid: targetUid,
           username: targetUsername,
+          displayName: joinDisplay,
           avatar: targetUserSnap.data()?.avatar || '',
+          isBot: false,
           status: 'approved',
           role: 'member',
           joinedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+
+        if (!joinMsgSnap.exists()) {
+          tx.set(joinMsgRef, {
+            authorId: targetUid,
+            authorUsername: 'System',
+            authorAvatar: '',
+            isAdmin: false,
+            isBot: false,
+            isSystem: true,
+            systemEvent: 'member_join',
+            targetUid,
+            targetUsername,
+            text: `${joinDisplay} joined the group`,
+            visibleAt: Date.now(),
+            cancelled: false,
+            createdAt: serverTimestamp(),
+          });
+        }
       } else {
         tx.set(userMemRef, {
           communityId,
@@ -343,6 +399,35 @@ export async function reviewKyc(params: {
         }
       }
     });
+
+    if (decision === 'approved' && communityId) {
+      try {
+        const existingBotsSnap = await getDocs(
+          query(collection(db, 'communities_state', communityId, 'members'), where('isBot', '==', true), limit(1))
+        );
+        if (existingBotsSnap.empty) {
+          const botBatch = writeBatch(db);
+          const initialBots = BOT_PERSONAS.slice(0, 8);
+          for (const bot of initialBots) {
+            botBatch.set(doc(db, 'communities_state', communityId, 'members', bot.id), {
+              uid: bot.id,
+              username: bot.username,
+              displayName: bot.username,
+              avatar: '',
+              isBot: true,
+              botStyle: bot.style,
+              status: 'approved',
+              role: 'member',
+              joinedAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await botBatch.commit();
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
 
     await Promise.all([
       createNotification({

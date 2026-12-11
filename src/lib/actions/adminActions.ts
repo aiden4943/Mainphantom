@@ -15,7 +15,10 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { makeDefaultScreenshotDataUrl } from '../botContent';
+import { callApi } from '../apiClient';
 import { db } from '../firebase';
+import type { DepositCryptoCoin, DepositTxVerification } from '../../types';
+import { buildTxClaimId } from './walletActions';
 import {
   asActionError,
   createNotification,
@@ -35,15 +38,73 @@ async function getAdminUsername(uid: string): Promise<string> {
   return String(snap.data()?.username || 'Admin');
 }
 
+export async function verifyDepositOnChain(depositIdRaw: string): Promise<DepositTxVerification> {
+  try {
+    requireAuthUser();
+    const depositId = sanitizeId(depositIdRaw, 'deposit');
+    const depRef = doc(db, 'deposits', depositId);
+    const depSnap = await getDoc(depRef);
+    if (!depSnap.exists()) throw new Error('Deposit request not found.');
+    const dep = depSnap.data();
+
+    const coin: DepositCryptoCoin =
+      String(dep.coin || (String(dep.network || '').toUpperCase().includes('SOL') ? 'SOL' : 'BTC')).toUpperCase() === 'SOL'
+        ? 'SOL'
+        : 'BTC';
+    const txHash = String(dep.txHash || '').trim();
+    const address = String(dep.address || '').trim();
+    const expectedCrypto = Number(dep.cryptoAmount || 0);
+
+    if (!txHash) {
+      throw new Error('No transaction hash has been submitted by the user yet.');
+    }
+    if (!address) {
+      throw new Error('Receiving wallet address is missing on this deposit record.');
+    }
+    if (!Number.isFinite(expectedCrypto) || expectedCrypto <= 0) {
+      throw new Error('This legacy deposit has no quoted crypto amount to verify on-chain.');
+    }
+
+    const resp = await callApi<{ ok?: boolean; verification?: DepositTxVerification }>(
+      'verify-deposit',
+      {
+        coin,
+        txHash,
+        address,
+        expectedCrypto,
+      },
+      { retries: 1 }
+    );
+
+    if (!resp.verification) {
+      throw new Error('Blockchain verification did not return a result.');
+    }
+
+    await updateDoc(depRef, {
+      txVerification: resp.verification,
+      updatedAt: serverTimestamp(),
+    });
+
+    return resp.verification;
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export async function reviewDeposit(params: {
   depositId: string;
-  decision: 'approved' | 'rejected';
+  decision: 'under_review' | 'confirmed' | 'approved' | 'rejected';
   adminNote?: string;
-}): Promise<{ decision: 'approved' | 'rejected' }> {
+}): Promise<{ decision: 'under_review' | 'confirmed' | 'rejected' }> {
   try {
     const user = requireAuthUser();
     const depositId = sanitizeId(params.depositId, 'deposit');
-    const decision = params.decision === 'approved' ? 'approved' : 'rejected';
+    const decision: 'under_review' | 'confirmed' | 'rejected' =
+      params.decision === 'confirmed' || params.decision === 'approved'
+        ? 'confirmed'
+        : params.decision === 'under_review'
+          ? 'under_review'
+          : 'rejected';
     const adminNote = sanitizeText(params.adminNote, 240, '');
     const adminUsername = await getAdminUsername(user.uid);
     const depRef = doc(db, 'deposits', depositId);
@@ -56,23 +117,59 @@ export async function reviewDeposit(params: {
       const depSnap = await tx.get(depRef);
       if (!depSnap.exists()) throw new Error('Deposit request not found.');
       const dep = depSnap.data();
-      if (dep.status !== 'pending') throw new Error(`Deposit was already ${dep.status}.`);
+      if (dep.status !== 'pending' && dep.status !== 'under_review') {
+        throw new Error(`Deposit was already ${dep.status}.`);
+      }
 
       targetUid = String(dep.uid);
       targetUsername = String(dep.username || 'Trader');
-      amount = Number(dep.amount || 0);
+      amount = Number(dep.usdAmount ?? dep.amount ?? 0);
 
       const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
       const walletSnap = await tx.get(walletRef);
 
+      let nextClaimId = String(dep.txClaimId || '');
+      const cleanTxHash = String(dep.txHash || '').trim();
+      if (decision === 'confirmed' && cleanTxHash && !nextClaimId) {
+        const coin: DepositCryptoCoin =
+          String(dep.coin || (String(dep.network || '').toUpperCase().includes('SOL') ? 'SOL' : 'BTC')).toUpperCase() === 'SOL'
+            ? 'SOL'
+            : 'BTC';
+        nextClaimId = buildTxClaimId(coin, cleanTxHash);
+        const claimRef = doc(db, 'deposit_tx_claims', nextClaimId);
+        const claimSnap = await tx.get(claimRef);
+        if (claimSnap.exists()) {
+          throw new Error('Duplicate transaction hash detected — this txHash was already credited.');
+        }
+        tx.set(claimRef, {
+          claimId: nextClaimId,
+          depositId,
+          uid: targetUid,
+          coin,
+          txHash: cleanTxHash,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      if (decision === 'under_review') {
+        tx.update(depRef, {
+          status: 'under_review',
+          adminNote,
+          reviewedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+        return;
+      }
+
       tx.update(depRef, {
         status: decision,
+        ...(nextClaimId ? { txClaimId: nextClaimId } : {}),
         adminNote,
         reviewedBy: user.uid,
         updatedAt: serverTimestamp(),
       });
 
-      if (decision === 'approved' && walletSnap.exists()) {
+      if (decision === 'confirmed' && walletSnap.exists()) {
         const curMain = Number(walletSnap.data().mainBalance || 0);
         const curDep = Number(walletSnap.data().totalDeposited || 0);
         tx.update(walletRef, {
@@ -88,25 +185,38 @@ export async function reviewDeposit(params: {
         type: 'deposit',
         amount,
         balanceType: 'main',
-        status: decision === 'approved' ? 'completed' : 'rejected',
+        status: decision === 'confirmed' ? 'completed' : 'rejected',
         note:
-          decision === 'approved'
-            ? `Deposit approved (${dep.network})`
-            : `Deposit declined${adminNote ? `: ${adminNote}` : ''}`,
+          decision === 'confirmed'
+            ? `Deposit confirmed (${dep.network}${dep.cryptoAmount && dep.coin ? ` · ${dep.cryptoAmount} ${dep.coin}` : ''})`
+            : `Deposit rejected${adminNote ? `: ${adminNote}` : ''}`,
         counterpartyUsername: '',
         createdAt: serverTimestamp(),
       });
     });
 
+    const titleMap = {
+      under_review: 'Deposit Under Review',
+      confirmed: 'Deposit Confirmed',
+      rejected: 'Deposit Rejected',
+    } as const;
+    const msgMap = {
+      under_review: `Your deposit of $${amount.toFixed(2)} has been placed Under Review by our compliance desk.`,
+      confirmed: `Your deposit of $${amount.toFixed(2)} has been verified and credited to your Main Balance.`,
+      rejected: `Your deposit of $${amount.toFixed(2)} was rejected. ${adminNote || 'Contact support for details.'}`,
+    } as const;
+    const typeMap = {
+      under_review: 'deposit_pending',
+      confirmed: 'deposit_approved',
+      rejected: 'deposit_rejected',
+    } as const;
+
     await Promise.all([
       createNotification({
         uid: targetUid,
-        title: decision === 'approved' ? 'Deposit Successful' : 'Deposit Declined',
-        message:
-          decision === 'approved'
-            ? `Your deposit of $${amount.toFixed(2)} has been reviewed and was successful.`
-            : `Your deposit of $${amount.toFixed(2)} was declined. ${adminNote || 'Contact support for details.'}`,
-        type: decision === 'approved' ? 'deposit_approved' : 'deposit_rejected',
+        title: titleMap[decision],
+        message: msgMap[decision],
+        type: typeMap[decision],
         link: '/wallet',
       }),
       pushAuditLog({
@@ -120,7 +230,7 @@ export async function reviewDeposit(params: {
         category: 'deposit',
         actorUid: user.uid,
         actorUsername: adminUsername,
-        summary: `Admin @${adminUsername} ${decision} $${amount.toFixed(2)} deposit for @${targetUsername}`,
+        summary: `Admin @${adminUsername} marked $${amount.toFixed(2)} deposit for @${targetUsername} as ${decision}`,
       }),
     ]);
 
@@ -696,8 +806,13 @@ export async function updatePlatformSettings(params: {
   gasFee: number;
   swapFeePct: number;
   defaultSignalDurations: number[];
-  depositAddress: string;
-  depositNetwork: string;
+  depositAddress?: string;
+  depositNetwork?: string;
+  depositCryptoCoin?: DepositCryptoCoin;
+  depositCryptoActive?: boolean;
+  btcDepositAddress?: string;
+  solDepositAddress?: string;
+  priceRefreshSeconds?: number;
   startingBonus: number;
   referralBonus: number;
   maintenanceMode: boolean;
@@ -757,6 +872,22 @@ export async function updatePlatformSettings(params: {
       'maximum trade amount'
     );
 
+    const depositCryptoCoin: DepositCryptoCoin = params.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
+    const btcDepositAddress = sanitizeText(params.btcDepositAddress, 256, '');
+    const solDepositAddress = sanitizeText(params.solDepositAddress, 256, '');
+    const depositCryptoActive = params.depositCryptoActive !== false;
+    const priceRefreshSeconds = safeNum(
+      params.priceRefreshSeconds ?? DEFAULT_PLATFORM_SETTINGS.priceRefreshSeconds,
+      10,
+      300,
+      'price refresh interval (seconds)'
+    );
+    const activeAddress =
+      depositCryptoCoin === 'SOL'
+        ? solDepositAddress || sanitizeText(params.depositAddress, 256, '')
+        : btcDepositAddress || sanitizeText(params.depositAddress, 256, '');
+    const activeNetwork = depositCryptoCoin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)';
+
     const nextSettings = {
       minDeposit: safeNum(params.minDeposit, 1, 100000, 'min deposit'),
       maxDeposit: safeNum(params.maxDeposit, 10, 10000000, 'max deposit'),
@@ -774,8 +905,13 @@ export async function updatePlatformSettings(params: {
       gasFee: safeNum(params.gasFee, 0, 5000, 'gas fee'),
       swapFeePct: safeNum(params.swapFeePct, 0, 50, 'swap fee %'),
       defaultSignalDurations: cleanedDurations.length > 0 ? cleanedDurations : [5, 15, 30, 60],
-      depositAddress: sanitizeText(params.depositAddress, 256, DEFAULT_PLATFORM_SETTINGS.depositAddress),
-      depositNetwork: sanitizeText(params.depositNetwork, 64, DEFAULT_PLATFORM_SETTINGS.depositNetwork),
+      depositAddress: activeAddress,
+      depositNetwork: activeNetwork,
+      depositCryptoCoin,
+      depositCryptoActive,
+      btcDepositAddress,
+      solDepositAddress,
+      priceRefreshSeconds: Math.round(priceRefreshSeconds),
       startingBonus: safeNum(params.startingBonus, 0, 10000, 'starting bonus'),
       referralBonus: safeNum(params.referralBonus, 0, 5000, 'referral bonus'),
       maintenanceMode: Boolean(params.maintenanceMode),
@@ -787,7 +923,7 @@ export async function updatePlatformSettings(params: {
       adminUsername,
       action: 'update_settings',
       targetId: 'platform',
-      details: `Updated platform settings (result ${minResultPct}%..+${maxProfitPct}%/-${maxLossPct}%)`,
+      details: `Updated platform settings (deposit ${depositCryptoCoin} ${depositCryptoActive ? 'active' : 'paused'}, refresh ${Math.round(priceRefreshSeconds)}s)`,
     });
   } catch (err) {
     throw asActionError(err);

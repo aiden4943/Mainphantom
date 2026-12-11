@@ -25,8 +25,13 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   maxSignalLossPct: 100,
   minSignalResultPct: 0.5,
   defaultSignalDurations: [5, 15, 30, 60],
-  depositAddress: 'DESK-USD-LEDGER-01',
-  depositNetwork: 'USD Desk Settlement',
+  depositAddress: '',
+  depositNetwork: 'Bitcoin (BTC)',
+  depositCryptoCoin: 'BTC',
+  depositCryptoActive: true,
+  btcDepositAddress: '',
+  solDepositAddress: '',
+  priceRefreshSeconds: 30,
   startingBonus: 0,
   referralBonus: 15,
   maintenanceMode: false,
@@ -36,14 +41,26 @@ export function normalizePlatformSettings(raw?: Record<string, unknown> | null):
   const merged = { ...DEFAULT_PLATFORM_SETTINGS, ...(raw || {}) };
   const rawAddr = String(merged.depositAddress || '').trim();
   const rawNet = String(merged.depositNetwork || '').trim();
+  const depositCryptoCoin: 'BTC' | 'SOL' =
+    String(merged.depositCryptoCoin || '').toUpperCase() === 'SOL' ? 'SOL' : 'BTC';
+  const btcDepositAddress = String(merged.btcDepositAddress || '').trim();
+  const solDepositAddress = String(merged.solDepositAddress || '').trim();
+  const activeCryptoAddr = depositCryptoCoin === 'SOL' ? solDepositAddress : btcDepositAddress;
   const depositAddress =
-    !rawAddr || LEGACY_CRYPTO_ADDR_RE.test(rawAddr)
+    activeCryptoAddr ||
+    (!rawAddr || LEGACY_CRYPTO_ADDR_RE.test(rawAddr)
       ? DEFAULT_PLATFORM_SETTINGS.depositAddress
-      : rawAddr;
+      : rawAddr);
   const depositNetwork =
-    !rawNet || LEGACY_CRYPTO_NET_RE.test(rawNet)
-      ? DEFAULT_PLATFORM_SETTINGS.depositNetwork
-      : rawNet;
+    depositCryptoCoin === 'SOL'
+      ? 'Solana (SOL)'
+      : !rawNet || LEGACY_CRYPTO_NET_RE.test(rawNet)
+        ? 'Bitcoin (BTC)'
+        : rawNet;
+  const rawRefresh = Number(merged.priceRefreshSeconds);
+  const priceRefreshSeconds = Number.isFinite(rawRefresh)
+    ? Math.min(300, Math.max(10, Math.round(rawRefresh)))
+    : DEFAULT_PLATFORM_SETTINGS.priceRefreshSeconds;
   const rawSwapFee = Number(merged.swapFeePct);
   const swapFeePct = Number.isFinite(rawSwapFee) ? Math.min(50, Math.max(0, rawSwapFee)) : 5;
   const rawMaxProfit = Number(merged.maxSignalProfitPct ?? merged.maxProfitPct);
@@ -101,6 +118,11 @@ export function normalizePlatformSettings(raw?: Record<string, unknown> | null):
     defaultSignalDurations,
     depositAddress,
     depositNetwork,
+    depositCryptoCoin,
+    depositCryptoActive: merged.depositCryptoActive !== false,
+    btcDepositAddress,
+    solDepositAddress,
+    priceRefreshSeconds,
     startingBonus: Number(merged.startingBonus ?? DEFAULT_PLATFORM_SETTINGS.startingBonus),
     referralBonus: Number(merged.referralBonus ?? DEFAULT_PLATFORM_SETTINGS.referralBonus),
     maintenanceMode: Boolean(merged.maintenanceMode),

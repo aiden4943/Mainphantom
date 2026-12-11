@@ -114,6 +114,7 @@ service cloud.firestore {
       return data.keys().hasAll(['authorId', 'authorUsername', 'isAdmin', 'isBot', 'text', 'visibleAt', 'cancelled', 'createdAt'])
         && data.keys().hasOnly([
           'authorId', 'authorUsername', 'authorAvatar', 'isAdmin', 'isBot',
+          'isSystem', 'systemEvent', 'targetUid', 'targetUsername',
           'text', 'imageData', 'replyTo', 'reactions', 'signalData',
           'visibleAt', 'cancelled', 'createdAt'
         ])
@@ -122,6 +123,10 @@ service cloud.firestore {
         && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 120000))
         && data.isAdmin is bool
         && data.isBot is bool
+        && (!('isSystem' in data) || data.isSystem is bool)
+        && (!('systemEvent' in data) || (data.systemEvent is string && data.systemEvent in ['member_join', 'bot_join', 'member_remove', 'rules_updated', 'admin_updated']))
+        && (!('targetUid' in data) || (data.targetUid is string && data.targetUid.size() <= 128))
+        && (!('targetUsername' in data) || (data.targetUsername is string && data.targetUsername.size() <= 48))
         && data.text is string && data.text.size() <= 1000
         && (!('imageData' in data) || (data.imageData is string && data.imageData.size() <= 350000))
         && (!('replyTo' in data) || data.replyTo == null || (data.replyTo is map && data.replyTo.keys().hasOnly(['id', 'authorUsername', 'text'])))
@@ -657,11 +662,62 @@ service cloud.firestore {
         && isVerified()
         && isNotBannedOrFrozen(request.auth.uid)
         && incoming().uid == request.auth.uid
-        && incoming().status == 'pending'
+        && incoming().status in ['pending', 'under_review']
         && incoming().amount is number && incoming().amount >= 1 && incoming().amount <= 10000000
+        && (!('coin' in incoming()) || incoming().coin in ['BTC', 'SOL'])
+        && (!('quotedPriceUsd' in incoming()) || (incoming().quotedPriceUsd is number && incoming().quotedPriceUsd > 0))
+        && (!('cryptoAmount' in incoming()) || (incoming().cryptoAmount is number && incoming().cryptoAmount > 0))
+        && (
+          incoming().status == 'pending' ||
+          (
+            incoming().status == 'under_review'
+            && 'txHash' in incoming()
+            && incoming().txHash is string && incoming().txHash.size() >= 16 && incoming().txHash.size() <= 160
+            && 'txClaimId' in incoming()
+            && isValidId(incoming().txClaimId)
+            && existsAfter(/databases/$(database)/documents/deposit_tx_claims/$(incoming().txClaimId))
+          )
+        )
         && incoming().createdAt == request.time;
-      allow update: if isValidId(depositId) && isAdmin();
+      allow update: if isValidId(depositId) && (
+        isAdmin() ||
+        (
+          isVerified()
+          && isOwner(existing().uid)
+          && isNotBannedOrFrozen(request.auth.uid)
+          && existing().status in ['pending', 'under_review']
+          && existing().get('txHash', '') == ''
+          && incoming().diff(existing()).affectedKeys().hasOnly(['txHash', 'txClaimId', 'txSubmittedAtMs', 'txNote', 'status', 'updatedAt'])
+          && incoming().status == 'under_review'
+          && incoming().txHash is string && incoming().txHash.size() >= 16 && incoming().txHash.size() <= 160
+          && isValidId(incoming().txClaimId)
+          && existsAfter(/databases/$(database)/documents/deposit_tx_claims/$(incoming().txClaimId))
+          && incoming().updatedAt == request.time
+        )
+      );
       allow delete: if false;
+    }
+
+    match /deposit_tx_claims/{claimId} {
+      allow get: if isValidId(claimId) && isSignedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isValidId(claimId)
+        && isVerified()
+        && !exists(/databases/$(database)/documents/deposit_tx_claims/$(claimId))
+        && incoming().keys().hasAll(['claimId', 'depositId', 'uid', 'coin', 'txHash', 'createdAt'])
+        && incoming().claimId == claimId
+        && isValidId(incoming().depositId)
+        && incoming().coin in ['BTC', 'SOL']
+        && incoming().txHash is string && incoming().txHash.size() >= 16 && incoming().txHash.size() <= 160
+        && incoming().createdAt == request.time
+        && (isAdmin() || (incoming().uid == request.auth.uid && isNotBannedOrFrozen(request.auth.uid)));
+      allow update, delete: if false;
+    }
+
+    match /price_snapshots/{coin} {
+      allow get: if isValidId(coin) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update, delete: if isValidId(coin) && isAdmin();
     }
 
     match /withdrawals/{withdrawalId} {
@@ -814,7 +870,8 @@ service cloud.firestore {
         && isVerified()
         && incoming().id == communityId
         && (!('name' in incoming()) || (incoming().name is string && incoming().name.size() <= 80))
-        && (!('rules' in incoming()) || (incoming().rules is string && incoming().rules.size() <= 2000))
+        && (!('rules' in incoming()) || (incoming().rules is string && incoming().rules.size() <= 4000))
+        && (!('rulesList' in incoming()) || (incoming().rulesList is list && incoming().rulesList.size() <= 50))
         && (
           isAdmin() ||
           (
@@ -828,11 +885,13 @@ service cloud.firestore {
 
       allow update: if isValidId(communityId)
         && isVerified()
+        && (!('rules' in incoming()) || (incoming().rules is string && incoming().rules.size() <= 4000))
+        && (!('rulesList' in incoming()) || (incoming().rulesList is list && incoming().rulesList.size() <= 50))
         && (
           isAdmin() ||
           (
             isRoomAdmin(communityId)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['locked', 'pinnedMessage', 'rules', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['locked', 'pinnedMessage', 'rules', 'rulesList', 'botCount', 'memberBase', 'updatedAt'])
           ) ||
           (
             isCommunityApproved(communityId)
@@ -853,14 +912,17 @@ service cloud.firestore {
 
       match /members/{uid} {
         allow get: if isValidId(communityId) && isValidId(uid) && isSignedIn()
-          && (isOwner(uid) || isAdmin() || isRoomAdmin(communityId));
+          && (isOwner(uid) || isAdmin() || isCommunityMemberNotKicked(communityId));
         allow list: if isValidId(communityId) && isSignedIn()
-          && (isAdmin() || isRoomAdmin(communityId));
+          && (isAdmin() || isCommunityMemberNotKicked(communityId));
 
         allow create, update: if isValidId(communityId)
           && isValidId(uid)
           && isVerified()
           && incoming().uid == uid
+          && incoming().username is string && incoming().username.size() >= 1 && incoming().username.size() <= 48
+          && (!('displayName' in incoming()) || (incoming().displayName is string && incoming().displayName.size() <= 64))
+          && (!('isBot' in incoming()) || incoming().isBot is bool)
           && incoming().status in ['approved', 'pending', 'kicked', 'muted']
           && incoming().role in ['member', 'admin']
           && (
@@ -868,11 +930,24 @@ service cloud.firestore {
             (
               isRoomAdmin(communityId)
               && uid != request.auth.uid
-              && incoming().status in ['approved', 'muted', 'kicked']
-              && incoming().role == 'member'
+              && (
+                (
+                  !uid.matches('^bot_.*')
+                  && (!('isBot' in incoming()) || incoming().isBot == false)
+                  && incoming().status in ['approved', 'muted', 'kicked']
+                  && incoming().role == 'member'
+                ) ||
+                (
+                  uid.matches('^bot_[a-zA-Z0-9_]+$')
+                  && ('isBot' in incoming()) && incoming().isBot == true
+                  && incoming().status == 'approved'
+                  && incoming().role == 'member'
+                )
+              )
             ) ||
             (
               isOwner(uid)
+              && (!('isBot' in incoming()) || incoming().isBot == false)
               && (
                 (
                   incoming().status == 'pending'
@@ -890,7 +965,10 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if isValidId(communityId) && isValidId(uid) && isAdmin();
+        allow delete: if isValidId(communityId) && isValidId(uid) && (
+          isAdmin() ||
+          (isRoomAdmin(communityId) && uid.matches('^bot_[a-zA-Z0-9_]+$'))
+        );
       }
 
       match /messages/{msgId} {
@@ -908,6 +986,7 @@ service cloud.firestore {
           && (
             (
               incoming().isBot == false
+              && (!('isSystem' in incoming()) || incoming().isSystem == false)
               && incoming().authorId == request.auth.uid
               && (
                 isAdmin() ||
@@ -917,6 +996,7 @@ service cloud.firestore {
             ) ||
             (
               incoming().isBot == true
+              && (!('isSystem' in incoming()) || incoming().isSystem == false)
               && incoming().isAdmin == false
               && incoming().authorId.matches('^bot_[a-zA-Z0-9_]+$')
               && incoming().visibleAt <= request.time.toMillis() + 3600000
@@ -929,6 +1009,30 @@ service cloud.firestore {
                   && exists(/databases/$(database)/documents/communities_state/$(communityId))
                   && get(/databases/$(database)/documents/communities_state/$(communityId)).data.leaseHolder == request.auth.uid
                   && get(/databases/$(database)/documents/communities_state/$(communityId)).data.leaseUntil >= request.time.toMillis()
+                )
+              )
+            ) ||
+            (
+              ('isSystem' in incoming()) && incoming().isSystem == true
+              && incoming().isBot == false
+              && incoming().isAdmin == false
+              && ('systemEvent' in incoming())
+              && incoming().systemEvent in ['member_join', 'bot_join', 'member_remove', 'rules_updated', 'admin_updated']
+              && (
+                isAdmin() ||
+                isRoomAdmin(communityId) ||
+                (
+                  incoming().systemEvent == 'member_join'
+                  && msgId == 'sys_join_' + request.auth.uid
+                  && !exists(/databases/$(database)/documents/communities_state/$(communityId)/messages/$(msgId))
+                  && incoming().authorId == request.auth.uid
+                  && (
+                    isCommunityApproved(communityId) ||
+                    (
+                      existsAfter(memberPath(communityId, request.auth.uid))
+                      && getAfter(memberPath(communityId, request.auth.uid)).data.status == 'approved'
+                    )
+                  )
                 )
               )
             )

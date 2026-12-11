@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDownLeft,
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
   CandlestickChart,
-  ChevronRight,
   MessageSquare,
   Radio,
+  Send,
   ShieldAlert,
   TrendingDown,
   TrendingUp,
@@ -18,7 +19,7 @@ import { SignalCard } from '../components/SignalCard';
 import { SkeletonBox } from '../components/Skeleton';
 import { useAuth } from '../hooks/useAuth';
 import { useMarketPrices } from '../hooks/useMarketPrices';
-import { formatPrice, formatSignedUsd, formatUsd } from '../lib/format';
+import { formatPrice, formatUsd } from '../lib/format';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import type { PositionRecord, SignalData, SignalParticipant } from '../types';
@@ -35,11 +36,7 @@ export const HomePage: React.FC = () => {
   useEffect(() => {
     if (!user) return;
     const unsubPos = onSnapshot(
-      query(
-        collection(db, 'positions'),
-        where('uid', '==', user.uid),
-        limit(80)
-      ),
+      query(collection(db, 'positions'), where('uid', '==', user.uid), limit(80)),
       (snap) => {
         const allPos = snap.docs.map((d) => ({
           id: d.id,
@@ -139,99 +136,153 @@ export const HomePage: React.FC = () => {
           </p>
         </div>
 
-        {isAnyAdmin && (
+        <div className="flex items-center gap-2 shrink-0">
           <Link
-            to="/admin"
-            className="min-h-[42px] px-4 rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-semibold text-xs sm:text-sm flex items-center gap-2 hover:bg-[#9687EB] transition-colors whitespace-nowrap shrink-0"
+            to="/communities"
+            className="min-h-[42px] px-4 rounded-2xl bg-[#14141B] border border-[#23232F] hover:border-[#AB9FF2]/50 text-white font-semibold text-xs sm:text-sm flex items-center gap-2 transition-colors whitespace-nowrap"
           >
-            <ShieldAlert className="w-4 h-4" />
-            <span>Switch to Admin Panel</span>
+            <MessageSquare className="w-4 h-4 text-[#AB9FF2]" />
+            <span>Communities</span>
           </Link>
-        )}
-      </div>
-
-      {/* Portfolio Balance Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-2">
-          <div className="text-xs font-medium text-zinc-400">Main Balance</div>
-          {walletLoading ? (
-            <SkeletonBox className="h-9 w-36" />
-          ) : (
-            <div className="text-2xl sm:text-3xl font-bold font-mono-tabular text-white">
-              {formatUsd(wallet?.mainBalance ?? 0)}
-            </div>
-          )}
-          <div className="text-xs text-zinc-500">Available for margin &amp; transfers</div>
-        </div>
-
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-2">
-          <div className="text-xs font-medium text-zinc-400">Trade Profit Balance</div>
-          {walletLoading ? (
-            <SkeletonBox className="h-9 w-36" />
-          ) : (
-            <div
-              className={`text-2xl sm:text-3xl font-bold font-mono-tabular ${
-                (wallet?.tradeProfitBalance ?? 0) >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
-              }`}
+          {isAnyAdmin && (
+            <Link
+              to="/admin"
+              className="min-h-[42px] px-4 rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-semibold text-xs sm:text-sm flex items-center gap-2 hover:bg-[#9687EB] transition-colors whitespace-nowrap"
             >
-              {formatUsd(wallet?.tradeProfitBalance ?? 0)}
-            </div>
+              <ShieldAlert className="w-4 h-4" />
+              <span>Admin Panel</span>
+            </Link>
           )}
-          <div className="text-xs text-zinc-500">Settled profit &amp; loss · swap to Main Balance</div>
-        </div>
-
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-2">
-          <div className="text-xs font-medium text-zinc-400">Unrealized Open P&amp;L</div>
-          <div
-            className={`text-2xl sm:text-3xl font-bold font-mono-tabular ${
-              openPnl >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
-            }`}
-          >
-            {formatSignedUsd(openPnl)}
-          </div>
-          <Link to="/positions" className="inline-flex items-center gap-1 text-xs text-[#AB9FF2] font-medium hover:underline">
-            <span>Manage {positions.length} positions</span>
-            <ChevronRight className="w-3.5 h-3.5" />
-          </Link>
         </div>
       </div>
 
-      {/* Horizontal Quick Actions (Scrollable with Fade) */}
-      <div className="flex items-center gap-2.5 scroll-x-fade pb-1">
+      {/* Portfolio Balance Cards (Main Balance + Trade Profit Balance) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 flex flex-col justify-between gap-3">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-400">Main Balance</span>
+              <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#AB9FF2]/15 text-[#AB9FF2]">
+                Trading &amp; Transfers
+              </span>
+            </div>
+            {walletLoading ? (
+              <SkeletonBox className="h-9 w-40" />
+            ) : (
+              <div className="text-3xl sm:text-4xl font-bold font-mono-tabular text-white">
+                {formatUsd(wallet?.mainBalance ?? 0)}
+              </div>
+            )}
+          </div>
+          <div className="text-xs text-zinc-500">Available for margin, swaps &amp; instant user transfers</div>
+        </div>
+
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 flex flex-col justify-between gap-3">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-400">Trade Profit Balance</span>
+              <Link
+                to="/trade"
+                className="text-xs font-semibold text-[#22C55E] hover:underline inline-flex items-center gap-1"
+              >
+                <CandlestickChart className="w-3.5 h-3.5" />
+                <span>Open Terminal</span>
+              </Link>
+            </div>
+            {walletLoading ? (
+              <SkeletonBox className="h-9 w-40" />
+            ) : (
+              <div
+                className={`text-3xl sm:text-4xl font-bold font-mono-tabular ${
+                  (wallet?.tradeProfitBalance ?? 0) >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                }`}
+              >
+                {formatUsd(wallet?.tradeProfitBalance ?? 0)}
+              </div>
+            )}
+          </div>
+          <div className="text-xs text-zinc-500">Settled profit &amp; loss · swap to Main Balance anytime</div>
+        </div>
+      </div>
+
+      {/* Prominent Wallet & Trading Action Grid (No hidden horizontal scroll) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <Link
           to="/wallet?tab=deposit"
-          className="min-h-[44px] px-4 rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-semibold text-sm flex items-center gap-2 whitespace-nowrap shrink-0"
+          className="rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] p-3.5 flex items-center gap-3 transition-colors shadow-lg shadow-[#AB9FF2]/10"
         >
-          <ArrowDownToLine className="w-4 h-4" />
-          <span>Top Up</span>
+          <div className="w-9 h-9 rounded-xl bg-[#0B0B0F]/15 flex items-center justify-center shrink-0">
+            <ArrowDownToLine className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-bold leading-tight">Deposit</div>
+            <div className="text-[11px] opacity-80 truncate">BTC / SOL live</div>
+          </div>
         </Link>
-        <Link
-          to="/wallet?tab=withdraw"
-          className="min-h-[44px] px-4 rounded-2xl bg-[#14141B] border border-[#23232F] text-white font-medium text-sm flex items-center gap-2 hover:bg-[#1C1C26] whitespace-nowrap shrink-0"
-        >
-          <ArrowUpFromLine className="w-4 h-4 text-zinc-300" />
-          <span>Withdraw</span>
-        </Link>
+
         <Link
           to="/wallet?tab=transfer"
-          className="min-h-[44px] px-4 rounded-2xl bg-[#14141B] border border-[#23232F] text-white font-medium text-sm flex items-center gap-2 hover:bg-[#1C1C26] whitespace-nowrap shrink-0"
+          className="rounded-2xl bg-[#14141B] border border-[#23232F] hover:border-[#AB9FF2]/60 hover:bg-[#1C1C26] text-white p-3.5 flex items-center gap-3 transition-colors"
         >
-          <ArrowLeftRight className="w-4 h-4 text-zinc-300" />
-          <span>Transfer</span>
+          <div className="w-9 h-9 rounded-xl bg-[#AB9FF2]/15 text-[#AB9FF2] flex items-center justify-center shrink-0">
+            <Send className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold leading-tight">Send</div>
+            <div className="text-[11px] text-zinc-400 truncate">To @username</div>
+          </div>
         </Link>
+
+        <Link
+          to="/wallet?tab=receive"
+          className="rounded-2xl bg-[#14141B] border border-[#23232F] hover:border-[#AB9FF2]/60 hover:bg-[#1C1C26] text-white p-3.5 flex items-center gap-3 transition-colors"
+        >
+          <div className="w-9 h-9 rounded-xl bg-sky-500/15 text-sky-400 flex items-center justify-center shrink-0">
+            <ArrowDownLeft className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold leading-tight">Receive</div>
+            <div className="text-[11px] text-zinc-400 truncate">Share handle</div>
+          </div>
+        </Link>
+
+        <Link
+          to="/wallet?tab=withdraw"
+          className="rounded-2xl bg-[#14141B] border border-[#23232F] hover:border-[#AB9FF2]/60 hover:bg-[#1C1C26] text-white p-3.5 flex items-center gap-3 transition-colors"
+        >
+          <div className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+            <ArrowUpFromLine className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold leading-tight">Withdraw</div>
+            <div className="text-[11px] text-zinc-400 truncate">Cash out</div>
+          </div>
+        </Link>
+
+        <Link
+          to="/wallet?tab=profit"
+          className="rounded-2xl bg-[#14141B] border border-[#23232F] hover:border-[#AB9FF2]/60 hover:bg-[#1C1C26] text-white p-3.5 flex items-center gap-3 transition-colors"
+        >
+          <div className="w-9 h-9 rounded-xl bg-purple-500/15 text-purple-300 flex items-center justify-center shrink-0">
+            <ArrowLeftRight className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold leading-tight">Swap</div>
+            <div className="text-[11px] text-zinc-400 truncate">Profit &harr; Main</div>
+          </div>
+        </Link>
+
         <Link
           to="/trade"
-          className="min-h-[44px] px-4 rounded-2xl bg-[#14141B] border border-[#23232F] text-white font-medium text-sm flex items-center gap-2 hover:bg-[#1C1C26] whitespace-nowrap shrink-0"
+          className="rounded-2xl bg-[#14141B] border border-[#22C55E]/35 hover:border-[#22C55E] hover:bg-[#1C1C26] text-white p-3.5 flex items-center gap-3 transition-colors"
         >
-          <CandlestickChart className="w-4 h-4 text-[#22C55E]" />
-          <span>Trade Now</span>
-        </Link>
-        <Link
-          to="/communities"
-          className="min-h-[44px] px-4 rounded-2xl bg-[#14141B] border border-[#23232F] text-white font-medium text-sm flex items-center gap-2 hover:bg-[#1C1C26] whitespace-nowrap shrink-0"
-        >
-          <MessageSquare className="w-4 h-4 text-[#AB9FF2]" />
-          <span>Communities</span>
+          <div className="w-9 h-9 rounded-xl bg-[#22C55E]/15 text-[#22C55E] flex items-center justify-center shrink-0">
+            <CandlestickChart className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold leading-tight">Trade Now</div>
+            <div className="text-[11px] text-[#4ADE80] truncate">Live markets</div>
+          </div>
         </Link>
       </div>
 

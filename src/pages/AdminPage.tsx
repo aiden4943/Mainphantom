@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   Check,
   Clock,
   Coins,
   Database,
+  ExternalLink,
   FileCheck2,
   HelpCircle,
   ImagePlus,
@@ -13,9 +15,11 @@ import {
   Megaphone,
   MessageSquare,
   Radio,
+  RefreshCw,
   Send,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Users,
   Wallet,
@@ -27,6 +31,7 @@ import { AdminRoomsManager } from '../components/admin/AdminRoomsManager';
 import { AdminUsersPanel } from '../components/admin/AdminUsersPanel';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../hooks/useAuth';
+import { useLiveCryptoPrices } from '../hooks/useLiveCryptoPrices';
 import { useMarketPrices } from '../hooks/useMarketPrices';
 import {
   adminCloseSignal,
@@ -38,6 +43,7 @@ import {
   seedDefaults,
   sendBroadcast,
   updatePlatformSettings,
+  verifyDepositOnChain,
 } from '../lib/actions/adminActions';
 import { closeTicket, replyTicket, reviewKyc } from '../lib/actions/kycSupportActions';
 import { db } from '../lib/firebase';
@@ -172,7 +178,6 @@ export const AdminPage: React.FC = () => {
   const [ticketMsgs, setTicketMsgs] = useState<SupportMsg[]>([]);
   const [ticketReply, setTicketReply] = useState('');
 
-  // Settings & Broadcast forms
   const [settingsDraft, setSettingsDraft] = useState<PlatformSettings>(settings);
   const [durationsInput, setDurationsInput] = useState(() =>
     (settings.defaultSignalDurations || [5, 15, 30, 60]).join(', ')
@@ -180,6 +185,10 @@ export const AdminPage: React.FC = () => {
   const [bcTarget, setBcTarget] = useState('ALL');
   const [bcTitle, setBcTitle] = useState('');
   const [bcMessage, setBcMessage] = useState('');
+
+  const liveCrypto = useLiveCryptoPrices(
+    settingsDraft.priceRefreshSeconds || settings.priceRefreshSeconds || 30
+  );
 
   useEffect(() => {
     setSettingsDraft(settings);
@@ -335,7 +344,9 @@ export const AdminPage: React.FC = () => {
     );
   }
 
-  const pendingDeposits = deposits.filter((d) => d.status === 'pending');
+  const pendingDeposits = deposits.filter(
+    (d) => d.status === 'pending' || d.status === 'under_review'
+  );
   const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
   const pendingKycs = kycs.filter((k) => k.status === 'pending');
   const visibleSignals = isSiteAdmin
@@ -343,7 +354,10 @@ export const AdminPage: React.FC = () => {
     : signalsList.filter((s) => managedCommunityIds.includes(s.communityId));
   const activeSignalsCount = visibleSignals.filter((s) => !isSignalExpired(s, nowMs)).length;
 
-  const handleReviewDeposit = async (depositId: string, decision: 'approved' | 'rejected') => {
+  const handleReviewDeposit = async (
+    depositId: string,
+    decision: 'under_review' | 'confirmed' | 'rejected'
+  ) => {
     setBusyId(depositId);
     try {
       await reviewDeposit({
@@ -351,9 +365,27 @@ export const AdminPage: React.FC = () => {
         decision,
         adminNote: reviewNotes[depositId] || '',
       });
-      showToast(`Deposit ${decision}.`, 'success');
+      const label =
+        decision === 'confirmed'
+          ? 'confirmed & credited'
+          : decision === 'under_review'
+            ? 'marked Under Review'
+            : 'rejected';
+      showToast(`Deposit ${label}.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to review deposit.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleVerifyDepositOnChain = async (depositId: string) => {
+    setBusyId(`verify_${depositId}`);
+    try {
+      const res = await verifyDepositOnChain(depositId);
+      showToast(res.note, res.verified ? 'success' : 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'On-chain verification failed.', 'error');
     } finally {
       setBusyId(null);
     }
@@ -821,61 +853,242 @@ export const AdminPage: React.FC = () => {
 
       {/* TAB: DEPOSITS */}
       {isSiteAdmin && tab === 'deposits' && (
-        <div className="space-y-3">
+        <div className="space-y-4">
+          {/* Active Deposit Method & Live Market Feed Banner */}
+          <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-zinc-400">Active Deposit Method:</span>
+                <span className="px-2.5 py-0.5 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-xs font-bold">
+                  {settings.depositCryptoCoin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)'}
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold ${
+                    settings.depositCryptoActive
+                      ? 'bg-[#22C55E]/15 text-[#4ADE80]'
+                      : 'bg-red-500/15 text-red-400'
+                  }`}
+                >
+                  {settings.depositCryptoActive ? 'Active' : 'Paused'}
+                </span>
+              </div>
+              <div className="text-xs font-mono-tabular text-zinc-400 break-all">
+                Wallet:{' '}
+                <span className="text-zinc-200">
+                  {(settings.depositCryptoCoin === 'SOL'
+                    ? settings.solDepositAddress || settings.depositAddress
+                    : settings.btcDepositAddress || settings.depositAddress) || 'Not configured'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <div className="rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 py-2 font-mono-tabular">
+                <div className="text-[10px] text-zinc-400">Live Market Rates</div>
+                <div className="font-semibold text-white">
+                  BTC: {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : 'Unavailable'} · SOL:{' '}
+                  {liveCrypto.solUsd ? formatUsd(liveCrypto.solUsd) : 'Unavailable'}
+                </div>
+                <div className="text-[10px] text-zinc-500">
+                  {liveCrypto.fetchedAtMs
+                    ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)}`
+                    : liveCrypto.loading
+                      ? 'Fetching live prices...'
+                      : 'No live snapshot'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void liveCrypto.refresh(true)}
+                className="min-h-[38px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${liveCrypto.loading ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('settings')}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold"
+              >
+                Configure in Settings
+              </button>
+            </div>
+          </div>
+
           {deposits.length === 0 ? (
             <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center text-sm text-zinc-400">
               No deposit requests yet.
             </div>
           ) : (
-            deposits.map((dep) => (
-              <div
-                key={dep.id}
-                className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 flex flex-wrap items-center justify-between gap-4"
-              >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold font-mono-tabular text-lg text-[#22C55E]">
-                      {formatUsd(dep.amount)}
-                    </span>
-                    <span className="text-sm font-semibold">@{dep.username}</span>
-                    <span className="text-xs text-zinc-400 capitalize">({dep.status})</span>
-                  </div>
-                  <div className="text-xs text-zinc-400">
-                    {dep.network} · Note: {dep.txNote || 'None'} · {formatDateTime(dep.createdAt)}
-                  </div>
-                </div>
+            deposits.map((dep) => {
+              const coinLabel = dep.coin || (dep.network?.toUpperCase().includes('SOL') ? 'SOL' : 'BTC');
+              const isActionable = dep.status === 'pending' || dep.status === 'under_review';
+              const statusBadge =
+                dep.status === 'confirmed' || dep.status === 'approved'
+                  ? { label: 'Confirmed', cls: 'bg-[#22C55E]/15 text-[#4ADE80]' }
+                  : dep.status === 'under_review'
+                    ? { label: 'Under Review', cls: 'bg-sky-500/15 text-sky-300' }
+                    : dep.status === 'rejected'
+                      ? { label: 'Rejected', cls: 'bg-red-500/15 text-red-400' }
+                      : { label: 'Pending', cls: 'bg-amber-500/15 text-amber-300' };
+              const explorerUrl = dep.txHash
+                ? coinLabel === 'SOL'
+                  ? `https://solscan.io/tx/${dep.txHash}`
+                  : `https://mempool.space/tx/${dep.txHash}`
+                : null;
 
-                {dep.status === 'pending' && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={reviewNotes[dep.id] || ''}
-                      onChange={(e) => setReviewNotes((p) => ({ ...p, [dep.id]: e.target.value }))}
-                      placeholder="Optional admin note"
-                      className="min-h-[38px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
-                    />
-                    <button
-                      type="button"
-                      disabled={busyId === dep.id}
-                      onClick={() => void handleReviewDeposit(dep.id, 'approved')}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold flex items-center gap-1"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>Approve</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyId === dep.id}
-                      onClick={() => void handleReviewDeposit(dep.id, 'rejected')}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-red-500/15 text-red-400 text-xs font-bold flex items-center gap-1"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Reject</span>
-                    </button>
+              return (
+                <div
+                  key={dep.id}
+                  className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="space-y-1.5 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold font-mono-tabular text-lg text-[#22C55E]">
+                          {formatUsd(dep.usdAmount ?? dep.amount)}
+                        </span>
+                        {typeof dep.cryptoAmount === 'number' && dep.cryptoAmount > 0 && (
+                          <span className="px-2 py-0.5 rounded-lg bg-[#1C1C26] text-xs font-mono-tabular font-semibold text-[#AB9FF2]">
+                            {dep.cryptoAmount} {coinLabel}
+                          </span>
+                        )}
+                        <span className="text-sm font-semibold text-white">@{dep.username}</span>
+                        <span className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold ${statusBadge.cls}`}>
+                          {statusBadge.label}
+                        </span>
+                      </div>
+
+                      <div className="text-xs text-zinc-400 flex flex-wrap gap-x-3 gap-y-1 font-mono-tabular">
+                        <span>{dep.network}</span>
+                        {typeof dep.quotedPriceUsd === 'number' && dep.quotedPriceUsd > 0 && (
+                          <span>
+                            Quoted: 1 {coinLabel} = {formatUsd(dep.quotedPriceUsd)}
+                            {dep.priceProvider ? ` (${dep.priceProvider})` : ''}
+                          </span>
+                        )}
+                        <span>{formatDateTime(dep.createdAt)}</span>
+                      </div>
+
+                      <div className="text-[11px] text-zinc-400 font-mono-tabular break-all">
+                        Receiving Address: <span className="text-zinc-200">{dep.address || '—'}</span>
+                      </div>
+
+                      {dep.txHash ? (
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="text-zinc-400">TxHash:</span>
+                          <code className="px-2 py-0.5 rounded-md bg-[#1C1C26] text-zinc-200 font-mono-tabular break-all">
+                            {dep.txHash}
+                          </code>
+                          {explorerUrl && (
+                            <a
+                              href={explorerUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-[#AB9FF2] hover:underline font-semibold"
+                            >
+                              <span>Explorer</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-amber-300/90">
+                          Awaiting user blockchain transaction hash submission.
+                        </div>
+                      )}
+
+                      {dep.txNote && (
+                        <div className="text-xs text-zinc-400">User Note: {dep.txNote}</div>
+                      )}
+                    </div>
+
+                    {isActionable && (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {dep.txHash && (
+                          <button
+                            type="button"
+                            disabled={busyId === `verify_${dep.id}`}
+                            onClick={() => void handleVerifyDepositOnChain(dep.id)}
+                            className="min-h-[38px] px-3 rounded-xl bg-[#AB9FF2]/15 border border-[#AB9FF2]/40 text-[#AB9FF2] text-xs font-bold flex items-center gap-1.5"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            <span>
+                              {busyId === `verify_${dep.id}` ? 'Verifying...' : 'Verify On-Chain'}
+                            </span>
+                          </button>
+                        )}
+                        <input
+                          type="text"
+                          value={reviewNotes[dep.id] || ''}
+                          onChange={(e) => setReviewNotes((p) => ({ ...p, [dep.id]: e.target.value }))}
+                          placeholder="Optional admin note"
+                          className="min-h-[38px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
+                        />
+                        {dep.status === 'pending' && (
+                          <button
+                            type="button"
+                            disabled={busyId === dep.id}
+                            onClick={() => void handleReviewDeposit(dep.id, 'under_review')}
+                            className="min-h-[38px] px-3 rounded-xl bg-sky-500/15 border border-sky-500/35 text-sky-300 text-xs font-bold"
+                          >
+                            Under Review
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busyId === dep.id}
+                          onClick={() => void handleReviewDeposit(dep.id, 'confirmed')}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold flex items-center gap-1"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Confirm &amp; Credit</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === dep.id}
+                          onClick={() => void handleReviewDeposit(dep.id, 'rejected')}
+                          className="min-h-[38px] px-3.5 rounded-xl bg-red-500/15 text-red-400 text-xs font-bold flex items-center gap-1"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            ))
+
+                  {dep.txVerification && (
+                    <div
+                      className={`rounded-xl border px-3 py-2.5 text-xs space-y-1 ${
+                        dep.txVerification.verified
+                          ? 'bg-[#22C55E]/10 border-[#22C55E]/30 text-[#4ADE80]'
+                          : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                      }`}
+                    >
+                      <div className="font-semibold flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          On-Chain Check ({dep.txVerification.provider}): {dep.txVerification.note}
+                        </span>
+                        <span className="font-mono-tabular text-[11px]">
+                          {dep.txVerification.confirmations} confs · Checked{' '}
+                          {formatDateTime(dep.txVerification.checkedAtMs)}
+                        </span>
+                      </div>
+                      <div className="font-mono-tabular text-[11px] opacity-90 flex flex-wrap gap-x-4 gap-y-0.5">
+                        <span>
+                          Address Match: {dep.txVerification.matchedAddress ? 'Yes' : 'No'}
+                        </span>
+                        <span>
+                          Amount Match: {dep.txVerification.amountMatched ? 'Yes' : 'No'} (
+                          {dep.txVerification.receivedCrypto} / {dep.txVerification.expectedCrypto}{' '}
+                          {coinLabel})
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
       )}
@@ -1861,28 +2074,159 @@ export const AdminPage: React.FC = () => {
               </div>
             </div>
 
-            <div>
-              <label className="text-xs text-zinc-400">Deposit Reference</label>
-              <input
-                type="text"
-                value={settingsDraft.depositAddress}
-                onChange={(e) =>
-                  setSettingsDraft((p) => ({ ...p, depositAddress: e.target.value }))
-                }
-                className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white"
-              />
-            </div>
+            {/* Admin-Controlled Live Crypto Deposit Configuration */}
+            <div className="rounded-2xl bg-[#1C1C26]/70 border border-[#2C2C3D] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white">Crypto Deposit Configuration</h3>
+                  <p className="text-[11px] text-zinc-400">
+                    Only one cryptocurrency can be active at a time. Market rates always stream live from CoinGecko / secondary feeds.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSettingsDraft((p) => ({
+                      ...p,
+                      depositCryptoActive: !p.depositCryptoActive,
+                    }))
+                  }
+                  className={`min-h-[34px] px-3 rounded-xl text-xs font-bold border ${
+                    settingsDraft.depositCryptoActive
+                      ? 'bg-[#22C55E]/15 border-[#22C55E]/40 text-[#4ADE80]'
+                      : 'bg-red-500/15 border-red-500/40 text-red-300'
+                  }`}
+                >
+                  {settingsDraft.depositCryptoActive ? 'Deposits Active' : 'Deposits Paused'}
+                </button>
+              </div>
 
-            <div>
-              <label className="text-xs text-zinc-400">Deposit Channel Label</label>
-              <input
-                type="text"
-                value={settingsDraft.depositNetwork}
-                onChange={(e) =>
-                  setSettingsDraft((p) => ({ ...p, depositNetwork: e.target.value }))
-                }
-                className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
-              />
+              {/* Live Price Bar */}
+              <div className="rounded-xl bg-[#14141B] border border-[#23232F] p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="space-y-0.5 font-mono-tabular">
+                  <div className="text-white font-semibold">
+                    BTC/USD:{' '}
+                    <span className="text-[#22C55E]">
+                      {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : liveCrypto.loading ? 'Loading...' : 'Unavailable'}
+                    </span>{' '}
+                    · SOL/USD:{' '}
+                    <span className="text-[#AB9FF2]">
+                      {liveCrypto.solUsd ? formatUsd(liveCrypto.solUsd) : liveCrypto.loading ? 'Loading...' : 'Unavailable'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-zinc-400">
+                    {liveCrypto.fetchedAtMs
+                      ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)} · Provider: ${liveCrypto.provider}`
+                      : liveCrypto.loading
+                        ? 'Contacting market price API...'
+                        : 'Awaiting valid live market price'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void liveCrypto.refresh(true)}
+                  className="min-h-[34px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${liveCrypto.loading ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              {(liveCrypto.error || liveCrypto.stale) && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3 py-2 text-xs text-amber-200 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>
+                    {liveCrypto.error || 'Live crypto price feed is stale. Check connection before confirming quotes.'}
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label className="text-xs text-zinc-400 block mb-1.5">
+                  Active Deposit Cryptocurrency (One active method)
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['BTC', 'SOL'] as const).map((coinOpt) => {
+                    const selected = settingsDraft.depositCryptoCoin === coinOpt;
+                    return (
+                      <button
+                        key={coinOpt}
+                        type="button"
+                        onClick={() =>
+                          setSettingsDraft((p) => ({
+                            ...p,
+                            depositCryptoCoin: coinOpt,
+                            depositNetwork: coinOpt === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)',
+                            depositAddress:
+                              coinOpt === 'SOL' ? p.solDepositAddress : p.btcDepositAddress,
+                          }))
+                        }
+                        className={`min-h-[42px] rounded-xl text-xs font-bold border transition-colors ${
+                          selected
+                            ? 'bg-[#AB9FF2] border-[#AB9FF2] text-[#0B0B0F]'
+                            : 'bg-[#14141B] border-[#2C2C3D] text-zinc-300 hover:text-white'
+                        }`}
+                      >
+                        {coinOpt === 'BTC' ? 'Bitcoin (BTC)' : 'Solana (SOL)'}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs text-zinc-400">BTC Receiving Address</label>
+                  <input
+                    type="text"
+                    value={settingsDraft.btcDepositAddress}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSettingsDraft((p) => ({
+                        ...p,
+                        btcDepositAddress: val,
+                        ...(p.depositCryptoCoin === 'BTC' ? { depositAddress: val } : {}),
+                      }));
+                    }}
+                    placeholder="bc1q..."
+                    className="w-full min-h-[40px] mt-1 rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-zinc-400">SOL Receiving Address</label>
+                  <input
+                    type="text"
+                    value={settingsDraft.solDepositAddress}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSettingsDraft((p) => ({
+                        ...p,
+                        solDepositAddress: val,
+                        ...(p.depositCryptoCoin === 'SOL' ? { depositAddress: val } : {}),
+                      }));
+                    }}
+                    placeholder="So1..."
+                    className="w-full min-h-[40px] mt-1 rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs text-zinc-400">Price Refresh Interval (seconds, 10–300)</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={300}
+                  value={settingsDraft.priceRefreshSeconds}
+                  onChange={(e) =>
+                    setSettingsDraft((p) => ({
+                      ...p,
+                      priceRefreshSeconds: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
             </div>
 
             <button

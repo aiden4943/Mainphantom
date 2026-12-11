@@ -115,6 +115,11 @@
         "defaultSignalDurations": { "type": "array" },
         "depositAddress": { "type": "string", "maxLength": 256 },
         "depositNetwork": { "type": "string", "maxLength": 64 },
+        "depositCryptoCoin": { "type": "string", "enum": ["BTC", "SOL"] },
+        "depositCryptoActive": { "type": "boolean" },
+        "btcDepositAddress": { "type": "string", "maxLength": 256 },
+        "solDepositAddress": { "type": "string", "maxLength": 256 },
+        "priceRefreshSeconds": { "type": "number" },
         "startingBonus": { "type": "number" },
         "referralBonus": { "type": "number" },
         "maxProfitPct": { "type": "number" },
@@ -154,15 +159,61 @@
     },
     "DepositRequest": {
       "title": "DepositRequest",
-      "description": "User deposit request reviewed by admins.",
+      "description": "User live-quoted cryptocurrency deposit request reviewed and verified on-chain by admins.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 48 },
         "amount": { "type": "number" },
-        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "usdAmount": { "type": "number" },
+        "coin": { "type": "string", "enum": ["BTC", "SOL"] },
+        "quotedPriceUsd": { "type": "number" },
+        "cryptoAmount": { "type": "number" },
+        "network": { "type": "string", "maxLength": 64 },
+        "address": { "type": "string", "maxLength": 256 },
+        "quoteId": { "type": "string", "maxLength": 128 },
+        "quoteExpiresAtMs": { "type": "number" },
+        "priceUpdatedAtMs": { "type": "number" },
+        "priceProvider": { "type": "string", "maxLength": 64 },
+        "quoteSignature": { "type": "string", "maxLength": 128 },
+        "txHash": { "type": "string", "maxLength": 160 },
+        "txClaimId": { "type": "string", "maxLength": 160 },
+        "txSubmittedAtMs": { "type": "number" },
+        "txVerification": { "type": "object" },
+        "txNote": { "type": "string", "maxLength": 240 },
+        "adminNote": { "type": "string", "maxLength": 240 },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "under_review", "confirmed", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "amount", "status", "createdAt"]
+    },
+    "DepositTxClaim": {
+      "title": "DepositTxClaim",
+      "description": "Immutable unique transaction hash lock preventing duplicate deposit credits.",
+      "type": "object",
+      "properties": {
+        "claimId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "depositId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "coin": { "type": "string", "enum": ["BTC", "SOL"] },
+        "txHash": { "type": "string", "minLength": 16, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["claimId", "depositId", "uid", "coin", "txHash", "createdAt"]
+    },
+    "PriceSnapshot": {
+      "title": "PriceSnapshot",
+      "description": "Cached cryptocurrency spot price snapshot for audit trail.",
+      "type": "object",
+      "properties": {
+        "coin": { "type": "string", "enum": ["BTC", "SOL"] },
+        "priceUsd": { "type": "number" },
+        "provider": { "type": "string", "maxLength": 64 },
+        "fetchedAtMs": { "type": "number" }
+      },
+      "required": ["coin", "priceUsd", "provider", "fetchedAtMs"]
     },
     "WithdrawalRequest": {
       "title": "WithdrawalRequest",
@@ -225,6 +276,10 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "maxLength": 32 },
+        "coin": { "type": "string", "maxLength": 24 },
+        "badgeColor": { "type": "string", "maxLength": 20 },
+        "description": { "type": "string", "maxLength": 240 },
         "locked": { "type": "boolean" },
         "memberBase": { "type": "number" },
         "onlineBase": { "type": "number" },
@@ -232,26 +287,36 @@
         "activityLevel": { "type": "string", "enum": ["low", "medium", "high"] },
         "leaseHolder": { "type": "string", "maxLength": 128 },
         "leaseUntil": { "type": "number" },
-        "rules": { "type": "string", "maxLength": 2000 }
+        "rules": { "type": "string", "maxLength": 4000 },
+        "rulesList": { "type": "array" },
+        "pinnedMessage": { "type": "object" },
+        "custom": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "locked", "memberBase", "onlineBase"]
     },
     "CommunityMember": {
       "title": "CommunityMember",
-      "description": "Membership record inside a community.",
+      "description": "Human or bot membership record inside a community.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
         "username": { "type": "string", "maxLength": 48 },
+        "displayName": { "type": "string", "maxLength": 64 },
+        "avatar": { "type": "string", "maxLength": 120000 },
+        "bio": { "type": "string", "maxLength": 240 },
+        "isBot": { "type": "boolean" },
         "status": { "type": "string", "enum": ["approved", "pending", "kicked", "muted"] },
         "role": { "type": "string", "enum": ["member", "admin"] },
-        "joinedAt": { "type": "string", "format": "date-time" }
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "username", "status", "role"]
     },
     "CommunityMessage": {
       "title": "CommunityMessage",
-      "description": "Chat message, signal card, or image drop inside a community room.",
+      "description": "Chat message, signal card, image drop, or chronological system notice inside a community room.",
       "type": "object",
       "properties": {
         "authorId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -259,8 +324,15 @@
         "authorAvatar": { "type": "string", "maxLength": 120000 },
         "isAdmin": { "type": "boolean" },
         "isBot": { "type": "boolean" },
+        "isSystem": { "type": "boolean" },
+        "systemEvent": { "type": "string", "enum": ["member_join", "bot_join", "member_remove", "rules_updated", "admin_updated"] },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "targetUsername": { "type": "string", "maxLength": 48 },
         "text": { "type": "string", "maxLength": 1000 },
         "imageData": { "type": "string", "maxLength": 350000 },
+        "replyTo": { "type": "object" },
+        "reactions": { "type": "object" },
+        "signalData": { "type": "object" },
         "visibleAt": { "type": "number" },
         "cancelled": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
@@ -428,6 +500,14 @@
     "/deposits/{depositId}": {
       "schema": { "$ref": "#/entities/DepositRequest" },
       "description": "Deposit queue."
+    },
+    "/deposit_tx_claims/{claimId}": {
+      "schema": { "$ref": "#/entities/DepositTxClaim" },
+      "description": "Unique blockchain transaction hash locks preventing duplicate deposit credits."
+    },
+    "/price_snapshots/{coin}": {
+      "schema": { "$ref": "#/entities/PriceSnapshot" },
+      "description": "Spot price snapshots."
     },
     "/withdrawals/{withdrawalId}": {
       "schema": { "$ref": "#/entities/WithdrawalRequest" },

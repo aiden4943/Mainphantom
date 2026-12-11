@@ -22,11 +22,51 @@ import {
   sanitizeText,
 } from './common';
 
+import type { DepositCryptoCoin } from '../../types';
+
+function normalizeDepositTxHash(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^https?:\/\/[^/]+\/(?:tx|transaction)\//i, '')
+    .split('?')[0]
+    .trim();
+}
+
+function assertValidDepositTxHash(coin: DepositCryptoCoin, txHashRaw: string): string {
+  const clean = normalizeDepositTxHash(txHashRaw);
+  if (coin === 'BTC') {
+    if (!/^[a-fA-F0-9]{64}$/.test(clean)) {
+      throw new Error('Enter a valid 64-character Bitcoin transaction hash (txid).');
+    }
+    return clean.toLowerCase();
+  }
+  if (!/^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(clean)) {
+    throw new Error('Enter a valid Solana transaction signature.');
+  }
+  return clean;
+}
+
+export function buildTxClaimId(coin: DepositCryptoCoin, cleanTxHash: string): string {
+  const id = `${coin}_${cleanTxHash}`;
+  if (id.length > 128 || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+    throw new Error('Transaction hash format is invalid for claim locking.');
+  }
+  return id;
+}
+
 export async function requestDeposit(params: {
   amount: number;
-  network?: string;
+  coin: DepositCryptoCoin;
+  quoteId: string;
+  quotedPriceUsd: number;
+  cryptoAmount: number;
+  quoteExpiresAtMs: number;
+  priceUpdatedAtMs: number;
+  priceProvider: string;
+  quoteSignature: string;
+  txHash?: string;
   txNote?: string;
-}): Promise<{ depositId: string }> {
+}): Promise<{ depositId: string; status: 'pending' | 'under_review' }> {
   try {
     const user = requireAuthUser();
     const userRef = doc(db, 'users', user.uid);
@@ -42,46 +82,157 @@ export async function requestDeposit(params: {
     if (settings.maintenanceMode) {
       throw new Error('Deposits are temporarily paused during maintenance.');
     }
+    if (!settings.depositCryptoActive) {
+      throw new Error('Cryptocurrency deposits are currently paused by the administrator.');
+    }
+
+    const activeCoin: DepositCryptoCoin = settings.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
+    if (params.coin !== activeCoin) {
+      throw new Error(`Active deposit method changed to ${activeCoin}. Please refresh your quote.`);
+    }
+
+    const receivingAddress = (
+      activeCoin === 'SOL'
+        ? settings.solDepositAddress || settings.depositAddress
+        : settings.btcDepositAddress || settings.depositAddress
+    ).trim();
+
+    if (!receivingAddress) {
+      throw new Error(`Receiving ${activeCoin} wallet address has not been configured by an administrator yet.`);
+    }
 
     const amount = safeNum(params.amount, Number(settings.minDeposit), Number(settings.maxDeposit), 'deposit amount');
-    const network = sanitizeText(params.network, 64, String(settings.depositNetwork));
+    const quotedPriceUsd = safeNum(params.quotedPriceUsd, 0.0001, 100000000, 'quoted market price');
+    const cryptoAmount = safeNum(params.cryptoAmount, 0.00000001, 1000000, 'quoted crypto amount');
+    const quoteId = sanitizeText(params.quoteId, 120);
+    const priceProvider = sanitizeText(params.priceProvider, 64, 'Live Market Feed');
+    const quoteSignature = sanitizeText(params.quoteSignature, 128);
+    const quoteExpiresAtMs = Number(params.quoteExpiresAtMs || 0);
+    const priceUpdatedAtMs = Number(params.priceUpdatedAtMs || 0);
+
+    if (!quoteId || !quoteSignature) {
+      throw new Error('A live server-calculated deposit quote is required.');
+    }
+    if (!Number.isFinite(quoteExpiresAtMs) || Date.now() > quoteExpiresAtMs) {
+      throw new Error('Your live deposit quote has expired. Refresh live prices to get a new quote.');
+    }
+
+    const expectedCrypto = Number((amount / quotedPriceUsd).toFixed(activeCoin === 'BTC' ? 8 : 6));
+    if (Math.abs(cryptoAmount - expectedCrypto) > expectedCrypto * 0.01 + 0.000002) {
+      throw new Error('Deposit conversion mismatch. Please request a fresh quote.');
+    }
+
+    const network = activeCoin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)';
     const txNote = sanitizeText(params.txNote, 200, '');
+    const rawTxHash = typeof params.txHash === 'string' ? params.txHash.trim() : '';
+    const cleanTxHash = rawTxHash ? assertValidDepositTxHash(activeCoin, rawTxHash) : '';
+    const initialStatus: 'pending' | 'under_review' = cleanTxHash ? 'under_review' : 'pending';
 
     const depositRef = doc(collection(db, 'deposits'));
     const txRef = doc(collection(db, 'transactions'));
-    const batch = writeBatch(db);
-    batch.set(depositRef, {
-      uid: user.uid,
-      username: userData.username,
-      email: (user.email || '').toLowerCase(),
-      amount,
-      network,
-      address: String(settings.depositAddress),
-      txNote,
-      status: 'pending',
-      adminNote: '',
-      reviewedBy: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch.set(txRef, {
-      uid: user.uid,
-      username: userData.username,
-      type: 'deposit',
-      amount,
-      balanceType: 'main',
-      status: 'pending',
-      note: `Deposit request (${network})`,
-      counterpartyUsername: '',
-      createdAt: serverTimestamp(),
-    });
-    await batch.commit();
+
+    if (cleanTxHash) {
+      const claimId = buildTxClaimId(activeCoin, cleanTxHash);
+      const claimRef = doc(db, 'deposit_tx_claims', claimId);
+      await runTransaction(db, async (tx) => {
+        const claimSnap = await tx.get(claimRef);
+        if (claimSnap.exists()) {
+          throw new Error('This blockchain transaction hash has already been used for a deposit.');
+        }
+        tx.set(claimRef, {
+          claimId,
+          depositId: depositRef.id,
+          uid: user.uid,
+          coin: activeCoin,
+          txHash: cleanTxHash,
+          createdAt: serverTimestamp(),
+        });
+        tx.set(depositRef, {
+          uid: user.uid,
+          username: userData.username,
+          email: (user.email || '').toLowerCase(),
+          amount,
+          usdAmount: amount,
+          coin: activeCoin,
+          quotedPriceUsd,
+          cryptoAmount,
+          network,
+          address: receivingAddress,
+          quoteId,
+          quoteExpiresAtMs,
+          priceUpdatedAtMs,
+          priceProvider,
+          quoteSignature,
+          txHash: cleanTxHash,
+          txClaimId: claimId,
+          txSubmittedAtMs: Date.now(),
+          txNote,
+          status: 'under_review',
+          adminNote: '',
+          reviewedBy: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(txRef, {
+          uid: user.uid,
+          username: userData.username,
+          type: 'deposit',
+          amount,
+          balanceType: 'main',
+          status: 'pending',
+          note: `${activeCoin} deposit (${cryptoAmount} ${activeCoin} @ $${quotedPriceUsd.toLocaleString('en-US')}) — under review`,
+          counterpartyUsername: '',
+          createdAt: serverTimestamp(),
+        });
+      });
+    } else {
+      const batch = writeBatch(db);
+      batch.set(depositRef, {
+        uid: user.uid,
+        username: userData.username,
+        email: (user.email || '').toLowerCase(),
+        amount,
+        usdAmount: amount,
+        coin: activeCoin,
+        quotedPriceUsd,
+        cryptoAmount,
+        network,
+        address: receivingAddress,
+        quoteId,
+        quoteExpiresAtMs,
+        priceUpdatedAtMs,
+        priceProvider,
+        quoteSignature,
+        txHash: '',
+        txClaimId: '',
+        txNote,
+        status: 'pending',
+        adminNote: '',
+        reviewedBy: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(txRef, {
+        uid: user.uid,
+        username: userData.username,
+        type: 'deposit',
+        amount,
+        balanceType: 'main',
+        status: 'pending',
+        note: `${activeCoin} deposit request (${cryptoAmount} ${activeCoin} @ $${quotedPriceUsd.toLocaleString('en-US')})`,
+        counterpartyUsername: '',
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+    }
 
     await Promise.all([
       createNotification({
         uid: user.uid,
-        title: 'Deposit Pending Review',
-        message: `Your deposit request of $${amount.toFixed(2)} has been submitted and is awaiting confirmation.`,
+        title: cleanTxHash ? 'Deposit Submitted for Review' : 'Deposit Quote Created',
+        message: cleanTxHash
+          ? `Your $${amount.toFixed(2)} (${cryptoAmount} ${activeCoin}) deposit tx hash was submitted and is awaiting verification.`
+          : `Your $${amount.toFixed(2)} (${cryptoAmount} ${activeCoin}) deposit request is open. Send funds and submit your transaction hash.`,
         type: 'deposit_pending',
         link: '/wallet',
       }),
@@ -89,11 +240,103 @@ export async function requestDeposit(params: {
         category: 'deposit',
         actorUid: user.uid,
         actorUsername: String(userData.username),
-        summary: `@${userData.username} submitted a $${amount.toFixed(2)} deposit request`,
+        summary: `@${userData.username} created a $${amount.toFixed(2)} (${cryptoAmount} ${activeCoin}) deposit`,
       }),
     ]);
 
-    return { depositId: depositRef.id };
+    return { depositId: depositRef.id, status: initialStatus };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function submitDepositTxHash(params: {
+  depositId: string;
+  txHash: string;
+  txNote?: string;
+}): Promise<{ txHash: string; status: 'under_review' }> {
+  try {
+    const user = requireAuthUser();
+    const depositId = params.depositId.trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(depositId)) {
+      throw new Error('Invalid deposit ID.');
+    }
+
+    const depRef = doc(db, 'deposits', depositId);
+    const userRef = doc(db, 'users', user.uid);
+    let cleanTx = '';
+    let depCoin: DepositCryptoCoin = 'BTC';
+    let usdAmount = 0;
+    let cryptoAmount = 0;
+    let username = 'Trader';
+
+    await runTransaction(db, async (tx) => {
+      const [depSnap, userSnap] = await Promise.all([tx.get(depRef), tx.get(userRef)]);
+      if (!depSnap.exists()) throw new Error('Deposit request not found.');
+      const dep = depSnap.data();
+      if (dep.uid !== user.uid) throw new Error('You can only update your own deposits.');
+      if (userSnap.exists() && (userSnap.data().banned || userSnap.data().frozen)) {
+        throw new Error('Your account is currently restricted.');
+      }
+      username = String(userSnap.data()?.username || dep.username || 'Trader');
+
+      if (dep.status !== 'pending' && dep.status !== 'under_review') {
+        throw new Error(`Deposit is already ${dep.status} and cannot accept a new transaction hash.`);
+      }
+      if (dep.txHash && String(dep.txHash).trim().length > 0) {
+        throw new Error('A transaction hash has already been submitted for this deposit.');
+      }
+
+      depCoin = String(dep.coin || (String(dep.network || '').toUpperCase().includes('SOL') ? 'SOL' : 'BTC')).toUpperCase() === 'SOL'
+        ? 'SOL'
+        : 'BTC';
+      cleanTx = assertValidDepositTxHash(depCoin, params.txHash);
+      const claimId = buildTxClaimId(depCoin, cleanTx);
+      const claimRef = doc(db, 'deposit_tx_claims', claimId);
+      const claimSnap = await tx.get(claimRef);
+      if (claimSnap.exists()) {
+        throw new Error('This transaction hash has already been claimed by another deposit.');
+      }
+
+      usdAmount = Number(dep.usdAmount ?? dep.amount ?? 0);
+      cryptoAmount = Number(dep.cryptoAmount || 0);
+
+      tx.set(claimRef, {
+        claimId,
+        depositId,
+        uid: user.uid,
+        coin: depCoin,
+        txHash: cleanTx,
+        createdAt: serverTimestamp(),
+      });
+
+      tx.update(depRef, {
+        txHash: cleanTx,
+        txClaimId: claimId,
+        txSubmittedAtMs: Date.now(),
+        txNote: sanitizeText(params.txNote, 200, String(dep.txNote || '')),
+        status: 'under_review',
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    await Promise.all([
+      createNotification({
+        uid: user.uid,
+        title: 'Transaction Hash Received',
+        message: `Your ${depCoin} transaction hash for $${usdAmount.toFixed(2)} (${cryptoAmount || ''} ${depCoin}) is now Under Review.`,
+        type: 'deposit_pending',
+        link: '/wallet',
+      }),
+      pushAdminFeed({
+        category: 'deposit',
+        actorUid: user.uid,
+        actorUsername: username,
+        summary: `@${username} submitted ${depCoin} txHash for $${usdAmount.toFixed(2)} deposit`,
+      }),
+    ]);
+
+    return { txHash: cleanTx, status: 'under_review' };
   } catch (err) {
     throw asActionError(err);
   }
@@ -233,11 +476,24 @@ export async function lookupRecipient(
   }
 }
 
+export interface TransferReceiptResult {
+  transferId: string;
+  fromUid: string;
+  fromUsername: string;
+  toUid: string;
+  recipientUsername: string;
+  amount: number;
+  fee: number;
+  note: string;
+  timestampMs: number;
+  status: 'completed';
+}
+
 export async function transferUser(params: {
   recipient: string;
   amount: number;
   note?: string;
-}): Promise<{ recipientUsername: string; amount: number }> {
+}): Promise<TransferReceiptResult> {
   try {
     const user = requireAuthUser();
     const recipientInput = sanitizeText(params.recipient, 64).replace(/^@/, '').trim();
@@ -372,7 +628,18 @@ export async function transferUser(params: {
       summary: `@${senderUsername} transferred $${amount.toFixed(2)} to @${recipientUsername}`,
     });
 
-    return { recipientUsername, amount };
+    return {
+      transferId: transferRef.id,
+      fromUid: user.uid,
+      fromUsername: senderUsername,
+      toUid: recipient.uid,
+      recipientUsername,
+      amount,
+      fee: 0,
+      note,
+      timestampMs: Date.now(),
+      status: 'completed',
+    };
   } catch (err) {
     throw asActionError(err);
   }
