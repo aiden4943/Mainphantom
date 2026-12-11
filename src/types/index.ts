@@ -391,6 +391,7 @@ export interface CommunityMessage {
   visibleAt: number;
   cancelled: boolean;
   createdAt?: unknown;
+  editedAt?: unknown;
   optimistic?: boolean;
   failed?: boolean;
 }

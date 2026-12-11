@@ -1,9 +1,9 @@
-import React, { useMemo, useState } from 'react';
-import { Ban, CheckCircle2, DollarSign, Lock, Search, Shield, Trash2, Unlock } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Ban, CheckCircle2, DollarSign, Edit3, Lock, Search, Shield, Trash2, Unlock } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
 import { UserAvatar } from '../Avatar';
 import { useToast } from '../Toast';
-import { adjustBalance, updateUserStatus } from '../../lib/actions/adminActions';
+import { adjustBalance, adminUpdateUsername, updateUserStatus } from '../../lib/actions/adminActions';
 import { db } from '../../lib/firebase';
 import { formatUsd } from '../../lib/format';
 import type { UserProfile, UserWallet } from '../../types';
@@ -29,6 +29,7 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
   const [balMode, setBalMode] = useState<'delta' | 'set'>('delta');
   const [balAmount, setBalAmount] = useState('');
   const [balReason, setBalReason] = useState('');
+  const [usernameDraft, setUsernameDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
 
@@ -36,6 +37,10 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
     () => (selectedUid ? users.find((u) => u.uid === selectedUid) || null : null),
     [users, selectedUid]
   );
+
+  useEffect(() => {
+    setUsernameDraft(selectedUser?.username || '');
+  }, [selectedUser?.uid, selectedUser?.username]);
 
   const filtered = useMemo(() => {
     const raw = search.trim().toLowerCase();
@@ -89,6 +94,29 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
       showToast(`Balance updated to ${formatUsd(res.nextBal)}.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to adjust balance.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateUsername = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedUser) return;
+    const cleaned = usernameDraft.trim().replace(/^@+/, '');
+    if (!/^[a-zA-Z0-9_]{2,32}$/.test(cleaned)) {
+      showToast('Username must be 2 to 32 letters, numbers, or underscores.', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await adminUpdateUsername({
+        targetUid: selectedUser.uid,
+        username: cleaned,
+      });
+      setUsernameDraft(res.newUsername);
+      showToast(`Username updated to @${res.newUsername}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update username.', 'error');
     } finally {
       setBusy(false);
     }
@@ -244,6 +272,49 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Edit Username Form */}
+            {(selectedUser.role !== 'owner' || selectedUser.uid === currentAdminUid) && (
+              <form
+                onSubmit={(e) => void handleUpdateUsername(e)}
+                className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold">
+                    <Edit3 className="w-4 h-4 text-[#AB9FF2]" />
+                    <span>Edit Username</span>
+                  </div>
+                  <span className="text-[11px] text-zinc-400">2–32 letters, numbers, or _</span>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <div className="relative flex-1">
+                    <span className="text-zinc-400 text-sm absolute left-3 top-1/2 -translate-y-1/2 select-none">
+                      @
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      maxLength={33}
+                      value={usernameDraft}
+                      onChange={(e) => setUsernameDraft(e.target.value)}
+                      placeholder="username"
+                      className="w-full min-h-[42px] rounded-xl bg-[#14141B] border border-[#2C2C3D] pl-7 pr-3 text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={
+                      busy ||
+                      usernameDraft.trim().replace(/^@+/, '').toLowerCase() ===
+                        selectedUser.username.toLowerCase()
+                    }
+                    className="min-h-[42px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs disabled:opacity-40 shrink-0"
+                  >
+                    Save Username
+                  </button>
+                </div>
+              </form>
+            )}
 
             {/* Adjust Balance Form */}
             <form

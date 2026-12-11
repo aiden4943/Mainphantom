@@ -1172,6 +1172,183 @@ export async function adminUnpinMessage(communityIdRaw: string): Promise<void> {
   }
 }
 
+async function resolveMessageManagePermission(params: {
+  communityId: string;
+  uid: string;
+  email?: string | null;
+  msgData: Record<string, unknown>;
+  roomData?: Record<string, unknown>;
+}): Promise<{ isManager: boolean; actorUsername: string }> {
+  const [userSnap, adminSnap, memberSnap] = await Promise.all([
+    getDoc(doc(db, 'users', params.uid)),
+    getDoc(doc(db, 'admins', params.uid)),
+    getDoc(doc(db, 'communities_state', params.communityId, 'members', params.uid)),
+  ]);
+
+  const userData = userSnap.data();
+  const actorUsername = String(userData?.username || memberSnap.data()?.username || 'User');
+  const userRole = String(userData?.role || 'user');
+  const isSiteAdmin =
+    isOwnerEmail(params.email) ||
+    adminSnap.exists() ||
+    userRole === 'admin' ||
+    userRole === 'owner';
+
+  const memberData = memberSnap.data();
+  const isRoomAdmin =
+    memberSnap.exists() && memberData?.status === 'approved' && memberData?.role === 'admin';
+
+  if (params.msgData.isSystem) {
+    throw new Error('System notices cannot be edited or deleted.');
+  }
+
+  if (isSiteAdmin || isRoomAdmin) {
+    return { isManager: true, actorUsername };
+  }
+
+  const isAuthor = params.msgData.authorId === params.uid && !params.msgData.isBot;
+  if (!isAuthor) {
+    throw new Error('You can only edit or delete your own messages.');
+  }
+
+  if (!memberSnap.exists() || memberData?.status !== 'approved') {
+    throw new Error('Only approved community members can edit or delete messages.');
+  }
+
+  if (params.roomData?.locked) {
+    throw new Error('Group is locked by admin.');
+  }
+
+  return { isManager: false, actorUsername };
+}
+
+export async function editCommunityMessage(params: {
+  communityId: string;
+  messageId: string;
+  text: string;
+}): Promise<{ text: string }> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const messageId = sanitizeId(params.messageId, 'message');
+    const cleanText = sanitizeText(params.text, 1000, '');
+
+    const roomRef = doc(db, 'communities_state', communityId);
+    const msgRef = doc(db, 'communities_state', communityId, 'messages', messageId);
+
+    const [roomSnap, msgSnap] = await Promise.all([getDoc(roomRef), getDoc(msgRef)]);
+    if (!msgSnap.exists()) throw new Error('Message not found.');
+
+    const msgData = msgSnap.data();
+    const roomData = roomSnap.data();
+
+    const { isManager, actorUsername } = await resolveMessageManagePermission({
+      communityId,
+      uid: user.uid,
+      email: user.email,
+      msgData,
+      roomData,
+    });
+
+    const hasAttachment = Boolean(msgData.imageData) || Boolean(msgData.signalData);
+    if (!cleanText && !hasAttachment) {
+      throw new Error('Message text cannot be empty.');
+    }
+
+    await updateDoc(msgRef, {
+      text: cleanText,
+      editedAt: serverTimestamp(),
+    });
+
+    if (roomData?.pinnedMessage?.id === messageId) {
+      await setDoc(
+        roomRef,
+        {
+          pinnedMessage: {
+            id: messageId,
+            authorUsername: String(msgData.authorUsername || 'Admin'),
+            text: cleanText.slice(0, 200),
+          },
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
+
+    if (isManager && msgData.authorId !== user.uid) {
+      await pushAuditLog({
+        adminUid: user.uid,
+        adminUsername: actorUsername,
+        action: 'community_message_edit',
+        targetId: `${communityId}/${messageId}`,
+        details: `Edited message by @${String(msgData.authorUsername || 'user')} in ${communityId}`,
+      }).catch(() => {});
+    }
+
+    return { text: cleanText };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function deleteCommunityMessage(params: {
+  communityId: string;
+  messageId: string;
+}): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const messageId = sanitizeId(params.messageId, 'message');
+
+    const roomRef = doc(db, 'communities_state', communityId);
+    const msgRef = doc(db, 'communities_state', communityId, 'messages', messageId);
+
+    const [roomSnap, msgSnap] = await Promise.all([getDoc(roomRef), getDoc(msgRef)]);
+    if (!msgSnap.exists()) throw new Error('Message not found.');
+
+    const msgData = msgSnap.data();
+    const roomData = roomSnap.data();
+
+    const { isManager, actorUsername } = await resolveMessageManagePermission({
+      communityId,
+      uid: user.uid,
+      email: user.email,
+      msgData,
+      roomData,
+    });
+
+    try {
+      await deleteDoc(msgRef);
+    } catch (deleteErr) {
+      try {
+        await updateDoc(msgRef, { cancelled: true });
+      } catch {
+        throw deleteErr;
+      }
+    }
+
+    if (roomData?.pinnedMessage?.id === messageId) {
+      await setDoc(
+        roomRef,
+        { pinnedMessage: null, updatedAt: serverTimestamp() },
+        { merge: true }
+      ).catch(() => {});
+    }
+
+    if (isManager && msgData.authorId !== user.uid) {
+      await pushAuditLog({
+        adminUid: user.uid,
+        adminUsername: actorUsername,
+        action: 'community_message_delete',
+        targetId: `${communityId}/${messageId}`,
+        details: `Deleted message by @${String(msgData.authorUsername || 'user')} in ${communityId}`,
+      }).catch(() => {});
+    }
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export async function adminBotAction(params: {
   communityId: string;
   botAction: 'post_rules' | 'say_active' | 'welcome_user' | 'congratulate' | 'drop_screenshot' | 'drop_all';

@@ -355,7 +355,8 @@
         "signalData": { "type": "object" },
         "visibleAt": { "type": "number" },
         "cancelled": { "type": "boolean" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "editedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["authorId", "authorUsername", "isAdmin", "isBot", "text", "visibleAt", "cancelled", "createdAt"]
     },

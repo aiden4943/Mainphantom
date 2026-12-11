@@ -788,6 +788,96 @@ export async function updateUserStatus(params: {
   }
 }
 
+export async function adminUpdateUsername(params: {
+  targetUid: string;
+  username: string;
+}): Promise<{ previousUsername: string; newUsername: string }> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+    const targetUid = sanitizeId(params.targetUid, 'user');
+    const rawHandle = String(params.username || '').trim().replace(/^@+/, '');
+
+    if (!/^[a-zA-Z0-9_]{2,32}$/.test(rawHandle)) {
+      throw new Error('Username must be 2 to 32 letters, numbers, or underscores.');
+    }
+    const cleanUsername = rawHandle.toLowerCase();
+
+    const targetRef = doc(db, 'users', targetUid);
+    const targetSnap = await getDoc(targetRef);
+    if (!targetSnap.exists()) {
+      throw new Error('User not found.');
+    }
+
+    const target = targetSnap.data();
+    const previousUsername = String(target.username || '');
+    if (target.role === 'owner' && targetUid !== user.uid) {
+      throw new Error('Site Owner cannot be modified by another admin.');
+    }
+
+    if (previousUsername === cleanUsername) {
+      return { previousUsername, newUsername: cleanUsername };
+    }
+
+    const existingQuery = await getDocs(
+      query(collection(db, 'users'), where('username', '==', cleanUsername), limit(5))
+    );
+    const conflict = existingQuery.docs.some((d) => d.id !== targetUid);
+    if (conflict) {
+      throw new Error(`Username @${cleanUsername} is already in use by another account.`);
+    }
+
+    const updatePayload: Record<string, unknown> = {
+      username: cleanUsername,
+      updatedAt: serverTimestamp(),
+    };
+    if (!target.displayName || String(target.displayName).toLowerCase() === previousUsername.toLowerCase()) {
+      updatePayload.displayName = cleanUsername;
+    }
+
+    await updateDoc(targetRef, updatePayload);
+
+    // Best-effort sync of username across community member roster docs for this user
+    try {
+      const membershipsSnap = await getDocs(
+        query(collection(db, 'users', targetUid, 'memberships'), limit(100))
+      );
+      if (!membershipsSnap.empty) {
+        const batch = writeBatch(db);
+        for (const mDoc of membershipsSnap.docs) {
+          batch.update(doc(db, 'communities_state', mDoc.id, 'members', targetUid), {
+            username: cleanUsername,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit().catch(() => {});
+      }
+    } catch {
+      // Non-fatal if community roster docs are missing
+    }
+
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'user_update_username',
+        targetId: targetUid,
+        details: `Changed username from @${previousUsername} to @${cleanUsername}`,
+      }),
+      pushAdminFeed({
+        category: 'admin',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} updated @${previousUsername} username to @${cleanUsername}`,
+      }),
+    ]);
+
+    return { previousUsername, newUsername: cleanUsername };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export async function forceClosePosition(params: {
   positionId: string;
   exitPrice: number;

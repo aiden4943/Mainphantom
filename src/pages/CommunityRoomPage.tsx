@@ -5,6 +5,7 @@ import {
   CandlestickChart,
   Check,
   Clock,
+  Copy,
   Edit3,
   FileText,
   Flame,
@@ -60,6 +61,8 @@ import {
   adminToggleLock,
   adminUnpinMessage,
   ambientTopup,
+  deleteCommunityMessage,
+  editCommunityMessage,
   ensureRoom,
   logCommunityAdminMessage,
   removeCommunityBot,
@@ -186,6 +189,10 @@ export const CommunityRoomPage: React.FC = () => {
   const [sigFormError, setSigFormError] = useState('');
 
   const [adminBusy, setAdminBusy] = useState(false);
+  const [actionMenuMsg, setActionMenuMsg] = useState<CommunityMessage | null>(null);
+  const [editingMsg, setEditingMsg] = useState<CommunityMessage | null>(null);
+  const [editMsgDraft, setEditMsgDraft] = useState('');
+  const [msgActionBusy, setMsgActionBusy] = useState(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [unseenCount, setUnseenCount] = useState(0);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
@@ -197,6 +204,9 @@ export const CommunityRoomPage: React.FC = () => {
   const listRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const ensuredRef = useRef<string | null>(null);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredAtRef = useRef<number>(0);
 
   const anyRoomModalOpen =
     showRulesModal ||
@@ -205,6 +215,8 @@ export const CommunityRoomPage: React.FC = () => {
     showWelcomeModal ||
     showPnlLimitModal ||
     Boolean(showMemberActionModal) ||
+    Boolean(actionMenuMsg) ||
+    Boolean(editingMsg) ||
     Boolean(lightboxImage);
 
   useBodyScrollLock(isMobileViewport || anyRoomModalOpen);
@@ -698,6 +710,99 @@ export const CommunityRoomPage: React.FC = () => {
       });
     } catch {
       // Ignore quietly
+    }
+  };
+
+  const canModifyMessage = (msg: CommunityMessage): boolean => {
+    if (msg.optimistic || msg.isSystem) return false;
+    if (isRoomAdmin) return true;
+    return Boolean(user) && msg.authorId === user?.uid && !msg.isBot && isApproved && !isMuted && !isLocked;
+  };
+
+  const clearLongPressTimer = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressStartRef.current = null;
+  };
+
+  useEffect(() => () => clearLongPressTimer(), []);
+
+  const startLongPress = (msg: CommunityMessage, clientX: number, clientY: number, target: EventTarget | null) => {
+    if (msg.optimistic || msg.isSystem) return;
+    const el = target instanceof HTMLElement ? target : null;
+    if (el && el.closest('button:not([data-msg-image]), a, input, textarea')) {
+      return;
+    }
+    clearLongPressTimer();
+    longPressStartRef.current = { x: clientX, y: clientY };
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTriggeredAtRef.current = Date.now();
+      longPressTimerRef.current = null;
+      longPressStartRef.current = null;
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(12);
+        } catch {
+          // Ignore vibration restriction
+        }
+      }
+      setActionMenuMsg(msg);
+    }, 450);
+  };
+
+  const moveLongPress = (clientX: number, clientY: number) => {
+    const start = longPressStartRef.current;
+    if (!start) return;
+    if (Math.hypot(clientX - start.x, clientY - start.y) > 10) {
+      clearLongPressTimer();
+    }
+  };
+
+  const handleSaveEditedMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingMsg) return;
+    const targetMsg = editingMsg;
+    setMsgActionBusy(true);
+    try {
+      const res = await editCommunityMessage({
+        communityId,
+        messageId: targetMsg.id,
+        text: editMsgDraft,
+      });
+      const editedAtNow = new Date();
+      setMessages((prev) =>
+        prev.map((m) => (m.id === targetMsg.id ? { ...m, text: res.text, editedAt: editedAtNow } : m))
+      );
+      setOlderMessages((prev) =>
+        prev.map((m) => (m.id === targetMsg.id ? { ...m, text: res.text, editedAt: editedAtNow } : m))
+      );
+      setEditingMsg(null);
+      setEditMsgDraft('');
+      showToast('Message updated', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update message.', 'error');
+    } finally {
+      setMsgActionBusy(false);
+    }
+  };
+
+  const handleDeleteMessage = async (msg: CommunityMessage) => {
+    setMsgActionBusy(true);
+    try {
+      await deleteCommunityMessage({
+        communityId,
+        messageId: msg.id,
+      });
+      setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+      setOlderMessages((prev) => prev.filter((m) => m.id !== msg.id));
+      setActionMenuMsg(null);
+      showToast('Message deleted', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete message.', 'error');
+    } finally {
+      setMsgActionBusy(false);
     }
   };
 
@@ -1478,7 +1583,23 @@ export const CommunityRoomPage: React.FC = () => {
             }
 
             return (
-            <div key={msg.id} className="flex items-start gap-2 sm:gap-3 group animate-msg-in">
+            <div
+              key={msg.id}
+              onPointerDown={(e) => {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                startLongPress(msg, e.clientX, e.clientY, e.target);
+              }}
+              onPointerMove={(e) => moveLongPress(e.clientX, e.clientY)}
+              onPointerUp={clearLongPressTimer}
+              onPointerCancel={clearLongPressTimer}
+              onContextMenu={(e) => {
+                if (msg.optimistic || msg.isSystem) return;
+                e.preventDefault();
+                clearLongPressTimer();
+                setActionMenuMsg(msg);
+              }}
+              className="flex items-start gap-2 sm:gap-3 group animate-msg-in select-none sm:select-text rounded-2xl transition-colors"
+            >
               <UserAvatar src={msg.authorAvatar} name={msg.authorUsername} size="sm" />
 
               <div className="min-w-0 flex-1 space-y-1">
@@ -1490,6 +1611,9 @@ export const CommunityRoomPage: React.FC = () => {
                   <span className="font-mono-tabular text-[11px] text-zinc-500">
                     {formatClockTime(msg.isBot && msg.visibleAt ? msg.visibleAt : msg.createdAt)}
                   </span>
+                  {Boolean(msg.editedAt) && (
+                    <span className="text-[10px] text-zinc-500">(edited)</span>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -1542,7 +1666,11 @@ export const CommunityRoomPage: React.FC = () => {
                 {msg.imageData && (
                   <button
                     type="button"
-                    onClick={() => setLightboxImage(msg.imageData || null)}
+                    data-msg-image="true"
+                    onClick={() => {
+                      if (Date.now() - longPressTriggeredAtRef.current < 450) return;
+                      setLightboxImage(msg.imageData || null);
+                    }}
                     className="mt-1.5 block text-left focus:outline-none"
                     aria-label="Inspect screenshot"
                   >
@@ -3030,6 +3158,205 @@ export const CommunityRoomPage: React.FC = () => {
                     Reset
                   </button>
                 )}
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Long-Press Message Options Sheet */}
+      {actionMenuMsg && (
+        <div
+          onClick={() => {
+            if (!msgActionBusy) setActionMenuMsg(null);
+          }}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 pb-safe space-y-3"
+          >
+            <div className="w-10 h-1 rounded-full bg-zinc-700 mx-auto -mt-1 sm:hidden" />
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="font-bold text-[#AB9FF2]">@{actionMenuMsg.authorUsername}</span>
+                  <span className="font-mono-tabular text-[11px] text-zinc-500">
+                    {formatClockTime(
+                      actionMenuMsg.isBot && actionMenuMsg.visibleAt
+                        ? actionMenuMsg.visibleAt
+                        : actionMenuMsg.createdAt
+                    )}
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-400 mt-1 line-clamp-2 break-words">
+                  {actionMenuMsg.text || (actionMenuMsg.imageData ? 'Screenshot attachment' : 'Trade signal')}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={msgActionBusy}
+                onClick={() => setActionMenuMsg(null)}
+                className="p-1.5 text-zinc-400 hover:text-white shrink-0"
+                aria-label="Close message options"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                disabled={msgActionBusy}
+                onClick={() => {
+                  setReplyTarget({
+                    id: actionMenuMsg.id,
+                    authorUsername: actionMenuMsg.authorUsername,
+                    text: actionMenuMsg.text.slice(0, 90),
+                  });
+                  setActionMenuMsg(null);
+                }}
+                className="w-full min-h-[44px] px-4 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2]/50 text-sm font-semibold text-white flex items-center gap-3"
+              >
+                <Reply className="w-4 h-4 text-[#AB9FF2]" />
+                <span>Reply</span>
+              </button>
+
+              {actionMenuMsg.text && (
+                <button
+                  type="button"
+                  disabled={msgActionBusy}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(actionMenuMsg.text).catch(() => {});
+                    showToast('Message copied', 'success');
+                    setActionMenuMsg(null);
+                  }}
+                  className="w-full min-h-[44px] px-4 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2]/50 text-sm font-semibold text-white flex items-center gap-3"
+                >
+                  <Copy className="w-4 h-4 text-zinc-300" />
+                  <span>Copy Text</span>
+                </button>
+              )}
+
+              {canModifyMessage(actionMenuMsg) && (
+                <button
+                  type="button"
+                  disabled={msgActionBusy}
+                  onClick={() => {
+                    setEditingMsg(actionMenuMsg);
+                    setEditMsgDraft(actionMenuMsg.text || '');
+                    setActionMenuMsg(null);
+                  }}
+                  className="w-full min-h-[44px] px-4 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2]/50 text-sm font-semibold text-white flex items-center gap-3"
+                >
+                  <Edit3 className="w-4 h-4 text-[#AB9FF2]" />
+                  <span>Edit Message</span>
+                </button>
+              )}
+
+              {isRoomAdmin && (
+                <button
+                  type="button"
+                  disabled={msgActionBusy}
+                  onClick={async () => {
+                    const target = actionMenuMsg;
+                    setActionMenuMsg(null);
+                    await runAdminAction(() => adminPinMessage(communityId, target.id), 'Message pinned');
+                  }}
+                  className="w-full min-h-[44px] px-4 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2]/50 text-sm font-semibold text-white flex items-center gap-3"
+                >
+                  <Pin className="w-4 h-4 text-[#AB9FF2]" />
+                  <span>Pin Message</span>
+                </button>
+              )}
+
+              {canModifyMessage(actionMenuMsg) && (
+                <button
+                  type="button"
+                  disabled={msgActionBusy}
+                  onClick={() => void handleDeleteMessage(actionMenuMsg)}
+                  className="w-full min-h-[44px] px-4 rounded-2xl bg-red-500/15 border border-red-500/30 hover:bg-red-500/25 text-sm font-semibold text-red-400 flex items-center gap-3 disabled:opacity-40"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>{msgActionBusy ? 'Deleting...' : 'Delete Message'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Message Modal */}
+      {editingMsg && (
+        <div
+          onClick={() => {
+            if (!msgActionBusy) {
+              setEditingMsg(null);
+              setEditMsgDraft('');
+            }
+          }}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <form
+            onSubmit={(e) => void handleSaveEditedMessage(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 pb-safe space-y-4"
+          >
+            <div className="w-10 h-1 rounded-full bg-zinc-700 mx-auto -mt-1 sm:hidden" />
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-white">Edit Message</h3>
+                <p className="text-xs text-zinc-400">@{editingMsg.authorUsername}</p>
+              </div>
+              <button
+                type="button"
+                disabled={msgActionBusy}
+                onClick={() => {
+                  setEditingMsg(null);
+                  setEditMsgDraft('');
+                }}
+                className="p-2 text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <textarea
+                value={editMsgDraft}
+                onChange={(e) => setEditMsgDraft(e.target.value)}
+                rows={4}
+                maxLength={1000}
+                autoFocus
+                placeholder="Update message..."
+                className="w-full rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-3.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#AB9FF2] resize-none"
+              />
+              <div className="flex justify-end text-[11px] font-mono-tabular text-zinc-500">
+                {editMsgDraft.length}/1000
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={msgActionBusy}
+                onClick={() => {
+                  setEditingMsg(null);
+                  setEditMsgDraft('');
+                }}
+                className="min-h-[44px] px-4 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] text-sm font-semibold text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  msgActionBusy ||
+                  (!editMsgDraft.trim() && !editingMsg.imageData && !editingMsg.signalData)
+                }
+                className="flex-1 min-h-[44px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-sm font-bold disabled:opacity-40"
+              >
+                {msgActionBusy ? 'Saving...' : 'Save Changes'}
+              </button>
             </div>
           </form>
         </div>

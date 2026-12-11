@@ -131,7 +131,7 @@ service cloud.firestore {
           'authorId', 'authorUsername', 'authorAvatar', 'isAdmin', 'isBot',
           'isSystem', 'systemEvent', 'targetUid', 'targetUsername',
           'text', 'imageData', 'replyTo', 'reactions', 'signalData',
-          'visibleAt', 'cancelled', 'createdAt'
+          'visibleAt', 'cancelled', 'createdAt', 'editedAt'
         ])
         && isValidId(data.authorId)
         && data.authorUsername is string && data.authorUsername.size() >= 1 && data.authorUsername.size() <= 48
@@ -146,6 +146,7 @@ service cloud.firestore {
         && (!('imageData' in data) || (data.imageData is string && data.imageData.size() <= 350000))
         && (!('replyTo' in data) || data.replyTo == null || (data.replyTo is map && data.replyTo.keys().hasOnly(['id', 'authorUsername', 'text'])))
         && (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 12))
+        && (!('editedAt' in data) || data.editedAt is timestamp)
         && data.visibleAt is number
         && data.cancelled is bool;
     }
@@ -1127,10 +1128,63 @@ service cloud.firestore {
               (isAdmin() || isRoomAdmin(communityId))
               && incoming().diff(existing()).affectedKeys().hasOnly(['cancelled'])
               && incoming().cancelled == true
+            ) ||
+            (
+              (isAdmin() || isRoomAdmin(communityId))
+              && (!('isSystem' in existing()) || existing().isSystem == false)
+              && incoming().authorId == existing().authorId
+              && incoming().authorUsername == existing().authorUsername
+              && incoming().isBot == existing().isBot
+              && incoming().isAdmin == existing().isAdmin
+              && incoming().createdAt == existing().createdAt
+              && incoming().visibleAt == existing().visibleAt
+              && incoming().cancelled == existing().cancelled
+              && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt'])
+              && ('editedAt' in incoming())
+              && incoming().editedAt == request.time
+              && (incoming().text.size() >= 1 || ('imageData' in existing()) || ('signalData' in existing()))
+            ) ||
+            (
+              isCommunityApproved(communityId)
+              && !isRoomLocked(communityId)
+              && existing().authorId == request.auth.uid
+              && existing().isBot == false
+              && (!('isSystem' in existing()) || existing().isSystem == false)
+              && incoming().authorId == existing().authorId
+              && incoming().authorUsername == existing().authorUsername
+              && incoming().isBot == existing().isBot
+              && incoming().isAdmin == existing().isAdmin
+              && incoming().createdAt == existing().createdAt
+              && incoming().visibleAt == existing().visibleAt
+              && (
+                (
+                  incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt'])
+                  && incoming().cancelled == existing().cancelled
+                  && ('editedAt' in incoming())
+                  && incoming().editedAt == request.time
+                  && (incoming().text.size() >= 1 || ('imageData' in existing()) || ('signalData' in existing()))
+                ) ||
+                (
+                  incoming().diff(existing()).affectedKeys().hasOnly(['cancelled'])
+                  && incoming().cancelled == true
+                  && incoming().text == existing().text
+                )
+              )
             )
           );
 
-        allow delete: if isValidId(communityId) && isValidId(msgId) && (isAdmin() || isRoomAdmin(communityId));
+        allow delete: if isValidId(communityId) && isValidId(msgId) && (
+          isAdmin() ||
+          isRoomAdmin(communityId) ||
+          (
+            isVerified()
+            && isCommunityApproved(communityId)
+            && !isRoomLocked(communityId)
+            && resource.data.authorId == request.auth.uid
+            && resource.data.isBot == false
+            && (!('isSystem' in resource.data) || resource.data.isSystem == false)
+          )
+        );
       }
     }
 
