@@ -81,6 +81,9 @@ export interface PlatformSettings {
   depositCryptoActive: boolean;
   btcDepositAddress: string;
   solDepositAddress: string;
+  solUsdRate?: number | null;
+  solRateUpdatedAtMs?: number | null;
+  solRateUpdatedBy?: string;
   priceRefreshSeconds: number;
   startingBonus: number;
   referralBonus: number;
@@ -294,6 +297,7 @@ export interface CommunityState {
   leaseHolder?: string;
   leaseUntil?: number;
   pinnedMessage?: { id: string; authorUsername: string; text: string } | null;
+  pendingJoinCount?: number;
   custom?: boolean;
 }
 
@@ -302,7 +306,7 @@ export interface CommunityMember {
   username: string;
   displayName?: string;
   avatar?: string;
-  status: 'approved' | 'pending' | 'kicked' | 'muted';
+  status: 'approved' | 'pending' | 'kicked' | 'muted' | 'rejected';
   role: 'member' | 'admin';
   isBot?: boolean;
   botStyle?: string;

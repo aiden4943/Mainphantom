@@ -11,13 +11,22 @@ let certsExpiresAt = 0;
 export type SupportedDepositCoin = 'BTC' | 'SOL';
 
 export interface LiveCryptoPricesResult {
-  btcUsd: number;
-  solUsd: number;
-  btcUpdatedAtMs: number;
-  solUpdatedAtMs: number;
+  btcUsd: number | null;
+  solUsd: number | null;
+  solConfigured: boolean;
+  solRateSource: string;
+  solRateUpdatedBy: string;
+  btcUpdatedAtMs: number | null;
+  solUpdatedAtMs: number | null;
   fetchedAtMs: number;
   provider: string;
   stale: boolean;
+}
+
+export interface AdminSolRateConfig {
+  solUsdRate: number | null;
+  solRateUpdatedAtMs: number | null;
+  solRateUpdatedBy: string;
 }
 
 export interface SignedDepositQuote {
@@ -49,17 +58,32 @@ export interface BlockchainVerificationResult {
   note: string;
 }
 
-function getFirebaseProjectId(): string {
+function getFirebaseAppletConfig(): { projectId: string; databaseId: string } {
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-      if (parsed.projectId) return parsed.projectId;
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+      };
+      if (parsed.projectId) {
+        return {
+          projectId: parsed.projectId,
+          databaseId: parsed.firestoreDatabaseId || '(default)',
+        };
+      }
     }
   } catch {
     // ignore
   }
-  return process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '';
+  return {
+    projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '',
+    databaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || '(default)',
+  };
+}
+
+function getFirebaseProjectId(): string {
+  return getFirebaseAppletConfig().projectId;
 }
 
 async function getGooglePublicCerts(): Promise<Record<string, string>> {
@@ -153,12 +177,90 @@ function assertValidPositivePrice(val: unknown, label: string): number {
   return num;
 }
 
-const MAX_PRICE_AGE_MS = 15 * 60_000;
+interface FirestoreFieldValue {
+  doubleValue?: number | string;
+  integerValue?: string | number;
+  stringValue?: string;
+  nullValue?: unknown;
+}
 
-let lastCachedLivePrices: LiveCryptoPricesResult | null = null;
+function readFirestoreNumber(field?: FirestoreFieldValue): number | null {
+  if (!field || field.nullValue !== undefined) return null;
+  if (field.doubleValue !== undefined) {
+    const num = Number(field.doubleValue);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (field.integerValue !== undefined) {
+    const num = Number(field.integerValue);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+export async function fetchAdminSolConfigFromFirestore(
+  authHeader?: string
+): Promise<AdminSolRateConfig> {
+  const match = (authHeader || '').match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    return { solUsdRate: null, solRateUpdatedAtMs: null, solRateUpdatedBy: '' };
+  }
+  const { projectId, databaseId } = getFirebaseAppletConfig();
+  if (!projectId) {
+    return { solUsdRate: null, solRateUpdatedAtMs: null, solRateUpdatedBy: '' };
+  }
+
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/settings/platform`;
+  const resp = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${match[1]}`,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(5000),
+  });
+
+  if (resp.status === 404) {
+    return { solUsdRate: null, solRateUpdatedAtMs: null, solRateUpdatedBy: '' };
+  }
+  if (!resp.ok) {
+    throw new Error(`Unable to read platform SOL/USD rate (${resp.status}).`);
+  }
+
+  const docJson = (await resp.json()) as {
+    fields?: Record<string, FirestoreFieldValue>;
+  };
+  const fields = docJson.fields || {};
+  const rawRate = readFirestoreNumber(fields.solUsdRate);
+  const solUsdRate =
+    rawRate !== null && Number.isFinite(rawRate) && rawRate > 0 && rawRate <= 10_000_000
+      ? Number(rawRate.toFixed(6))
+      : null;
+  const rawUpdatedAt = readFirestoreNumber(fields.solRateUpdatedAtMs);
+  const solRateUpdatedAtMs =
+    solUsdRate !== null && rawUpdatedAt !== null && rawUpdatedAt > 0 ? rawUpdatedAt : null;
+  const solRateUpdatedBy =
+    solUsdRate !== null && typeof fields.solRateUpdatedBy?.stringValue === 'string'
+      ? fields.solRateUpdatedBy.stringValue.trim().slice(0, 64)
+      : '';
+
+  return {
+    solUsdRate,
+    solRateUpdatedAtMs,
+    solRateUpdatedBy,
+  };
+}
+
+interface ExternalBtcSnapshot {
+  btcUsd: number;
+  btcUpdatedAtMs: number;
+  fetchedAtMs: number;
+  provider: string;
+}
+
+const MAX_PRICE_AGE_MS = 15 * 60_000;
+let lastCachedBtcPrice: ExternalBtcSnapshot | null = null;
 const CACHE_TTL_MS = 12_000;
 
-async function fetchFromCoinGecko(): Promise<LiveCryptoPricesResult> {
+async function fetchBtcFromCoinGecko(): Promise<ExternalBtcSnapshot> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'User-Agent': 'PhantomTradex-PriceFeed/1.0',
@@ -167,7 +269,7 @@ async function fetchFromCoinGecko(): Promise<LiveCryptoPricesResult> {
     headers['x-cg-demo-api-key'] = process.env.COINGECKO_API_KEY;
   }
   const resp = await fetch(
-    'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,solana&vs_currencies=usd&include_last_updated_at=true',
+    'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd&include_last_updated_at=true',
     { headers, signal: AbortSignal.timeout(5000) }
   );
   if (!resp.ok) {
@@ -175,42 +277,33 @@ async function fetchFromCoinGecko(): Promise<LiveCryptoPricesResult> {
   }
   const data = (await resp.json()) as {
     bitcoin?: { usd?: unknown; last_updated_at?: unknown };
-    solana?: { usd?: unknown; last_updated_at?: unknown };
   };
   const now = Date.now();
   const btcUsd = assertValidPositivePrice(data?.bitcoin?.usd, 'BTC');
-  const solUsd = assertValidPositivePrice(data?.solana?.usd, 'SOL');
   const btcUpdatedAtMs =
     typeof data?.bitcoin?.last_updated_at === 'number' && data.bitcoin.last_updated_at > 0
       ? data.bitcoin.last_updated_at * 1000
       : now;
-  const solUpdatedAtMs =
-    typeof data?.solana?.last_updated_at === 'number' && data.solana.last_updated_at > 0
-      ? data.solana.last_updated_at * 1000
-      : now;
 
-  if (now - btcUpdatedAtMs > MAX_PRICE_AGE_MS || now - solUpdatedAtMs > MAX_PRICE_AGE_MS) {
-    throw new Error('CoinGecko price data is stale');
+  if (now - btcUpdatedAtMs > MAX_PRICE_AGE_MS) {
+    throw new Error('CoinGecko BTC price data is stale');
   }
 
   return {
     btcUsd,
-    solUsd,
     btcUpdatedAtMs,
-    solUpdatedAtMs,
     fetchedAtMs: now,
     provider: 'CoinGecko',
-    stale: false,
   };
 }
 
-async function fetchFromCoinMarketCap(): Promise<LiveCryptoPricesResult> {
+async function fetchBtcFromCoinMarketCap(): Promise<ExternalBtcSnapshot> {
   const cmcKey = process.env.CMC_API_KEY;
   if (!cmcKey || cmcKey === 'MY_CMC_API_KEY') {
     throw new Error('CMC_API_KEY not configured');
   }
   const resp = await fetch(
-    'https://pro-api.coinmarketcap.com/v2/cryptocurrency/quotes/latest?symbol=BTC,SOL&convert=USD',
+    'https://pro-api.coinmarketcap.com/v2/cryptocurrency/quotes/latest?symbol=BTC&convert=USD',
     {
       headers: {
         Accept: 'application/json',
@@ -225,55 +318,40 @@ async function fetchFromCoinMarketCap(): Promise<LiveCryptoPricesResult> {
   const json = (await resp.json()) as {
     data?: {
       BTC?: Array<{ quote?: { USD?: { price?: unknown; last_updated?: string } } }>;
-      SOL?: Array<{ quote?: { USD?: { price?: unknown; last_updated?: string } } }>;
     };
   };
   const now = Date.now();
   const btcQuote = json?.data?.BTC?.[0]?.quote?.USD;
-  const solQuote = json?.data?.SOL?.[0]?.quote?.USD;
   const btcUsd = assertValidPositivePrice(btcQuote?.price, 'BTC');
-  const solUsd = assertValidPositivePrice(solQuote?.price, 'SOL');
   const btcUpdatedAtMs = btcQuote?.last_updated ? Date.parse(btcQuote.last_updated) || now : now;
-  const solUpdatedAtMs = solQuote?.last_updated ? Date.parse(solQuote.last_updated) || now : now;
   return {
     btcUsd,
-    solUsd,
     btcUpdatedAtMs,
-    solUpdatedAtMs,
     fetchedAtMs: now,
     provider: 'CoinMarketCap',
-    stale: false,
   };
 }
 
-async function fetchFromCoinbase(): Promise<LiveCryptoPricesResult> {
-  const [btcResp, solResp] = await Promise.all([
-    fetch('https://api.coinbase.com/v2/prices/BTC-USD/spot', { signal: AbortSignal.timeout(4500) }),
-    fetch('https://api.coinbase.com/v2/prices/SOL-USD/spot', { signal: AbortSignal.timeout(4500) }),
-  ]);
-  if (!btcResp.ok || !solResp.ok) {
-    throw new Error(`Coinbase HTTP ${btcResp.status}/${solResp.status}`);
+async function fetchBtcFromCoinbase(): Promise<ExternalBtcSnapshot> {
+  const btcResp = await fetch('https://api.coinbase.com/v2/prices/BTC-USD/spot', {
+    signal: AbortSignal.timeout(4500),
+  });
+  if (!btcResp.ok) {
+    throw new Error(`Coinbase HTTP ${btcResp.status}`);
   }
-  const [btcJson, solJson] = (await Promise.all([btcResp.json(), solResp.json()])) as [
-    { data?: { amount?: unknown } },
-    { data?: { amount?: unknown } },
-  ];
+  const btcJson = (await btcResp.json()) as { data?: { amount?: unknown } };
   const now = Date.now();
   const btcUsd = assertValidPositivePrice(btcJson?.data?.amount, 'BTC');
-  const solUsd = assertValidPositivePrice(solJson?.data?.amount, 'SOL');
   return {
     btcUsd,
-    solUsd,
     btcUpdatedAtMs: now,
-    solUpdatedAtMs: now,
     fetchedAtMs: now,
     provider: 'Coinbase Spot',
-    stale: false,
   };
 }
 
-async function fetchFromKraken(): Promise<LiveCryptoPricesResult> {
-  const resp = await fetch('https://api.kraken.com/0/public/Ticker?pair=XBTUSD,SOLUSD', {
+async function fetchBtcFromKraken(): Promise<ExternalBtcSnapshot> {
+  const resp = await fetch('https://api.kraken.com/0/public/Ticker?pair=XBTUSD', {
     signal: AbortSignal.timeout(4500),
   });
   if (!resp.ok) {
@@ -287,83 +365,128 @@ async function fetchFromKraken(): Promise<LiveCryptoPricesResult> {
     throw new Error(json.error.join(', '));
   }
   const btcEntry = json?.result?.XXBTZUSD || json?.result?.XBTUSD;
-  const solEntry = json?.result?.SOLUSD;
   const now = Date.now();
   const btcUsd = assertValidPositivePrice(btcEntry?.c?.[0], 'BTC');
-  const solUsd = assertValidPositivePrice(solEntry?.c?.[0], 'SOL');
   return {
     btcUsd,
-    solUsd,
     btcUpdatedAtMs: now,
-    solUpdatedAtMs: now,
     fetchedAtMs: now,
     provider: 'Kraken Spot',
-    stale: false,
   };
 }
 
-async function fetchFromBinance(): Promise<LiveCryptoPricesResult> {
-  const resp = await fetch(
-    'https://api.binance.com/api/v3/ticker/price?symbols=%5B%22BTCUSDT%22,%22SOLUSDT%22%5D',
-    { signal: AbortSignal.timeout(4500) }
-  );
+async function fetchBtcFromBinance(): Promise<ExternalBtcSnapshot> {
+  const resp = await fetch('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT', {
+    signal: AbortSignal.timeout(4500),
+  });
   if (!resp.ok) {
     throw new Error(`Binance HTTP ${resp.status}`);
   }
-  const rows = (await resp.json()) as Array<{ symbol?: string; price?: unknown }>;
-  if (!Array.isArray(rows)) throw new Error('Invalid Binance payload');
-  const btcRow = rows.find((r) => r.symbol === 'BTCUSDT');
-  const solRow = rows.find((r) => r.symbol === 'SOLUSDT');
+  const row = (await resp.json()) as { price?: unknown };
   const now = Date.now();
-  const btcUsd = assertValidPositivePrice(btcRow?.price, 'BTC');
-  const solUsd = assertValidPositivePrice(solRow?.price, 'SOL');
+  const btcUsd = assertValidPositivePrice(row?.price, 'BTC');
   return {
     btcUsd,
-    solUsd,
     btcUpdatedAtMs: now,
-    solUpdatedAtMs: now,
     fetchedAtMs: now,
     provider: 'Binance Spot',
-    stale: false,
   };
 }
 
-/**
- * Fetches live BTC/USD and SOL/USD prices from external market-price APIs.
- * NEVER returns hardcoded prices on failure.
- */
-export async function fetchLiveCryptoPrices(options?: {
-  bypassCache?: boolean;
-}): Promise<LiveCryptoPricesResult> {
+async function fetchLiveBtcPrice(bypassCache = false): Promise<{
+  snapshot: ExternalBtcSnapshot | null;
+  errors: string[];
+}> {
   const now = Date.now();
-  if (
-    !options?.bypassCache &&
-    lastCachedLivePrices &&
-    now - lastCachedLivePrices.fetchedAtMs < CACHE_TTL_MS
-  ) {
-    return lastCachedLivePrices;
+  if (!bypassCache && lastCachedBtcPrice && now - lastCachedBtcPrice.fetchedAtMs < CACHE_TTL_MS) {
+    return { snapshot: lastCachedBtcPrice, errors: [] };
   }
-
   const errors: string[] = [];
-  const providers: Array<() => Promise<LiveCryptoPricesResult>> = [
-    fetchFromCoinGecko,
-    fetchFromCoinMarketCap,
-    fetchFromCoinbase,
-    fetchFromKraken,
-    fetchFromBinance,
+  const providers: Array<() => Promise<ExternalBtcSnapshot>> = [
+    fetchBtcFromCoinGecko,
+    fetchBtcFromCoinMarketCap,
+    fetchBtcFromCoinbase,
+    fetchBtcFromKraken,
+    fetchBtcFromBinance,
   ];
-
   for (const fetcher of providers) {
     try {
       const result = await fetcher();
-      lastCachedLivePrices = result;
-      return result;
+      lastCachedBtcPrice = result;
+      return { snapshot: result, errors: [] };
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
     }
   }
+  return { snapshot: null, errors };
+}
 
-  throw new Error(`Live market price feeds unavailable (${errors.slice(0, 3).join('; ')})`);
+/**
+ * Fetches live BTC/USD market prices and reads the Admin-Configured SOL/USD rate
+ * directly from Firestore. NEVER hardcodes or silently substitutes a fallback SOL rate.
+ */
+export async function fetchLiveCryptoPrices(options?: {
+  bypassCache?: boolean;
+  authHeader?: string;
+  coin?: SupportedDepositCoin;
+}): Promise<LiveCryptoPricesResult> {
+  const now = Date.now();
+  const adminSol = await fetchAdminSolConfigFromFirestore(options?.authHeader).catch(() => ({
+    solUsdRate: null,
+    solRateUpdatedAtMs: null,
+    solRateUpdatedBy: '',
+  }));
+  const solConfigured = adminSol.solUsdRate !== null && adminSol.solUsdRate > 0;
+
+  if (options?.coin === 'SOL') {
+    return {
+      btcUsd: lastCachedBtcPrice?.btcUsd ?? null,
+      solUsd: solConfigured ? adminSol.solUsdRate : null,
+      solConfigured,
+      solRateSource: 'Admin Configured Rate',
+      solRateUpdatedBy: adminSol.solRateUpdatedBy,
+      btcUpdatedAtMs: lastCachedBtcPrice?.btcUpdatedAtMs ?? null,
+      solUpdatedAtMs: solConfigured ? adminSol.solRateUpdatedAtMs : null,
+      fetchedAtMs: now,
+      provider: 'Admin Configured Rate',
+      stale: false,
+    };
+  }
+
+  const { snapshot: btcSnapshot, errors } = await fetchLiveBtcPrice(Boolean(options?.bypassCache));
+  if (!btcSnapshot) {
+    if (options?.coin === 'BTC') {
+      throw new Error(`Live BTC market price feeds unavailable (${errors.slice(0, 3).join('; ')})`);
+    }
+    if (!solConfigured && !options?.authHeader) {
+      throw new Error(`Live market price feeds unavailable (${errors.slice(0, 3).join('; ')})`);
+    }
+    return {
+      btcUsd: null,
+      solUsd: solConfigured ? adminSol.solUsdRate : null,
+      solConfigured,
+      solRateSource: 'Admin Configured Rate',
+      solRateUpdatedBy: adminSol.solRateUpdatedBy,
+      btcUpdatedAtMs: null,
+      solUpdatedAtMs: solConfigured ? adminSol.solRateUpdatedAtMs : null,
+      fetchedAtMs: now,
+      provider: solConfigured ? 'Admin Configured Rate' : 'Unavailable',
+      stale: false,
+    };
+  }
+
+  return {
+    btcUsd: btcSnapshot.btcUsd,
+    solUsd: solConfigured ? adminSol.solUsdRate : null,
+    solConfigured,
+    solRateSource: 'Admin Configured Rate',
+    solRateUpdatedBy: adminSol.solRateUpdatedBy,
+    btcUpdatedAtMs: btcSnapshot.btcUpdatedAtMs,
+    solUpdatedAtMs: solConfigured ? adminSol.solRateUpdatedAtMs : null,
+    fetchedAtMs: btcSnapshot.fetchedAtMs,
+    provider: btcSnapshot.provider,
+    stale: false,
+  };
 }
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
@@ -382,6 +505,7 @@ export async function createServerDepositQuote(params: {
   coin: SupportedDepositCoin;
   usdAmount: number;
   ttlMs?: number;
+  authHeader?: string;
 }): Promise<SignedDepositQuote> {
   const coin: SupportedDepositCoin = params.coin === 'SOL' ? 'SOL' : 'BTC';
   const usdAmount = Number(params.usdAmount);
@@ -389,9 +513,32 @@ export async function createServerDepositQuote(params: {
     throw new Error('Enter a valid positive USD deposit amount.');
   }
 
-  const prices = await fetchLiveCryptoPrices({ bypassCache: true });
-  const quotedPriceUsd = coin === 'BTC' ? prices.btcUsd : prices.solUsd;
-  const priceUpdatedAtMs = coin === 'BTC' ? prices.btcUpdatedAtMs : prices.solUpdatedAtMs;
+  let quotedPriceUsd: number;
+  let priceUpdatedAtMs: number;
+  let provider: string;
+
+  if (coin === 'SOL') {
+    const adminSol = await fetchAdminSolConfigFromFirestore(params.authHeader);
+    if (!adminSol.solUsdRate || !Number.isFinite(adminSol.solUsdRate) || adminSol.solUsdRate <= 0) {
+      throw new Error('SOL/USD deposit rate has not been configured by an administrator yet.');
+    }
+    quotedPriceUsd = adminSol.solUsdRate;
+    priceUpdatedAtMs = adminSol.solRateUpdatedAtMs || Date.now();
+    provider = 'Admin Configured Rate';
+  } else {
+    const prices = await fetchLiveCryptoPrices({
+      bypassCache: true,
+      authHeader: params.authHeader,
+      coin: 'BTC',
+    });
+    if (!prices.btcUsd || !Number.isFinite(prices.btcUsd) || prices.btcUsd <= 0) {
+      throw new Error('Live BTC/USD market rate is temporarily unavailable.');
+    }
+    quotedPriceUsd = prices.btcUsd;
+    priceUpdatedAtMs = prices.btcUpdatedAtMs || Date.now();
+    provider = prices.provider;
+  }
+
   const cryptoAmount = roundCryptoAmount(coin, usdAmount, quotedPriceUsd);
   if (!Number.isFinite(cryptoAmount) || cryptoAmount <= 0) {
     throw new Error('Calculated cryptocurrency amount is invalid.');
@@ -411,7 +558,7 @@ export async function createServerDepositQuote(params: {
     usdAmount: Number(usdAmount.toFixed(2)),
     quotedPriceUsd,
     cryptoAmount,
-    provider: prices.provider,
+    provider,
     priceUpdatedAtMs,
     issuedAtMs,
     expiresAtMs,

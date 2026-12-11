@@ -536,22 +536,18 @@ service cloud.firestore {
           && incoming().role in ['member', 'admin']
           && (
             isAdmin() ||
-            (isRoomAdmin(communityId) && incoming().status in ['approved', 'muted', 'kicked'] && incoming().role == 'member') ||
+            (
+              isRoomAdmin(communityId)
+              && uid != request.auth.uid
+              && incoming().status in ['approved', 'muted', 'kicked', 'rejected']
+              && incoming().role == 'member'
+            ) ||
             (
               isOwner(uid)
-              && (
-                (
-                  incoming().status == 'pending'
-                  && incoming().role == 'member'
-                  && (!exists(memberPath(communityId, uid)) || get(memberPath(communityId, uid)).data.status != 'approved')
-                ) ||
-                (
-                  incoming().status == 'approved'
-                  && incoming().role == 'member'
-                  && get(/databases/$(database)/documents/users/$(uid)).data.kycStatus == 'approved'
-                  && (!exists(memberPath(communityId, uid)) || get(memberPath(communityId, uid)).data.status != 'kicked')
-                )
-              )
+              && isNotBannedOrFrozen(uid)
+              && incoming().status == 'pending'
+              && incoming().role == 'member'
+              && (!exists(memberPath(communityId, uid)) || get(memberPath(communityId, uid)).data.status == 'rejected')
             )
           );
         allow delete: if isValidId(uid) && isValidId(communityId) && isAdmin();
@@ -619,7 +615,10 @@ service cloud.firestore {
         && isAdmin()
         && (!('minResultPct' in incoming()) || (incoming().minResultPct is number && incoming().minResultPct > 0))
         && (!('maxProfitPct' in incoming()) || (incoming().maxProfitPct is number && incoming().maxProfitPct > 0))
-        && (!('maxLossPct' in incoming()) || (incoming().maxLossPct is number && incoming().maxLossPct >= 1 && incoming().maxLossPct <= 100));
+        && (!('maxLossPct' in incoming()) || (incoming().maxLossPct is number && incoming().maxLossPct >= 1 && incoming().maxLossPct <= 100))
+        && (!('solUsdRate' in incoming()) || incoming().solUsdRate == null || (incoming().solUsdRate is number && incoming().solUsdRate > 0 && incoming().solUsdRate <= 10000000))
+        && (!('solRateUpdatedAtMs' in incoming()) || incoming().solRateUpdatedAtMs == null || (incoming().solRateUpdatedAtMs is number && incoming().solRateUpdatedAtMs >= 0))
+        && (!('solRateUpdatedBy' in incoming()) || (incoming().solRateUpdatedBy is string && incoming().solRateUpdatedBy.size() <= 64));
       allow delete: if isValidId(docId) && isAdmin();
     }
 
@@ -857,10 +856,17 @@ service cloud.firestore {
             && getAfter(/databases/$(database)/documents/referral_claims/$(request.auth.uid)).data.referrerUid == incoming().uid
           ) ||
           (
-            incoming().type == 'signal'
-            && 'communityId' in incoming()
+            'communityId' in incoming()
             && isValidId(incoming().communityId)
             && isRoomAdmin(incoming().communityId)
+            && incoming().type in [
+              'signal',
+              'community_approved',
+              'community_rejected',
+              'community_kick',
+              'community_mute',
+              'community_unmute'
+            ]
           )
         );
 
@@ -892,6 +898,7 @@ service cloud.firestore {
             && incoming().locked == false
             && incoming().leaseHolder == ''
             && incoming().leaseUntil == 0
+            && (!('pendingJoinCount' in incoming()) || incoming().pendingJoinCount in [0, 1])
             && incoming().createdAt == request.time
           )
         );
@@ -904,7 +911,9 @@ service cloud.firestore {
           isAdmin() ||
           (
             isRoomAdmin(communityId)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['locked', 'pinnedMessage', 'rules', 'rulesList', 'botCount', 'memberBase', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'locked', 'pinnedMessage', 'rules', 'rulesList', 'botCount', 'memberBase', 'pendingJoinCount', 'updatedAt'
+            ])
           ) ||
           (
             isCommunityApproved(communityId)
@@ -915,9 +924,13 @@ service cloud.firestore {
             && incoming().leaseUntil <= request.time.toMillis() + 120000
           ) ||
           (
-            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.kycStatus == 'approved'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['memberBase', 'updatedAt'])
-            && incoming().memberBase == existing().memberBase + 1
+            isNotBannedOrFrozen(request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['pendingJoinCount', 'updatedAt'])
+            && incoming().pendingJoinCount is number
+            && incoming().pendingJoinCount == existing().get('pendingJoinCount', 0) + 1
+            && (!exists(memberPath(communityId, request.auth.uid)) || get(memberPath(communityId, request.auth.uid)).data.status == 'rejected')
+            && existsAfter(memberPath(communityId, request.auth.uid))
+            && getAfter(memberPath(communityId, request.auth.uid)).data.status == 'pending'
           )
         );
 
@@ -936,7 +949,7 @@ service cloud.firestore {
           && incoming().username is string && incoming().username.size() >= 1 && incoming().username.size() <= 48
           && (!('displayName' in incoming()) || (incoming().displayName is string && incoming().displayName.size() <= 64))
           && (!('isBot' in incoming()) || incoming().isBot is bool)
-          && incoming().status in ['approved', 'pending', 'kicked', 'muted']
+          && incoming().status in ['approved', 'pending', 'kicked', 'muted', 'rejected']
           && incoming().role in ['member', 'admin']
           && (
             isAdmin() ||
@@ -947,7 +960,7 @@ service cloud.firestore {
                 (
                   !uid.matches('^bot_.*')
                   && (!('isBot' in incoming()) || incoming().isBot == false)
-                  && incoming().status in ['approved', 'muted', 'kicked']
+                  && incoming().status in ['approved', 'muted', 'kicked', 'rejected']
                   && incoming().role == 'member'
                 ) ||
                 (
@@ -960,21 +973,11 @@ service cloud.firestore {
             ) ||
             (
               isOwner(uid)
+              && isNotBannedOrFrozen(uid)
               && (!('isBot' in incoming()) || incoming().isBot == false)
-              && (
-                (
-                  incoming().status == 'pending'
-                  && incoming().role == 'member'
-                  && (!exists(memberPath(communityId, uid)) || get(memberPath(communityId, uid)).data.status != 'approved')
-                  && (!exists(memberPath(communityId, uid)) || get(memberPath(communityId, uid)).data.status != 'kicked')
-                ) ||
-                (
-                  incoming().status == 'approved'
-                  && incoming().role == 'member'
-                  && get(/databases/$(database)/documents/users/$(uid)).data.kycStatus == 'approved'
-                  && (!exists(memberPath(communityId, uid)) || get(memberPath(communityId, uid)).data.status != 'kicked')
-                )
-              )
+              && incoming().status == 'pending'
+              && incoming().role == 'member'
+              && (!exists(memberPath(communityId, uid)) || get(memberPath(communityId, uid)).data.status == 'rejected')
             )
           );
 

@@ -31,6 +31,9 @@ export const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
   depositCryptoActive: true,
   btcDepositAddress: '',
   solDepositAddress: '',
+  solUsdRate: null,
+  solRateUpdatedAtMs: null,
+  solRateUpdatedBy: '',
   priceRefreshSeconds: 30,
   startingBonus: 0,
   referralBonus: 15,
@@ -99,6 +102,28 @@ export function normalizePlatformSettings(raw?: Record<string, unknown> | null):
       ? Array.from(new Set(rawDurations)).sort((a, b) => a - b)
       : [...DEFAULT_PLATFORM_SETTINGS.defaultSignalDurations];
 
+  const rawSolRate =
+    merged.solUsdRate === null ||
+    merged.solUsdRate === undefined ||
+    String(merged.solUsdRate).trim() === ''
+      ? NaN
+      : Number(merged.solUsdRate);
+  const solUsdRate =
+    Number.isFinite(rawSolRate) && rawSolRate > 0 && rawSolRate <= 10_000_000
+      ? Number(rawSolRate.toFixed(6))
+      : null;
+  const rawSolUpdatedAt = merged.solRateUpdatedAtMs === null || merged.solRateUpdatedAtMs === undefined
+    ? NaN
+    : Number(merged.solRateUpdatedAtMs);
+  const solRateUpdatedAtMs =
+    solUsdRate !== null && Number.isFinite(rawSolUpdatedAt) && rawSolUpdatedAt > 0
+      ? rawSolUpdatedAt
+      : null;
+  const solRateUpdatedBy =
+    solUsdRate !== null && typeof merged.solRateUpdatedBy === 'string'
+      ? merged.solRateUpdatedBy.trim().slice(0, 64)
+      : '';
+
   return {
     minDeposit: Number(merged.minDeposit ?? DEFAULT_PLATFORM_SETTINGS.minDeposit),
     maxDeposit: Number(merged.maxDeposit ?? DEFAULT_PLATFORM_SETTINGS.maxDeposit),
@@ -122,6 +147,9 @@ export function normalizePlatformSettings(raw?: Record<string, unknown> | null):
     depositCryptoActive: merged.depositCryptoActive !== false,
     btcDepositAddress,
     solDepositAddress,
+    solUsdRate,
+    solRateUpdatedAtMs,
+    solRateUpdatedBy,
     priceRefreshSeconds,
     startingBonus: Number(merged.startingBonus ?? DEFAULT_PLATFORM_SETTINGS.startingBonus),
     referralBonus: Number(merged.referralBonus ?? DEFAULT_PLATFORM_SETTINGS.referralBonus),

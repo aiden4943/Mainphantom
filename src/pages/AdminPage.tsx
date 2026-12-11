@@ -44,6 +44,7 @@ import {
   sendBroadcast,
   syncBotUsersToDirectory,
   updatePlatformSettings,
+  updateSolDepositRate,
   verifyDepositOnChain,
 } from '../lib/actions/adminActions';
 import { closeTicket, replyTicket, reviewKyc } from '../lib/actions/kycSupportActions';
@@ -187,9 +188,17 @@ export const AdminPage: React.FC = () => {
   const [bcTarget, setBcTarget] = useState('ALL');
   const [bcTitle, setBcTitle] = useState('');
   const [bcMessage, setBcMessage] = useState('');
+  const [solRateInput, setSolRateInput] = useState(() =>
+    typeof settings.solUsdRate === 'number' && settings.solUsdRate > 0
+      ? String(settings.solUsdRate)
+      : ''
+  );
+  const [solPreviewUsd, setSolPreviewUsd] = useState('70');
+  const [pendingJoinRooms, setPendingJoinRooms] = useState<CommunityState[]>([]);
 
   const liveCrypto = useLiveCryptoPrices(
-    settingsDraft.priceRefreshSeconds || settings.priceRefreshSeconds || 30
+    settingsDraft.priceRefreshSeconds || settings.priceRefreshSeconds || 30,
+    settingsDraft.depositCryptoCoin || settings.depositCryptoCoin || 'BTC'
   );
 
   useBodyScrollLock(Boolean(previewKyc || selectedSignalId));
@@ -197,12 +206,17 @@ export const AdminPage: React.FC = () => {
   useEffect(() => {
     setSettingsDraft(settings);
     setDurationsInput((settings.defaultSignalDurations || [5, 15, 30, 60]).join(', '));
+    setSolRateInput(
+      typeof settings.solUsdRate === 'number' && settings.solUsdRate > 0
+        ? String(settings.solUsdRate)
+        : ''
+    );
   }, [settings]);
 
   // Communities state (readable by any signed-in admin)
   useEffect(() => {
     if (!user || !isAnyAdmin) return;
-    const unsub = onSnapshot(
+    const unsubRooms = onSnapshot(
       query(collection(db, 'communities_state'), limit(100)),
       (snap) => {
         const map: Record<string, CommunityState> = {};
@@ -213,7 +227,19 @@ export const AdminPage: React.FC = () => {
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'communities_state')
     );
-    return unsub;
+    const unsubPendingRooms = onSnapshot(
+      query(collection(db, 'communities_state'), where('pendingJoinCount', '>', 0), limit(100)),
+      (snap) => {
+        setPendingJoinRooms(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CommunityState, 'id'>) }))
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'communities_state/pending')
+    );
+    return () => {
+      unsubRooms();
+      unsubPendingRooms();
+    };
   }, [user, isAnyAdmin]);
 
   // Site-admin-only subscriptions
@@ -354,6 +380,13 @@ export const AdminPage: React.FC = () => {
   );
   const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
   const pendingKycs = kycs.filter((k) => k.status === 'pending');
+  const pendingRoomJoinTotal = useMemo(() => {
+    const allowed = new Set(managedCommunityIds);
+    return pendingJoinRooms.reduce((sum, r) => {
+      if (!isSiteAdmin && !allowed.has(r.id)) return sum;
+      return sum + Math.max(0, Number(r.pendingJoinCount || 0));
+    }, 0);
+  }, [pendingJoinRooms, isSiteAdmin, managedCommunityIds]);
   const visibleSignals = isSiteAdmin
     ? signalsList
     : signalsList.filter((s) => managedCommunityIds.includes(s.communityId));
@@ -588,6 +621,28 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const handleSaveSolRate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const rate = Number(solRateInput);
+    if (!Number.isFinite(rate) || rate < 0.01 || rate > 10_000_000) {
+      showToast('Enter a valid SOL/USD exchange rate greater than $0.', 'error');
+      return;
+    }
+    setBusyId('solRate');
+    try {
+      await updateSolDepositRate({ solUsdRate: rate });
+      showToast(
+        `SOL/USD exchange rate saved: 1 SOL = $${rate.toLocaleString('en-US')} USD.`,
+        'success'
+      );
+      await liveCrypto.refresh(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save SOL/USD rate.', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleSeedDefaults = async () => {
     setBusyId('seed');
     try {
@@ -647,7 +702,7 @@ export const AdminPage: React.FC = () => {
           { id: 'deposits', label: 'Deposits', icon: Wallet, badge: pendingDeposits.length },
           { id: 'withdrawals', label: 'Withdrawals', icon: Wallet, badge: pendingWithdrawals.length },
           { id: 'kyc', label: 'KYC', icon: FileCheck2, badge: pendingKycs.length },
-          { id: 'communities', label: 'Communities', icon: MessageSquare },
+          { id: 'communities', label: 'Communities', icon: MessageSquare, badge: pendingRoomJoinTotal },
           { id: 'signals', label: 'Signals', icon: Radio, badge: activeSignalsCount },
           { id: 'screenshots', label: 'Screenshots', icon: ImagePlus },
           { id: 'coins', label: 'Coins & Targets', icon: Coins },
@@ -657,7 +712,7 @@ export const AdminPage: React.FC = () => {
           { id: 'audit', label: 'Audit Log', icon: Database },
         ]
       : [
-          { id: 'communities', label: 'Assigned Communities', icon: MessageSquare },
+          { id: 'communities', label: 'Assigned Communities', icon: MessageSquare, badge: pendingRoomJoinTotal },
           { id: 'signals', label: 'Signals', icon: Radio, badge: activeSignalsCount },
         ];
 
@@ -821,6 +876,8 @@ export const AdminPage: React.FC = () => {
                   <option value="trade">Trades</option>
                   <option value="deposit">Deposits</option>
                   <option value="withdrawal">Withdrawals</option>
+                  <option value="community">Communities</option>
+                  <option value="settings">Rate &amp; Settings</option>
                   <option value="kyc">KYC</option>
                   <option value="signal">Signals</option>
                   <option value="auth">Signups</option>
@@ -889,17 +946,24 @@ export const AdminPage: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-3 text-xs">
               <div className="rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 py-2 font-mono-tabular">
-                <div className="text-[10px] text-zinc-400">Live Market Rates</div>
+                <div className="text-[10px] text-zinc-400">Active Deposit Rates</div>
                 <div className="font-semibold text-white">
-                  BTC: {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : 'Unavailable'} · SOL:{' '}
-                  {liveCrypto.solUsd ? formatUsd(liveCrypto.solUsd) : 'Unavailable'}
+                  SOL (Admin):{' '}
+                  {settings.solUsdRate && settings.solUsdRate > 0
+                    ? formatUsd(settings.solUsdRate)
+                    : 'Not Configured'}{' '}
+                  · BTC (Live): {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : 'Unavailable'}
                 </div>
                 <div className="text-[10px] text-zinc-500">
-                  {liveCrypto.fetchedAtMs
-                    ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)}`
-                    : liveCrypto.loading
-                      ? 'Fetching live prices...'
-                      : 'No live snapshot'}
+                  {settings.depositCryptoCoin === 'SOL'
+                    ? settings.solRateUpdatedAtMs
+                      ? `Admin Rate Updated ${formatDateTime(settings.solRateUpdatedAtMs)}`
+                      : 'SOL/USD rate not configured yet'
+                    : liveCrypto.fetchedAtMs
+                      ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)}`
+                      : liveCrypto.loading
+                        ? 'Fetching live prices...'
+                        : 'No live snapshot'}
                 </div>
               </div>
               <button
@@ -919,6 +983,94 @@ export const AdminPage: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {/* Deposit Rate Management (Admin-Controlled SOL/USD Rate) */}
+          <form
+            onSubmit={(e) => void handleSaveSolRate(e)}
+            className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 sm:p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-white">Deposit Rate Management</h2>
+                <p className="text-xs text-zinc-400">
+                  Configure the authoritative SOL/USD exchange rate used across the deposit page and backend quote calculations.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-[11px] font-bold">
+                Admin Configured Rate
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-3">
+                <div className="text-[11px] text-zinc-400">Active SOL / USD Rate</div>
+                <div className="text-base font-bold font-mono-tabular text-white mt-0.5">
+                  {settings.solUsdRate && settings.solUsdRate > 0
+                    ? `1 SOL = ${formatUsd(settings.solUsdRate)}`
+                    : 'Not Configured'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-3">
+                <div className="text-[11px] text-zinc-400">Rate Source</div>
+                <div className="text-sm font-semibold text-[#22C55E] mt-1">
+                  Admin Configured Rate
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-3">
+                <div className="text-[11px] text-zinc-400">Last Updated</div>
+                <div className="text-xs font-mono-tabular text-zinc-200 mt-1">
+                  {settings.solRateUpdatedAtMs
+                    ? `${formatDateTime(settings.solRateUpdatedAtMs)}${settings.solRateUpdatedBy ? ` · @${settings.solRateUpdatedBy}` : ''}`
+                    : 'Not updated yet'}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              <div>
+                <label className="text-xs text-zinc-400 block mb-1">
+                  SOL / USD Rate ($ per 1 SOL)
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0.01}
+                  required
+                  value={solRateInput}
+                  onChange={(e) => setSolRateInput(e.target.value)}
+                  placeholder="Enter USD price per 1 SOL"
+                  className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400 block mb-1">
+                  Preview Conversion (USD &rarr; SOL)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    step="any"
+                    min={1}
+                    value={solPreviewUsd}
+                    onChange={(e) => setSolPreviewUsd(e.target.value)}
+                    className="w-24 min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-2.5 text-sm font-mono-tabular text-white"
+                  />
+                  <div className="text-xs font-mono-tabular text-[#AB9FF2] font-bold">
+                    {Number(solRateInput) > 0 && Number(solPreviewUsd) > 0
+                      ? `= ${(Number(solPreviewUsd) / Number(solRateInput)).toFixed(6)} SOL`
+                      : '—'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={busyId === 'solRate'}
+                className="min-h-[42px] px-4 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold disabled:opacity-60"
+              >
+                {busyId === 'solRate' ? 'Saving Rate...' : 'Update SOL/USD Rate'}
+              </button>
+            </div>
+          </form>
 
           {deposits.length === 0 ? (
             <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center text-sm text-zinc-400">
@@ -2097,7 +2249,7 @@ export const AdminPage: React.FC = () => {
                 <div>
                   <h3 className="text-sm font-bold text-white">Crypto Deposit Configuration</h3>
                   <p className="text-[11px] text-zinc-400">
-                    Only one cryptocurrency can be active at a time. Market rates always stream live from CoinGecko / secondary feeds.
+                    Only one cryptocurrency can be active at a time. SOL uses the Admin Configured Rate; BTC streams from live market feeds.
                   </p>
                 </div>
                 <button
@@ -2118,25 +2270,31 @@ export const AdminPage: React.FC = () => {
                 </button>
               </div>
 
-              {/* Live Price Bar */}
+              {/* Active Rate Bar */}
               <div className="rounded-xl bg-[#14141B] border border-[#23232F] p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="space-y-0.5 font-mono-tabular">
                   <div className="text-white font-semibold">
-                    BTC/USD:{' '}
+                    SOL/USD (Admin):{' '}
+                    <span className="text-[#AB9FF2]">
+                      {settings.solUsdRate && settings.solUsdRate > 0
+                        ? formatUsd(settings.solUsdRate)
+                        : 'Not Configured'}
+                    </span>{' '}
+                    · BTC/USD:{' '}
                     <span className="text-[#22C55E]">
                       {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : liveCrypto.loading ? 'Loading...' : 'Unavailable'}
-                    </span>{' '}
-                    · SOL/USD:{' '}
-                    <span className="text-[#AB9FF2]">
-                      {liveCrypto.solUsd ? formatUsd(liveCrypto.solUsd) : liveCrypto.loading ? 'Loading...' : 'Unavailable'}
                     </span>
                   </div>
                   <div className="text-[11px] text-zinc-400">
-                    {liveCrypto.fetchedAtMs
-                      ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)} · Provider: ${liveCrypto.provider}`
-                      : liveCrypto.loading
-                        ? 'Contacting market price API...'
-                        : 'Awaiting valid live market price'}
+                    {settingsDraft.depositCryptoCoin === 'SOL'
+                      ? settings.solRateUpdatedAtMs
+                        ? `Admin Configured Rate · Updated ${formatDateTime(settings.solRateUpdatedAtMs)}`
+                        : 'Set SOL/USD exchange rate in Deposit Rate Management'
+                      : liveCrypto.fetchedAtMs
+                        ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)} · Provider: ${liveCrypto.provider}`
+                        : liveCrypto.loading
+                          ? 'Contacting market price API...'
+                          : 'Awaiting valid live market price'}
                   </div>
                 </div>
                 <button
@@ -2149,11 +2307,21 @@ export const AdminPage: React.FC = () => {
                 </button>
               </div>
 
-              {(liveCrypto.error || liveCrypto.stale) && (
+              {settingsDraft.depositCryptoCoin === 'SOL' &&
+                (!settings.solUsdRate || settings.solUsdRate <= 0) && (
+                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3 py-2 text-xs text-amber-200 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      SOL is active, but the SOL/USD exchange rate is not configured yet. Configure it in Deposit Rate Management below or in the Deposits tab.
+                    </span>
+                  </div>
+                )}
+
+              {settingsDraft.depositCryptoCoin === 'BTC' && (liveCrypto.error || liveCrypto.stale) && (
                 <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3 py-2 text-xs text-amber-200 flex items-center gap-2">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                   <span>
-                    {liveCrypto.error || 'Live crypto price feed is stale. Check connection before confirming quotes.'}
+                    {liveCrypto.error || 'Live BTC price feed is stale. Check connection before confirming quotes.'}
                   </span>
                 </div>
               )}
@@ -2255,58 +2423,113 @@ export const AdminPage: React.FC = () => {
             </button>
           </form>
 
-          {/* Broadcast Form */}
-          <form
-            onSubmit={(e) => void handleSendBroadcast(e)}
-            className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3 h-fit"
-          >
-            <div className="flex items-center gap-2 font-semibold text-sm">
-              <Megaphone className="w-4 h-4 text-[#AB9FF2]" />
-              <h2>Broadcast Notification</h2>
-            </div>
-
-            <div>
-              <label className="text-xs text-zinc-400">Recipient (&quot;ALL&quot; or user UID)</label>
-              <input
-                type="text"
-                value={bcTarget}
-                onChange={(e) => setBcTarget(e.target.value)}
-                className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs text-zinc-400">Title</label>
-              <input
-                type="text"
-                required
-                value={bcTitle}
-                onChange={(e) => setBcTitle(e.target.value)}
-                placeholder="Platform Update"
-                className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
-              />
-            </div>
-
-            <div>
-              <label className="text-xs text-zinc-400">Message</label>
-              <textarea
-                required
-                rows={4}
-                value={bcMessage}
-                onChange={(e) => setBcMessage(e.target.value)}
-                placeholder="Write a real-time announcement..."
-                className="w-full mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-3 text-sm text-white"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={busyId === 'bc'}
-              className="w-full min-h-[44px] rounded-2xl bg-[#22C55E] text-[#0B0B0F] font-bold text-sm"
+          <div className="space-y-6 h-fit">
+            {/* Deposit Rate Management (Admin-Controlled SOL/USD Rate) */}
+            <form
+              onSubmit={(e) => void handleSaveSolRate(e)}
+              className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3"
             >
-              Send Live Broadcast
-            </button>
-          </form>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-semibold text-sm">Deposit Rate Management (SOL/USD)</h2>
+                <span className="px-2 py-0.5 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-[10px] font-bold">
+                  Admin Configured Rate
+                </span>
+              </div>
+              <div className="rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-3 text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Active SOL/USD Rate:</span>
+                  <span className="font-mono-tabular font-bold text-white">
+                    {settings.solUsdRate && settings.solUsdRate > 0
+                      ? `1 SOL = ${formatUsd(settings.solUsdRate)}`
+                      : 'Not Configured'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-400">Last Updated:</span>
+                  <span className="font-mono-tabular text-zinc-300">
+                    {settings.solRateUpdatedAtMs
+                      ? `${formatDateTime(settings.solRateUpdatedAtMs)}${settings.solRateUpdatedBy ? ` (@${settings.solRateUpdatedBy})` : ''}`
+                      : 'Never'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="flex-1 min-w-[160px]">
+                  <label className="text-xs text-zinc-400">New SOL/USD Rate ($)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min={0.01}
+                    required
+                    value={solRateInput}
+                    onChange={(e) => setSolRateInput(e.target.value)}
+                    placeholder="USD per 1 SOL"
+                    className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busyId === 'solRate'}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs disabled:opacity-60"
+                >
+                  {busyId === 'solRate' ? 'Saving...' : 'Save Rate'}
+                </button>
+              </div>
+            </form>
+
+            {/* Broadcast Form */}
+            <form
+              onSubmit={(e) => void handleSendBroadcast(e)}
+              className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3 h-fit"
+            >
+              <div className="flex items-center gap-2 font-semibold text-sm">
+                <Megaphone className="w-4 h-4 text-[#AB9FF2]" />
+                <h2>Broadcast Notification</h2>
+              </div>
+
+              <div>
+                <label className="text-xs text-zinc-400">Recipient (&quot;ALL&quot; or user UID)</label>
+                <input
+                  type="text"
+                  value={bcTarget}
+                  onChange={(e) => setBcTarget(e.target.value)}
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs text-zinc-400">Title</label>
+                <input
+                  type="text"
+                  required
+                  value={bcTitle}
+                  onChange={(e) => setBcTitle(e.target.value)}
+                  placeholder="Platform Update"
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs text-zinc-400">Message</label>
+                <textarea
+                  required
+                  rows={4}
+                  value={bcMessage}
+                  onChange={(e) => setBcMessage(e.target.value)}
+                  placeholder="Write a real-time announcement..."
+                  className="w-full mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-3 text-sm text-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={busyId === 'bc'}
+                className="w-full min-h-[44px] rounded-2xl bg-[#22C55E] text-[#0B0B0F] font-bold text-sm"
+              >
+                Send Live Broadcast
+              </button>
+            </form>
+          </div>
         </div>
       )}
 

@@ -1419,6 +1419,7 @@ export async function adminMemberAction(params: {
         title: memberAction === 'kick' ? 'Removed from Community' : 'Community Role Updated',
         message: notifMessages[memberAction] || 'Your community status changed.',
         type: `community_${memberAction}`,
+        communityId,
         link: '/communities',
       }),
       pushAuditLog({
@@ -1435,6 +1436,195 @@ export async function adminMemberAction(params: {
         summary: `@${adminUsername} ${memberAction} @${targetUsername} in ${roomName}`,
       }),
     ]);
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function reviewCommunityJoinRequest(params: {
+  communityId: string;
+  targetUid: string;
+  decision: 'approved' | 'rejected';
+  adminNote?: string;
+}): Promise<{ decision: 'approved' | 'rejected' }> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const targetUid = sanitizeId(params.targetUid, 'member');
+    const decision: 'approved' | 'rejected' =
+      params.decision === 'approved' ? 'approved' : 'rejected';
+    const adminNote = sanitizeText(params.adminNote, 240, '');
+
+    const [callerSnap, adminRegistrySnap, callerMemSnap] = await Promise.all([
+      getDoc(doc(db, 'users', user.uid)),
+      getDoc(doc(db, 'admins', user.uid)),
+      getDoc(doc(db, 'communities_state', communityId, 'members', user.uid)),
+    ]);
+    const adminUsername = String(callerSnap.data()?.username || 'Admin');
+    const callerRole = String(callerSnap.data()?.role || 'user');
+    const isSiteAdmin =
+      isOwnerEmail(user.email) ||
+      adminRegistrySnap.exists() ||
+      callerRole === 'admin' ||
+      callerRole === 'owner';
+    const isRoomAdminCaller =
+      callerMemSnap.exists() &&
+      callerMemSnap.data().status === 'approved' &&
+      callerMemSnap.data().role === 'admin';
+
+    if (!isSiteAdmin && !isRoomAdminCaller) {
+      throw new Error('Only platform admins or community admins can review join requests.');
+    }
+
+    const roomRef = doc(db, 'communities_state', communityId);
+    const targetUserRef = doc(db, 'users', targetUid);
+    const roomMemRef = doc(db, 'communities_state', communityId, 'members', targetUid);
+    const userMemRef = doc(db, 'users', targetUid, 'memberships', communityId);
+    const joinMsgRef = doc(db, 'communities_state', communityId, 'messages', `sys_join_${targetUid}`);
+    const seed = getSeededCommunityCounts(communityId);
+
+    let targetUsername = 'Trader';
+    let targetDisplayName = 'Trader';
+    let roomName = communityId;
+
+    await runTransaction(db, async (tx) => {
+      const [roomSnap, targetUserSnap, roomMemSnap, userMemSnap, joinMsgSnap] = await Promise.all([
+        tx.get(roomRef),
+        tx.get(targetUserRef),
+        tx.get(roomMemRef),
+        tx.get(userMemRef),
+        tx.get(joinMsgRef),
+      ]);
+
+      const curStatus = String(
+        roomMemSnap.data()?.status || userMemSnap.data()?.status || ''
+      );
+      if (curStatus === 'approved') {
+        throw new Error('This user is already an approved member.');
+      }
+      if (curStatus === 'rejected') {
+        throw new Error('This join request has already been declined.');
+      }
+      if (curStatus !== 'pending') {
+        throw new Error('No pending join request found for this user.');
+      }
+
+      targetUsername = String(
+        targetUserSnap.data()?.username || roomMemSnap.data()?.username || 'Trader'
+      );
+      targetDisplayName = String(
+        targetUserSnap.data()?.displayName || roomMemSnap.data()?.displayName || targetUsername
+      );
+      roomName = String(roomSnap.data()?.name || communityId);
+
+      if (!roomSnap.exists()) {
+        tx.set(roomRef, {
+          id: communityId,
+          name: roomName,
+          locked: false,
+          memberBase: seed.memberBase + (decision === 'approved' ? 1 : 0),
+          onlineBase: seed.onlineBase,
+          botCount: 25,
+          activityLevel: 'medium',
+          rules: 'Respect fellow traders. No spam, phishing links, or unsolicited DMs.',
+          pinnedMessage: null,
+          pendingJoinCount: 0,
+          leaseHolder: '',
+          leaseUntil: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const nextPendingCount = Math.max(0, Number(roomSnap.data().pendingJoinCount || 1) - 1);
+        const nextMemberBase =
+          decision === 'approved'
+            ? Number(roomSnap.data().memberBase || seed.memberBase) + 1
+            : Number(roomSnap.data().memberBase || seed.memberBase);
+        tx.update(roomRef, {
+          pendingJoinCount: nextPendingCount,
+          memberBase: nextMemberBase,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.set(
+        roomMemRef,
+        {
+          uid: targetUid,
+          username: targetUsername,
+          displayName: targetDisplayName,
+          avatar: targetUserSnap.data()?.avatar || roomMemSnap.data()?.avatar || '',
+          isBot: false,
+          status: decision,
+          role: 'member',
+          ...(decision === 'approved' ? { joinedAt: serverTimestamp() } : {}),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      tx.set(
+        userMemRef,
+        {
+          communityId,
+          status: decision,
+          role: 'member',
+          ...(decision === 'approved' ? { joinedAt: serverTimestamp() } : {}),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      if (decision === 'approved' && !joinMsgSnap.exists()) {
+        tx.set(joinMsgRef, {
+          authorId: targetUid,
+          authorUsername: 'System',
+          authorAvatar: '',
+          isAdmin: false,
+          isBot: false,
+          isSystem: true,
+          systemEvent: 'member_join',
+          targetUid,
+          targetUsername,
+          text: `${targetDisplayName} joined the group`,
+          visibleAt: Date.now(),
+          cancelled: false,
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+
+    await Promise.all([
+      createNotification({
+        uid: targetUid,
+        title:
+          decision === 'approved'
+            ? `Approved for ${roomName}`
+            : `Request Declined for ${roomName}`,
+        message:
+          decision === 'approved'
+            ? `Your join request for ${roomName} was approved. You now have full access to the community.`
+            : `Your request to join ${roomName} was declined.${adminNote ? ` Reason: ${adminNote}` : ''}`,
+        type: decision === 'approved' ? 'community_approved' : 'community_rejected',
+        communityId,
+        link: decision === 'approved' ? `/communities/${communityId}` : '/communities',
+      }),
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: `community_join_${decision}`,
+        targetId: `${communityId}:${targetUid}`,
+        details: `${decision} @${targetUsername} join request for ${roomName}${adminNote ? ` — ${adminNote}` : ''}`,
+      }),
+      pushAdminFeed({
+        category: 'community',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} ${decision} @${targetUsername}'s join request for ${roomName}`,
+      }),
+    ]);
+
+    return { decision };
   } catch (err) {
     throw asActionError(err);
   }

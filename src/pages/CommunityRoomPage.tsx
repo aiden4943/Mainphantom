@@ -3,6 +3,8 @@ import {
   ArrowDown,
   ArrowLeft,
   CandlestickChart,
+  Check,
+  Clock,
   Edit3,
   FileText,
   Flame,
@@ -23,6 +25,7 @@ import {
   Volume2,
   VolumeX,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   addDoc,
@@ -58,10 +61,12 @@ import {
   ensureRoom,
   logCommunityAdminMessage,
   removeCommunityBot,
+  reviewCommunityJoinRequest,
   saveCommunityRules,
   syncCommunityBots,
   triggerAiBotReply,
 } from '../lib/actions/communityActions';
+import { requestCommunityJoin } from '../lib/actions/kycSupportActions';
 import { BOT_PERSONAS } from '../lib/botContent';
 import { findCatalogCommunity } from '../lib/communityCatalog';
 import { getCommunityCounts } from '../lib/communityCounts';
@@ -122,6 +127,9 @@ export const CommunityRoomPage: React.FC = () => {
   const [roomState, setRoomState] = useState<CommunityState | null>(null);
   const [myMemberDoc, setMyMemberDoc] = useState<CommunityMember | null>(null);
   const [membersList, setMembersList] = useState<CommunityMember[]>([]);
+  const [pendingMembers, setPendingMembers] = useState<CommunityMember[]>([]);
+  const [joinSubmitting, setJoinSubmitting] = useState(false);
+  const [reviewBusyUid, setReviewBusyUid] = useState<string | null>(null);
   const [liveSignalsMap, setLiveSignalsMap] = useState<Record<string, SignalData>>({});
   const [participantBySignal, setParticipantBySignal] = useState<Record<string, SignalParticipant>>({});
   const [messages, setMessages] = useState<CommunityMessage[]>([]);
@@ -335,6 +343,32 @@ export const CommunityRoomPage: React.FC = () => {
     );
     return unsubMembers;
   }, [user, communityId, isApproved, isKicked]);
+
+  // Subscribe to pending join requests for Community Admins / Site Admins
+  useEffect(() => {
+    if (!user || !isRoomAdmin) {
+      setPendingMembers([]);
+      return;
+    }
+    const unsubPending = onSnapshot(
+      query(
+        collection(db, 'communities_state', communityId, 'members'),
+        where('status', '==', 'pending'),
+        orderBy('joinedAt', 'asc'),
+        limit(100)
+      ),
+      (snap) => {
+        setPendingMembers(snap.docs.map((d) => d.data() as CommunityMember));
+      },
+      (err) =>
+        handleFirestoreError(
+          err,
+          OperationType.LIST,
+          `communities_state/${communityId}/members/pending`
+        )
+    );
+    return unsubPending;
+  }, [user, communityId, isRoomAdmin]);
 
   // Subscribe to latest 100 room messages ordered by server timestamp
   useEffect(() => {
@@ -879,6 +913,52 @@ export const CommunityRoomPage: React.FC = () => {
       .slice(0, 8);
   }, [membersList, welcomeSearch]);
 
+  const handleRoomJoinRequest = async () => {
+    if (effectiveStatus === 'pending') {
+      showToast(`Your request to join ${roomName} is pending admin approval.`, 'info');
+      return;
+    }
+    setJoinSubmitting(true);
+    try {
+      await requestCommunityJoin({
+        communityId,
+        communityName: roomName,
+      });
+      showToast(`Join request submitted for ${roomName}. Pending approval.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to submit join request.', 'error');
+    } finally {
+      setJoinSubmitting(false);
+    }
+  };
+
+  const handleReviewPending = async (targetUid: string, decision: 'approved' | 'rejected') => {
+    setReviewBusyUid(targetUid);
+    try {
+      await ensureRoom({
+        communityId,
+        name: roomName,
+        coin: roomCoin,
+        category: roomCategory,
+        badgeColor: roomColor,
+        description: catalogItem?.description || '',
+      });
+      await reviewCommunityJoinRequest({
+        communityId,
+        targetUid,
+        decision,
+      });
+      showToast(
+        decision === 'approved' ? 'Join request approved.' : 'Join request declined.',
+        decision === 'approved' ? 'success' : 'info'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to review join request.', 'error');
+    } finally {
+      setReviewBusyUid(null);
+    }
+  };
+
   // Kicked Screen
   if (isKicked) {
     return (
@@ -887,17 +967,11 @@ export const CommunityRoomPage: React.FC = () => {
           <div className="w-12 h-12 rounded-2xl bg-red-500/15 text-red-400 flex items-center justify-center mx-auto">
             <ShieldAlert className="w-6 h-6" />
           </div>
-          <h2 className="text-xl font-bold text-white">You were removed</h2>
+          <h2 className="text-xl font-bold text-white">Access Removed</h2>
           <p className="text-sm text-zinc-400">
-            An admin removed your access to {roomName}. You need fresh KYC approval before re-entering.
+            An administrator removed your access to {roomName}. Contact a community or platform admin for assistance.
           </p>
           <div className="flex flex-col gap-2">
-            <Link
-              to={`/kyc?communityId=${encodeURIComponent(communityId)}&name=${encodeURIComponent(roomName)}`}
-              className="min-h-[44px] rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-sm flex items-center justify-center"
-            >
-              Re-apply via KYC
-            </Link>
             <Link
               to="/communities"
               className="min-h-[44px] rounded-2xl bg-[#1C1C26] text-zinc-200 font-semibold text-sm flex items-center justify-center"
@@ -910,26 +984,41 @@ export const CommunityRoomPage: React.FC = () => {
     );
   }
 
-  // Not yet joined Screen
+  // Not yet joined / Pending Approval Screen
   if (!isApproved) {
+    const isPendingStatus = effectiveStatus === 'pending';
+    const isRejectedStatus = effectiveStatus === 'rejected';
     return (
       <div className="h-dvh bg-[#0B0B0F] flex items-center justify-center p-6">
         <div className="max-w-sm w-full rounded-3xl bg-[#14141B] border border-[#23232F] p-6 text-center space-y-4">
           <CoinBadge coin={roomCoin} color={roomColor} size="lg" />
           <h2 className="text-xl font-bold text-white">{roomName}</h2>
           <p className="text-sm text-zinc-400">
-            {effectiveStatus === 'pending'
-              ? 'Your membership request is pending KYC verification review.'
-              : 'Complete quick KYC verification to unlock this trading room and live signals.'}
+            {isPendingStatus
+              ? 'Your join request has been submitted and is waiting for approval from a community or platform admin.'
+              : isRejectedStatus
+                ? 'Your previous join request was declined. You can submit a new request below.'
+                : 'Submit a join request to unlock this trading community, live chat, and signals.'}
           </p>
           <div className="flex flex-col gap-2">
-            {effectiveStatus !== 'pending' && (
-              <Link
-                to={`/kyc?communityId=${encodeURIComponent(communityId)}&name=${encodeURIComponent(roomName)}`}
-                className="min-h-[44px] rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-sm flex items-center justify-center"
+            {isPendingStatus ? (
+              <div className="min-h-[44px] rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-300 font-bold text-sm flex items-center justify-center gap-2">
+                <Clock className="w-4 h-4" />
+                <span>Pending Approval</span>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={joinSubmitting}
+                onClick={() => void handleRoomJoinRequest()}
+                className="min-h-[44px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm flex items-center justify-center disabled:opacity-60"
               >
-                Request Access via KYC
-              </Link>
+                {joinSubmitting
+                  ? 'Submitting Request...'
+                  : isRejectedStatus
+                    ? 'Request Again'
+                    : 'Join Community'}
+              </button>
             )}
             <Link
               to="/communities"
@@ -1002,6 +1091,11 @@ export const CommunityRoomPage: React.FC = () => {
           >
             <Users className="w-4 h-4 text-[#22C55E]" />
             <span>{counts.membersCount}</span>
+            {isRoomAdmin && pendingMembers.length > 0 && (
+              <span className="ml-0.5 px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                +{pendingMembers.length}
+              </span>
+            )}
           </button>
         </div>
       </header>
@@ -1784,6 +1878,54 @@ export const CommunityRoomPage: React.FC = () => {
                 className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#AB9FF2]"
               />
             </div>
+
+            {isRoomAdmin && pendingMembers.length > 0 && (
+              <div className="shrink-0 rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Pending Join Requests ({pendingMembers.length})</span>
+                  </span>
+                </div>
+                <div className="max-h-40 overflow-y-auto ios-scroll space-y-1.5 pr-0.5">
+                  {pendingMembers.map((req) => (
+                    <div
+                      key={req.uid}
+                      className="rounded-xl bg-[#14141B] border border-[#23232F] px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white truncate">
+                          @{req.username}
+                        </div>
+                        <div className="text-[10px] text-zinc-400">
+                          Requested {formatDateTime(req.joinedAt || req.updatedAt)}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={reviewBusyUid === req.uid}
+                          onClick={() => void handleReviewPending(req.uid, 'approved')}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-[#22C55E] text-[#0B0B0F] text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Approve</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reviewBusyUid === req.uid}
+                          onClick={() => void handleReviewPending(req.uid, 'rejected')}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-red-500/15 text-red-300 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>Reject</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {isRoomAdmin && (
               <div className="shrink-0 rounded-2xl bg-[#1C1C26]/70 border border-[#2C2C3D] p-3 space-y-2">

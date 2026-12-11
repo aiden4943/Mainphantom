@@ -111,10 +111,19 @@ export async function requestDeposit(params: {
     const priceUpdatedAtMs = Number(params.priceUpdatedAtMs || 0);
 
     if (!quoteId || !quoteSignature) {
-      throw new Error('A live server-calculated deposit quote is required.');
+      throw new Error('A server-calculated deposit quote is required.');
     }
     if (!Number.isFinite(quoteExpiresAtMs) || Date.now() > quoteExpiresAtMs) {
-      throw new Error('Your live deposit quote has expired. Refresh live prices to get a new quote.');
+      throw new Error('Your deposit quote has expired. Refresh to get a new quote.');
+    }
+
+    if (activeCoin === 'SOL') {
+      if (!settings.solUsdRate || !Number.isFinite(settings.solUsdRate) || settings.solUsdRate <= 0) {
+        throw new Error('SOL/USD deposit rate has not been configured by an administrator yet.');
+      }
+      if (Math.abs(quotedPriceUsd - settings.solUsdRate) > 0.0001) {
+        throw new Error('The admin SOL/USD rate was updated. Please refresh and submit again.');
+      }
     }
 
     const expectedCrypto = Number((amount / quotedPriceUsd).toFixed(activeCoin === 'BTC' ? 8 : 6));

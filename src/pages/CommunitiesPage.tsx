@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Lock, Search, ShieldCheck } from 'lucide-react';
+import { Clock, Lock, Search, ShieldCheck } from 'lucide-react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { useNavigate } from 'react-router-dom';
 import { CoinBadge } from '../components/Avatar';
@@ -15,7 +15,7 @@ import type { CommunityCatalogItem, CommunityState } from '../types';
 const PAGE_SIZE = 24;
 
 export const CommunitiesPage: React.FC = () => {
-  const { profile, memberships, isSiteAdmin } = useAuth();
+  const { memberships, isSiteAdmin } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
 
@@ -104,32 +104,26 @@ export const CommunitiesPage: React.FC = () => {
       return;
     }
     if (mem?.status === 'pending') {
-      showToast(`Your KYC request for ${c.name} is currently pending admin review.`, 'info');
+      showToast(`Your request to join ${c.name} is pending admin approval.`, 'info');
+      return;
+    }
+    if (mem?.status === 'kicked') {
+      showToast(`You were removed from ${c.name} by an administrator.`, 'error');
       return;
     }
 
-    if (profile?.kycStatus === 'approved' && mem?.status !== 'kicked') {
-      setJoiningId(c.id);
-      try {
-        const res = await requestCommunityJoin({
-          communityId: c.id,
-          communityName: c.name,
-        });
-        if (res.requiresKyc) {
-          navigate(`/kyc?communityId=${encodeURIComponent(c.id)}&name=${encodeURIComponent(c.name)}`);
-          return;
-        }
-        showToast(`Joined ${c.name}`, 'success');
-        navigate(`/communities/${c.id}`);
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Unable to join community.', 'error');
-      } finally {
-        setJoiningId(null);
-      }
-      return;
+    setJoiningId(c.id);
+    try {
+      await requestCommunityJoin({
+        communityId: c.id,
+        communityName: c.name,
+      });
+      showToast(`Join request submitted for ${c.name}. Pending approval.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to submit join request.', 'error');
+    } finally {
+      setJoiningId(null);
     }
-
-    navigate(`/kyc?communityId=${encodeURIComponent(c.id)}&name=${encodeURIComponent(c.name)}`);
   };
 
   const renderCard = (c: CommunityCatalogItem) => {
@@ -137,6 +131,7 @@ export const CommunitiesPage: React.FC = () => {
     const isJoined = isSiteAdmin || mem?.status === 'approved' || mem?.status === 'muted';
     const isPending = !isSiteAdmin && mem?.status === 'pending';
     const isKicked = !isSiteAdmin && mem?.status === 'kicked';
+    const isRejected = !isSiteAdmin && mem?.status === 'rejected';
     const counts = getCommunityCounts(c.id, liveStates[c.id]);
     const isLocked = liveStates[c.id]?.locked;
 
@@ -178,25 +173,26 @@ export const CommunitiesPage: React.FC = () => {
               Open Chat
             </button>
           ) : isPending ? (
-            <button
-              type="button"
-              onClick={() => void handleJoinAction(c)}
-              className="min-h-[40px] px-4 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              Pending Review
-            </button>
+            <span className="min-h-[40px] px-3.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5" />
+              <span>Pending Approval</span>
+            </span>
+          ) : isKicked ? (
+            <span className="min-h-[40px] px-3.5 rounded-xl bg-red-500/15 border border-red-500/30 text-red-300 text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center">
+              Removed
+            </span>
           ) : (
             <button
               type="button"
               disabled={joiningId === c.id}
               onClick={() => void handleJoinAction(c)}
-              className={`min-h-[40px] px-4 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                isKicked
-                  ? 'bg-red-500/15 border border-red-500/30 text-red-300'
-                  : 'bg-[#1C1C26] border border-[#2C2C3D] text-white hover:border-[#AB9FF2]'
-              }`}
+              className="min-h-[40px] px-4 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-white hover:border-[#AB9FF2] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
             >
-              {joiningId === c.id ? 'Joining...' : isKicked ? 'Re-apply KYC' : 'Request to Join'}
+              {joiningId === c.id
+                ? 'Submitting...'
+                : isRejected
+                  ? 'Request Again'
+                  : 'Join Community'}
             </button>
           )}
         </div>
@@ -209,7 +205,7 @@ export const CommunitiesPage: React.FC = () => {
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Trading Communities</h1>
         <p className="text-sm text-zinc-400">
-          {allCommunities.length} live trading desks · Request access via KYC to unlock chats &amp; signals
+          {allCommunities.length} live trading desks · Click Join Community to request access to chats &amp; signals
         </p>
       </div>
 

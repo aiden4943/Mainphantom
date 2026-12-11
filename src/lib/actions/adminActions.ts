@@ -930,6 +930,70 @@ export async function updatePlatformSettings(params: {
   }
 }
 
+export async function updateSolDepositRate(params: {
+  solUsdRate: number;
+}): Promise<{ solUsdRate: number; solRateUpdatedAtMs: number; solRateUpdatedBy: string }> {
+  try {
+    const user = requireAuthUser();
+    const [adminDocSnap, userDocSnap] = await Promise.all([
+      getDoc(doc(db, 'admins', user.uid)),
+      getDoc(doc(db, 'users', user.uid)),
+    ]);
+    const role = String(userDocSnap.data()?.role || 'user');
+    const isSiteAdmin =
+      isOwnerEmail(user.email) || adminDocSnap.exists() || role === 'admin' || role === 'owner';
+    if (!isSiteAdmin) {
+      throw new Error('Only authorized administrators can update the SOL/USD deposit rate.');
+    }
+
+    const rawRate = safeNum(params.solUsdRate, 0.01, 10_000_000, 'SOL/USD exchange rate');
+    const solUsdRate = Number(rawRate.toFixed(6));
+    const adminUsername = String(userDocSnap.data()?.username || 'Admin');
+    const nowMs = Date.now();
+
+    const settingsRef = doc(db, 'settings', 'platform');
+    const prevSnap = await getDoc(settingsRef);
+    const prevRaw = prevSnap.exists() ? Number(prevSnap.data().solUsdRate) : NaN;
+    const prevText =
+      Number.isFinite(prevRaw) && prevRaw > 0 ? `$${prevRaw.toLocaleString('en-US')}` : 'Unset';
+
+    await setDoc(
+      settingsRef,
+      {
+        solUsdRate,
+        solRateUpdatedAtMs: nowMs,
+        solRateUpdatedBy: adminUsername,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'update_sol_deposit_rate',
+        targetId: 'platform',
+        details: `SOL/USD rate changed from ${prevText} to $${solUsdRate.toLocaleString('en-US')}`,
+      }),
+      pushAdminFeed({
+        category: 'settings',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} updated SOL/USD deposit rate to $${solUsdRate.toLocaleString('en-US')}`,
+      }),
+    ]);
+
+    return {
+      solUsdRate,
+      solRateUpdatedAtMs: nowMs,
+      solRateUpdatedBy: adminUsername,
+    };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export async function adminCloseSignal(signalIdRaw: string): Promise<void> {
   try {
     const user = requireAuthUser();

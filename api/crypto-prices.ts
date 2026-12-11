@@ -14,7 +14,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       req.query?.refresh === '1' ||
       req.query?.refresh === 'true' ||
       Boolean((req.body as { refresh?: boolean } | undefined)?.refresh);
-    const prices = await fetchLiveCryptoPrices({ bypassCache: forceRefresh });
+    const rawCoin = String(
+      req.query?.coin || (req.body as { coin?: string } | undefined)?.coin || ''
+    )
+      .trim()
+      .toUpperCase();
+    const coin = rawCoin === 'SOL' || rawCoin === 'BTC' ? rawCoin : undefined;
+    const prices = await fetchLiveCryptoPrices({
+      bypassCache: forceRefresh,
+      authHeader: req.headers.authorization,
+      coin,
+    });
     res.status(200).json({
       ok: true,
       available: true,

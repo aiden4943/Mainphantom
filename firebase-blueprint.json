@@ -119,6 +119,9 @@
         "depositCryptoActive": { "type": "boolean" },
         "btcDepositAddress": { "type": "string", "maxLength": 256 },
         "solDepositAddress": { "type": "string", "maxLength": 256 },
+        "solUsdRate": { "type": ["number", "null"] },
+        "solRateUpdatedAtMs": { "type": ["number", "null"] },
+        "solRateUpdatedBy": { "type": "string", "maxLength": 64 },
         "priceRefreshSeconds": { "type": "number" },
         "startingBonus": { "type": "number" },
         "referralBonus": { "type": "number" },
@@ -290,6 +293,7 @@
         "rules": { "type": "string", "maxLength": 4000 },
         "rulesList": { "type": "array" },
         "pinnedMessage": { "type": "object" },
+        "pendingJoinCount": { "type": "number" },
         "custom": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -307,7 +311,7 @@
         "avatar": { "type": "string", "maxLength": 120000 },
         "bio": { "type": "string", "maxLength": 240 },
         "isBot": { "type": "boolean" },
-        "status": { "type": "string", "enum": ["approved", "pending", "kicked", "muted"] },
+        "status": { "type": "string", "enum": ["approved", "pending", "kicked", "muted", "rejected"] },
         "role": { "type": "string", "enum": ["member", "admin"] },
         "joinedAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

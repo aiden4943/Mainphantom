@@ -142,7 +142,7 @@ export async function submitKyc(params: {
 export async function requestCommunityJoin(params: {
   communityId: string;
   communityName: string;
-}): Promise<{ status?: string; requiresKyc?: boolean }> {
+}): Promise<{ status: 'pending' | 'approved' | 'muted' }> {
   try {
     const user = requireAuthUser();
     const communityId = sanitizeId(params.communityId, 'community');
@@ -151,32 +151,35 @@ export async function requestCommunityJoin(params: {
     const userSnap = await getDoc(userRef);
     if (!userSnap.exists()) throw new Error('Profile not found.');
     const userData = userSnap.data();
-    if (userData.banned) throw new Error('Account restricted.');
-
-    if (userData.kycStatus !== 'approved') {
-      return { requiresKyc: true };
+    if (userData.banned || userData.frozen) {
+      throw new Error('Your account is currently restricted from joining communities.');
     }
 
     const userMemRef = doc(db, 'users', user.uid, 'memberships', communityId);
     const roomRef = doc(db, 'communities_state', communityId);
     const roomMemRef = doc(db, 'communities_state', communityId, 'members', user.uid);
-    const joinMsgRef = doc(db, 'communities_state', communityId, 'messages', `sys_join_${user.uid}`);
     const seed = getSeededCommunityCounts(communityId);
     const joinDisplay = String(userData.displayName || userData.username || 'Trader');
 
-    let wasKicked = false;
-
     await runTransaction(db, async (tx) => {
-      const [roomMemSnap, roomSnap, joinMsgSnap] = await Promise.all([
+      const [roomMemSnap, userMemSnap, roomSnap] = await Promise.all([
         tx.get(roomMemRef),
+        tx.get(userMemRef),
         tx.get(roomRef),
-        tx.get(joinMsgRef),
       ]);
-      const currentStatus = roomMemSnap.exists() ? String(roomMemSnap.data().status || '') : '';
-      if (currentStatus === 'approved') return;
+
+      const currentStatus = String(
+        roomMemSnap.data()?.status || userMemSnap.data()?.status || ''
+      );
+
+      if (currentStatus === 'approved' || currentStatus === 'muted') {
+        throw new Error('You are already a member of this community.');
+      }
+      if (currentStatus === 'pending') {
+        throw new Error('Your join request is already pending approval.');
+      }
       if (currentStatus === 'kicked') {
-        wasKicked = true;
-        return;
+        throw new Error('You were removed from this community by an administrator.');
       }
 
       if (!roomSnap.exists()) {
@@ -190,21 +193,23 @@ export async function requestCommunityJoin(params: {
           activityLevel: 'medium',
           rules: 'Respect fellow traders. No spam, phishing links, or unsolicited DMs.',
           pinnedMessage: null,
+          pendingJoinCount: 1,
           leaseHolder: '',
           leaseUntil: 0,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
       } else {
+        const curPending = Math.max(0, Number(roomSnap.data().pendingJoinCount || 0));
         tx.update(roomRef, {
-          memberBase: increment(1),
+          pendingJoinCount: curPending + 1,
           updatedAt: serverTimestamp(),
         });
       }
 
       tx.set(userMemRef, {
         communityId,
-        status: 'approved',
+        status: 'pending',
         role: 'member',
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -215,52 +220,31 @@ export async function requestCommunityJoin(params: {
         displayName: joinDisplay,
         avatar: userData.avatar || '',
         isBot: false,
-        status: 'approved',
+        status: 'pending',
         role: 'member',
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-
-      if (!joinMsgSnap.exists()) {
-        tx.set(joinMsgRef, {
-          authorId: user.uid,
-          authorUsername: 'System',
-          authorAvatar: '',
-          isAdmin: false,
-          isBot: false,
-          isSystem: true,
-          systemEvent: 'member_join',
-          targetUid: user.uid,
-          targetUsername: String(userData.username || joinDisplay),
-          text: `${joinDisplay} joined the group`,
-          visibleAt: Date.now(),
-          cancelled: false,
-          createdAt: serverTimestamp(),
-        });
-      }
     });
-
-    if (wasKicked) {
-      return { requiresKyc: true };
-    }
 
     await Promise.all([
       createNotification({
         uid: user.uid,
-        title: 'Community Access Granted',
-        message: `You joined ${communityName}.`,
-        type: 'community_approved',
-        link: `/communities/${communityId}`,
+        title: 'Join Request Submitted',
+        message: `Your request to join ${communityName} is pending admin approval.`,
+        type: 'community_pending',
+        communityId,
+        link: '/communities',
       }),
       pushAdminFeed({
         category: 'community',
         actorUid: user.uid,
         actorUsername: String(userData.username),
-        summary: `@${userData.username} joined ${communityName}`,
+        summary: `@${userData.username} requested to join ${communityName}`,
       }),
     ]);
 
-    return { status: 'approved' };
+    return { status: 'pending' };
   } catch (err) {
     throw asActionError(err);
   }

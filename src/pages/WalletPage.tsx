@@ -95,17 +95,34 @@ export const WalletPage: React.FC = () => {
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
 
-  // Live crypto prices (zero hardcoded fallback!)
-  const livePrices = useLiveCryptoPrices(settings.priceRefreshSeconds);
+  // Deposit rate feeds (SOL uses Admin Configured Rate; BTC uses live market feeds)
   const activeDepositCoin: DepositCryptoCoin = settings.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
+  const livePrices = useLiveCryptoPrices(settings.priceRefreshSeconds, activeDepositCoin);
   const activeReceivingAddress = (
     activeDepositCoin === 'SOL'
       ? settings.solDepositAddress || settings.depositAddress
       : settings.btcDepositAddress || settings.depositAddress
   ).trim();
-  const activeLivePriceUsd = activeDepositCoin === 'SOL' ? livePrices.solUsd : livePrices.btcUsd;
+  const adminSolRate =
+    typeof settings.solUsdRate === 'number' && settings.solUsdRate > 0
+      ? settings.solUsdRate
+      : null;
+  const adminSolUpdatedMs =
+    typeof settings.solRateUpdatedAtMs === 'number' && settings.solRateUpdatedAtMs > 0
+      ? settings.solRateUpdatedAtMs
+      : null;
+  const activeLivePriceUsd =
+    activeDepositCoin === 'SOL'
+      ? adminSolRate ?? (livePrices.solUsd && livePrices.solUsd > 0 ? livePrices.solUsd : null)
+      : livePrices.btcUsd;
   const activePriceUpdatedMs =
-    activeDepositCoin === 'SOL' ? livePrices.solUpdatedAtMs : livePrices.btcUpdatedAtMs;
+    activeDepositCoin === 'SOL'
+      ? adminSolUpdatedMs ?? livePrices.solUpdatedAtMs
+      : livePrices.btcUpdatedAtMs;
+  const activeRateSource =
+    activeDepositCoin === 'SOL'
+      ? livePrices.solRateSource || 'Admin Configured Rate'
+      : livePrices.provider;
   const cryptoDecimals = activeDepositCoin === 'BTC' ? 8 : 6;
 
   // Deposit form + txHash submission
@@ -212,8 +229,19 @@ export const WalletPage: React.FC = () => {
       showToast(`No ${activeDepositCoin} receiving wallet address has been configured yet.`, 'error');
       return;
     }
-    if (livePrices.error || !activeLivePriceUsd || livePrices.stale) {
-      showToast('Live market prices are currently unavailable or stale. Refresh prices before creating a deposit.', 'error');
+    if (activeDepositCoin === 'SOL') {
+      if (!activeLivePriceUsd) {
+        showToast(
+          'SOL/USD exchange rate is not configured by an administrator yet. Please try again later.',
+          'error'
+        );
+        return;
+      }
+    } else if (livePrices.error || !activeLivePriceUsd || livePrices.stale) {
+      showToast(
+        'Live market prices are currently unavailable or stale. Refresh prices before creating a deposit.',
+        'error'
+      );
       return;
     }
 
@@ -423,7 +451,13 @@ export const WalletPage: React.FC = () => {
     accent?: boolean;
   }> = [
     { id: 'overview', label: 'Overview', subtitle: 'Balances & ledger', icon: Wallet },
-    { id: 'deposit', label: 'Deposit', subtitle: `${activeDepositCoin} live rate`, icon: ArrowDownToLine, accent: true },
+    {
+      id: 'deposit',
+      label: 'Deposit',
+      subtitle: activeDepositCoin === 'SOL' ? 'SOL admin rate' : 'BTC live rate',
+      icon: ArrowDownToLine,
+      accent: true,
+    },
     { id: 'transfer', label: 'Send to User', subtitle: 'Instant P2P', icon: Send },
     { id: 'receive', label: 'Receive', subtitle: 'Share @handle', icon: ArrowDownLeft },
     { id: 'withdraw', label: 'Withdraw', subtitle: 'Desk payout', icon: ArrowUpFromLine },
@@ -550,7 +584,10 @@ export const WalletPage: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Limits: {formatUsd(settings.minDeposit)} – {formatUsd(settings.maxDeposit)} · Converted strictly via live market prices
+                  Limits: {formatUsd(settings.minDeposit)} – {formatUsd(settings.maxDeposit)} ·{' '}
+                  {activeDepositCoin === 'SOL'
+                    ? 'Calculated via Admin Configured Rate'
+                    : 'Converted strictly via live market prices'}
                 </p>
               </div>
 
@@ -561,14 +598,24 @@ export const WalletPage: React.FC = () => {
                 className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 disabled:opacity-60"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${livePrices.loading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
-                <span>{livePrices.loading ? 'Updating Price...' : 'Refresh Live Price'}</span>
+                <span>
+                  {livePrices.loading
+                    ? 'Updating...'
+                    : activeDepositCoin === 'SOL'
+                      ? 'Sync Rate'
+                      : 'Refresh Live Price'}
+                </span>
               </button>
             </div>
 
-            {/* Live Market Price Feed Strip */}
+            {/* Deposit Rate Strip */}
             <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <div className="text-[11px] text-zinc-400">Live {activeDepositCoin} / USD Market Rate</div>
+                <div className="text-[11px] text-zinc-400">
+                  {activeDepositCoin === 'SOL'
+                    ? 'SOL / USD Exchange Rate'
+                    : 'Live BTC / USD Market Rate'}
+                </div>
                 {livePrices.loading && activeLivePriceUsd === null ? (
                   <SkeletonBox className="h-6 w-28 mt-1" />
                 ) : activeLivePriceUsd ? (
@@ -576,7 +623,9 @@ export const WalletPage: React.FC = () => {
                     1 {activeDepositCoin} = {formatUsd(activeLivePriceUsd)}
                   </div>
                 ) : (
-                  <div className="text-sm font-semibold text-[#EF4444] mt-0.5">Unavailable</div>
+                  <div className="text-sm font-semibold text-[#EF4444] mt-0.5">
+                    {activeDepositCoin === 'SOL' ? 'Not Configured' : 'Unavailable'}
+                  </div>
                 )}
               </div>
 
@@ -590,29 +639,45 @@ export const WalletPage: React.FC = () => {
               </div>
 
               <div>
-                <div className="text-[11px] text-zinc-400">Last Price Update</div>
+                <div className="text-[11px] text-zinc-400">
+                  {activeDepositCoin === 'SOL' ? 'Last Admin Update' : 'Last Price Update'}
+                </div>
                 <div className="text-xs font-mono-tabular text-zinc-200 mt-1 flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                   <span>
                     {activePriceUpdatedMs
-                      ? new Date(activePriceUpdatedMs).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          second: '2-digit',
-                        })
+                      ? activeDepositCoin === 'SOL'
+                        ? formatDateTime(activePriceUpdatedMs)
+                        : new Date(activePriceUpdatedMs).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                          })
                       : livePrices.loading
                         ? 'Fetching...'
-                        : 'Not synced'}
+                        : 'Not set'}
                   </span>
                 </div>
-                {livePrices.provider && (
-                  <div className="text-[10px] text-zinc-500 mt-0.5">Source: {livePrices.provider}</div>
+                {activeRateSource && (
+                  <div className="text-[10px] text-zinc-500 mt-0.5">Source: {activeRateSource}</div>
                 )}
               </div>
             </div>
 
-            {/* Live Price Warning or Deposit Paused Warning */}
-            {(livePrices.error || livePrices.stale) && (
+            {/* Missing Admin SOL Rate or Live Market Warning */}
+            {activeDepositCoin === 'SOL' && !activeLivePriceUsd && (
+              <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3.5 text-xs text-amber-200 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold">SOL / USD deposit rate not configured</div>
+                  <div className="text-amber-200/80 mt-0.5">
+                    An administrator must configure the SOL/USD exchange rate in Deposit Rate Management before SOL deposits can be processed. No fixed fallback rate is applied.
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeDepositCoin === 'BTC' && (livePrices.error || livePrices.stale) && (
               <div className="rounded-2xl bg-red-500/10 border border-red-500/30 p-3.5 text-xs text-red-200 flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
                 <div>
@@ -782,14 +847,13 @@ export const WalletPage: React.FC = () => {
                 !settings.depositCryptoActive ||
                 settings.maintenanceMode ||
                 !activeReceivingAddress ||
-                Boolean(livePrices.error) ||
-                livePrices.stale ||
-                !activeLivePriceUsd
+                !activeLivePriceUsd ||
+                (activeDepositCoin === 'BTC' && (Boolean(livePrices.error) || livePrices.stale))
               }
               className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {busy
-                ? 'Locking Live Quote...'
+                ? 'Locking Quote...'
                 : liveConvertedCrypto
                   ? `Lock Quote & Create Deposit (${liveConvertedCrypto.toFixed(cryptoDecimals)} ${activeDepositCoin})`
                   : 'Lock Quote & Create Deposit'}

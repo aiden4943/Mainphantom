@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from '../lib/firebase';
 
 export interface LiveCryptoPricesState {
   btcUsd: number | null;
   solUsd: number | null;
+  solConfigured: boolean;
+  solRateSource: string;
+  solRateUpdatedBy: string;
   btcUpdatedAtMs: number | null;
   solUpdatedAtMs: number | null;
   fetchedAtMs: number | null;
@@ -15,9 +20,15 @@ export interface LiveCryptoPricesState {
 
 const STALE_THRESHOLD_MS = 120_000;
 
-export function useLiveCryptoPrices(refreshSeconds = 30): LiveCryptoPricesState {
+export function useLiveCryptoPrices(
+  refreshSeconds = 30,
+  preferredCoin?: 'BTC' | 'SOL'
+): LiveCryptoPricesState {
   const [btcUsd, setBtcUsd] = useState<number | null>(null);
   const [solUsd, setSolUsd] = useState<number | null>(null);
+  const [solConfigured, setSolConfigured] = useState<boolean>(false);
+  const [solRateSource, setSolRateSource] = useState<string>('Admin Configured Rate');
+  const [solRateUpdatedBy, setSolRateUpdatedBy] = useState<string>('');
   const [btcUpdatedAtMs, setBtcUpdatedAtMs] = useState<number | null>(null);
   const [solUpdatedAtMs, setSolUpdatedAtMs] = useState<number | null>(null);
   const [fetchedAtMs, setFetchedAtMs] = useState<number | null>(null);
@@ -27,57 +38,92 @@ export function useLiveCryptoPrices(refreshSeconds = 30): LiveCryptoPricesState 
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const mountedRef = useRef(true);
 
-  const safeIntervalMs = Math.min(300_000, Math.max(10_000, Math.round(Number(refreshSeconds || 30)) * 1000));
+  const safeIntervalMs = Math.min(
+    300_000,
+    Math.max(10_000, Math.round(Number(refreshSeconds || 30)) * 1000)
+  );
 
-  const fetchPrices = useCallback(async (force = false) => {
-    if (!mountedRef.current) return;
-    setLoading(true);
-    try {
-      const url = force ? '/api/crypto-prices?refresh=1' : '/api/crypto-prices';
-      const resp = await fetch(url, { cache: 'no-store' });
-      const data = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        error?: string;
-        btcUsd?: unknown;
-        solUsd?: unknown;
-        btcUpdatedAtMs?: unknown;
-        solUpdatedAtMs?: unknown;
-        fetchedAtMs?: unknown;
-        provider?: unknown;
-      };
-      if (!resp.ok || !data.ok) {
-        throw new Error(data.error || `Live price feed unavailable (${resp.status})`);
-      }
-
-      const nextBtc = Number(data.btcUsd);
-      const nextSol = Number(data.solUsd);
-      if (!Number.isFinite(nextBtc) || nextBtc <= 0 || !Number.isFinite(nextSol) || nextSol <= 0) {
-        throw new Error('Received invalid cryptocurrency price payload.');
-      }
-
+  const fetchPrices = useCallback(
+    async (force = false) => {
       if (!mountedRef.current) return;
-      const fetched = Number(data.fetchedAtMs || Date.now());
-      setBtcUsd(nextBtc);
-      setSolUsd(nextSol);
-      setBtcUpdatedAtMs(Number(data.btcUpdatedAtMs || fetched));
-      setSolUpdatedAtMs(Number(data.solUpdatedAtMs || fetched));
-      setFetchedAtMs(fetched);
-      setProvider(String(data.provider || 'Live Market Feed'));
-      setError(null);
-      setNowTick(Date.now());
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : 'Unable to fetch live cryptocurrency prices.');
-    } finally {
-      if (mountedRef.current) {
-        setLoading(false);
+      setLoading(true);
+      try {
+        const params = new URLSearchParams();
+        if (force) params.set('refresh', '1');
+        if (preferredCoin) params.set('coin', preferredCoin);
+        const qs = params.toString();
+        const url = qs ? `/api/crypto-prices?${qs}` : '/api/crypto-prices';
+
+        const headers: Record<string, string> = {};
+        if (auth.currentUser) {
+          try {
+            const token = await auth.currentUser.getIdToken();
+            if (token) headers.Authorization = `Bearer ${token}`;
+          } catch {
+            // ignore token read race
+          }
+        }
+
+        const resp = await fetch(url, { cache: 'no-store', headers });
+        const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          btcUsd?: unknown;
+          solUsd?: unknown;
+          solConfigured?: unknown;
+          solRateSource?: unknown;
+          solRateUpdatedBy?: unknown;
+          btcUpdatedAtMs?: unknown;
+          solUpdatedAtMs?: unknown;
+          fetchedAtMs?: unknown;
+          provider?: unknown;
+        };
+        if (!resp.ok || !data.ok) {
+          throw new Error(data.error || `Live price feed unavailable (${resp.status})`);
+        }
+
+        const rawBtc = data.btcUsd !== null && data.btcUsd !== undefined ? Number(data.btcUsd) : NaN;
+        const nextBtc = Number.isFinite(rawBtc) && rawBtc > 0 ? rawBtc : null;
+        const rawSol = data.solUsd !== null && data.solUsd !== undefined ? Number(data.solUsd) : NaN;
+        const nextSol = Number.isFinite(rawSol) && rawSol > 0 ? rawSol : null;
+
+        if (!mountedRef.current) return;
+        const fetched = Number(data.fetchedAtMs || Date.now());
+        setBtcUsd(nextBtc);
+        setSolUsd(nextSol);
+        setSolConfigured(Boolean(data.solConfigured && nextSol !== null));
+        setSolRateSource(String(data.solRateSource || 'Admin Configured Rate'));
+        setSolRateUpdatedBy(String(data.solRateUpdatedBy || ''));
+        setBtcUpdatedAtMs(
+          nextBtc !== null && data.btcUpdatedAtMs ? Number(data.btcUpdatedAtMs) : null
+        );
+        setSolUpdatedAtMs(
+          nextSol !== null && data.solUpdatedAtMs ? Number(data.solUpdatedAtMs) : null
+        );
+        setFetchedAtMs(fetched);
+        setProvider(String(data.provider || 'Live Market Feed'));
+        setError(null);
+        setNowTick(Date.now());
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setError(
+          err instanceof Error ? err.message : 'Unable to fetch live cryptocurrency prices.'
+        );
+      } finally {
+        if (mountedRef.current) {
+          setLoading(false);
+        }
       }
-    }
-  }, []);
+    },
+    [preferredCoin]
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     void fetchPrices(false);
+    const unsubAuth = onAuthStateChanged(auth, () => {
+      void fetchPrices(false);
+    });
     const id = setInterval(() => {
       void fetchPrices(false);
     }, safeIntervalMs);
@@ -86,18 +132,25 @@ export function useLiveCryptoPrices(refreshSeconds = 30): LiveCryptoPricesState 
     }, 15_000);
     return () => {
       mountedRef.current = false;
+      unsubAuth();
       clearInterval(id);
       clearInterval(staleTimer);
     };
   }, [fetchPrices, safeIntervalMs]);
 
   const stale =
-    Boolean(error) ||
-    (fetchedAtMs !== null && nowTick - fetchedAtMs > Math.max(STALE_THRESHOLD_MS, safeIntervalMs * 3));
+    preferredCoin === 'SOL'
+      ? false
+      : Boolean(error) ||
+        (fetchedAtMs !== null &&
+          nowTick - fetchedAtMs > Math.max(STALE_THRESHOLD_MS, safeIntervalMs * 3));
 
   return {
     btcUsd,
     solUsd,
+    solConfigured,
+    solRateSource,
+    solRateUpdatedBy,
     btcUpdatedAtMs,
     solUpdatedAtMs,
     fetchedAtMs,

@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Award,
+  Check,
+  Clock,
   ExternalLink,
   FileText,
   ImagePlus,
@@ -15,9 +17,10 @@ import {
   UserPlus,
   Volume2,
   VolumeX,
+  XCircle,
   Zap,
 } from 'lucide-react';
-import { collection, limit, onSnapshot, orderBy, query } from 'firebase/firestore';
+import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import { UserAvatar } from '../Avatar';
 import { useToast } from '../Toast';
@@ -33,6 +36,7 @@ import {
   adminToggleLock,
   ensureRoom as ensureRoomDoc,
   removeCommunityBot,
+  reviewCommunityJoinRequest,
   saveCommunityRules,
   syncCommunityBots,
 } from '../../lib/actions/communityActions';
@@ -87,6 +91,9 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   const [roomSearch, setRoomSearch] = useState('');
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [members, setMembers] = useState<CommunityMember[]>([]);
+  const [pendingMembers, setPendingMembers] = useState<CommunityMember[]>([]);
+  const [pendingRoomsList, setPendingRoomsList] = useState<CommunityState[]>([]);
+  const [reviewingUid, setReviewingUid] = useState<string | null>(null);
   const [memberSearch, setMemberSearch] = useState('');
   const [newBotUsername, setNewBotUsername] = useState('');
   const [newBotStyle, setNewBotStyle] = useState<'veteran' | 'cautious' | 'hype' | 'newbie' | 'skeptic'>('veteran');
@@ -134,11 +141,32 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   const selectedRoomState = selectedRoomId ? liveRooms[selectedRoomId] : undefined;
 
   useEffect(() => {
+    const unsub = onSnapshot(
+      query(collection(db, 'communities_state'), where('pendingJoinCount', '>', 0), limit(100)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<CommunityState, 'id'>),
+        }));
+        if (isSiteAdmin) {
+          setPendingRoomsList(list);
+        } else {
+          const allowed = new Set(managedCommunityIds);
+          setPendingRoomsList(list.filter((r) => allowed.has(r.id)));
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'communities_state/pending')
+    );
+    return unsub;
+  }, [isSiteAdmin, managedCommunityIds]);
+
+  useEffect(() => {
     if (!selectedRoomId) {
       setMembers([]);
+      setPendingMembers([]);
       return;
     }
-    const unsub = onSnapshot(
+    const unsubRoster = onSnapshot(
       query(
         collection(db, 'communities_state', selectedRoomId, 'members'),
         orderBy('joinedAt', 'asc'),
@@ -149,7 +177,27 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
       },
       (err) => handleFirestoreError(err, OperationType.LIST, `communities_state/${selectedRoomId}/members`)
     );
-    return unsub;
+    const unsubPending = onSnapshot(
+      query(
+        collection(db, 'communities_state', selectedRoomId, 'members'),
+        where('status', '==', 'pending'),
+        orderBy('joinedAt', 'asc'),
+        limit(100)
+      ),
+      (snap) => {
+        setPendingMembers(snap.docs.map((d) => d.data() as CommunityMember));
+      },
+      (err) =>
+        handleFirestoreError(
+          err,
+          OperationType.LIST,
+          `communities_state/${selectedRoomId}/members/pending`
+        )
+    );
+    return () => {
+      unsubRoster();
+      unsubPending();
+    };
   }, [selectedRoomId]);
 
   useEffect(() => {
@@ -310,6 +358,32 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
       showToast(err instanceof Error ? err.message : 'Unable to update member.', 'error');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleReviewJoinRequest = async (
+    targetUid: string,
+    decision: 'approved' | 'rejected'
+  ) => {
+    if (!selectedRoomMeta) return;
+    setReviewingUid(targetUid);
+    try {
+      await ensureRoom();
+      await reviewCommunityJoinRequest({
+        communityId: selectedRoomMeta.id,
+        targetUid,
+        decision,
+      });
+      showToast(
+        decision === 'approved'
+          ? `Approved join request for ${selectedRoomMeta.name}.`
+          : `Declined join request for ${selectedRoomMeta.name}.`,
+        decision === 'approved' ? 'success' : 'info'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to review join request.', 'error');
+    } finally {
+      setReviewingUid(null);
     }
   };
 
@@ -517,6 +591,42 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
               Save Community
             </button>
           </form>
+        )}
+
+        {pendingRoomsList.length > 0 && (
+          <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3 space-y-2">
+            <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+              <Clock className="w-3.5 h-3.5" />
+              <span>Communities With Pending Join Requests ({pendingRoomsList.length})</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {pendingRoomsList.map((room) => {
+                const active = selectedRoomId === room.id;
+                const meta = availableRooms.find((r) => r.id === room.id);
+                return (
+                  <button
+                    key={room.id}
+                    type="button"
+                    onClick={() => setSelectedRoomId(room.id)}
+                    className={`min-h-[32px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                      active
+                        ? 'bg-amber-400 text-[#0B0B0F]'
+                        : 'bg-[#14141B] border border-amber-500/35 text-amber-200 hover:border-amber-400'
+                    }`}
+                  >
+                    <span>{meta?.name || room.name || room.id}</span>
+                    <span
+                      className={`font-mono-tabular px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                        active ? 'bg-[#0B0B0F]/20 text-[#0B0B0F]' : 'bg-amber-500/20 text-amber-300'
+                      }`}
+                    >
+                      {room.pendingJoinCount || 1}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1094,6 +1204,71 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                 </div>
               ))}
             </div>
+          </div>
+
+          {/* Pending Join Requests */}
+          <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-amber-400" />
+                <h3 className="font-semibold text-sm">
+                  Pending Join Requests ({pendingMembers.length})
+                </h3>
+              </div>
+              {pendingMembers.length > 0 && (
+                <span className="px-2.5 py-0.5 rounded-lg bg-amber-500/15 text-amber-300 text-[11px] font-bold">
+                  Needs Review
+                </span>
+              )}
+            </div>
+
+            {pendingMembers.length === 0 ? (
+              <div className="rounded-2xl bg-[#1C1C26]/50 border border-[#23232F] py-5 px-4 text-center text-xs text-zinc-400">
+                No pending join requests for {selectedRoomMeta?.name || 'this community'}.
+              </div>
+            ) : (
+              <div className="max-h-64 overflow-y-auto space-y-2 pr-1">
+                {pendingMembers.map((req) => (
+                  <div
+                    key={req.uid}
+                    className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-3 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <UserAvatar src={req.avatar} name={req.username} size="sm" color="#F59E0B" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white truncate">
+                          @{req.username}
+                        </div>
+                        <div className="text-[11px] text-zinc-400">
+                          Requested {formatDateTime(req.joinedAt || req.updatedAt)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={reviewingUid === req.uid || busy}
+                        onClick={() => void handleReviewJoinRequest(req.uid, 'approved')}
+                        className="min-h-[34px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Approve</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={reviewingUid === req.uid || busy}
+                        onClick={() => void handleReviewJoinRequest(req.uid, 'rejected')}
+                        className="min-h-[34px] px-3 rounded-xl bg-red-500/15 text-red-300 border border-red-500/30 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Reject</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Active Members Moderation */}
