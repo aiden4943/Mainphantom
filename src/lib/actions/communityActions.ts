@@ -480,6 +480,264 @@ export async function addCommunityBot(params: {
   }
 }
 
+export async function addMemberToCommunity(params: {
+  communityId: string;
+  username: string;
+  style?: 'cautious' | 'hype' | 'newbie' | 'veteran' | 'skeptic';
+}): Promise<{
+  uid: string;
+  username: string;
+  isBot: boolean;
+  autoApprovedPending: boolean;
+}> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const rawInput = sanitizeText(params.username, 64).replace(/^@/, '').trim();
+    if (rawInput.length < 2) {
+      throw new Error('Enter a valid member @username (at least 2 characters).');
+    }
+    const lowerInput = rawInput.toLowerCase();
+
+    // Look up whether this matches an existing real platform user first (exact match or case-insensitive scan)
+    let matchedUserDoc: { id: string; data: Record<string, unknown> } | null = null;
+    try {
+      const [exactRawSnap, exactLowerSnap] = await Promise.all([
+        getDocs(query(collection(db, 'users'), where('username', '==', rawInput), limit(5))),
+        rawInput !== lowerInput
+          ? getDocs(query(collection(db, 'users'), where('username', '==', lowerInput), limit(5)))
+          : Promise.resolve(null),
+      ]);
+      const exactDocs = [...exactRawSnap.docs, ...(exactLowerSnap?.docs || [])];
+      const realExact = exactDocs.find((d) => !d.id.startsWith('bot_'));
+      if (realExact) {
+        matchedUserDoc = { id: realExact.id, data: realExact.data() as Record<string, unknown> };
+      }
+
+      if (!matchedUserDoc) {
+        const usersSnap = await getDocs(
+          query(collection(db, 'users'), where('banned', '==', false), limit(500))
+        );
+        const found = usersSnap.docs.find((d) => {
+          if (d.id.startsWith('bot_')) return false;
+          const uname = String(d.data().username || '').trim().toLowerCase();
+          return uname === lowerInput || d.id === rawInput;
+        });
+        if (found) {
+          matchedUserDoc = { id: found.id, data: found.data() as Record<string, unknown> };
+        }
+      }
+    } catch {
+      // Fall back below if user lookup fails
+    }
+
+    if (!matchedUserDoc) {
+      const botRes = await addCommunityBot({
+        communityId,
+        username: rawInput,
+        style: params.style || 'veteran',
+      });
+      return {
+        uid: botRes.botId,
+        username: botRes.username,
+        isBot: true,
+        autoApprovedPending: false,
+      };
+    }
+
+    const targetUid = matchedUserDoc.id;
+    const [callerSnap, adminRegistrySnap, callerMemSnap] = await Promise.all([
+      getDoc(doc(db, 'users', user.uid)),
+      getDoc(doc(db, 'admins', user.uid)),
+      getDoc(doc(db, 'communities_state', communityId, 'members', user.uid)),
+    ]);
+    const adminUsername = String(callerSnap.data()?.username || 'Admin');
+    const callerRole = String(callerSnap.data()?.role || 'user');
+    const isSiteAdmin =
+      isOwnerEmail(user.email) ||
+      adminRegistrySnap.exists() ||
+      callerRole === 'admin' ||
+      callerRole === 'owner';
+    const isRoomAdminCaller =
+      callerMemSnap.exists() &&
+      callerMemSnap.data().status === 'approved' &&
+      callerMemSnap.data().role === 'admin';
+
+    if (!isSiteAdmin && !isRoomAdminCaller) {
+      throw new Error('Only platform admins or community admins can add members manually.');
+    }
+
+    const roomRef = doc(db, 'communities_state', communityId);
+    const targetUserRef = doc(db, 'users', targetUid);
+    const roomMemRef = doc(db, 'communities_state', communityId, 'members', targetUid);
+    const userMemRef = doc(db, 'users', targetUid, 'memberships', communityId);
+    const joinMsgRef = doc(db, 'communities_state', communityId, 'messages', `sys_join_${targetUid}`);
+    const seed = getSeededCommunityCounts(communityId);
+
+    let targetUsername = String(matchedUserDoc.data.username || rawInput);
+    let targetDisplayName = String(matchedUserDoc.data.displayName || targetUsername);
+    let roomName = communityId;
+    let wasPending = false;
+
+    await runTransaction(db, async (tx) => {
+      const [roomSnap, targetUserSnap, roomMemSnap, userMemSnap, joinMsgSnap] = await Promise.all([
+        tx.get(roomRef),
+        tx.get(targetUserRef),
+        tx.get(roomMemRef),
+        tx.get(userMemRef),
+        tx.get(joinMsgRef),
+      ]);
+
+      if (!targetUserSnap.exists()) {
+        throw new Error('User account not found.');
+      }
+      if (targetUserSnap.data().banned) {
+        throw new Error('Cannot add a banned user account.');
+      }
+
+      const curStatus = String(
+        roomMemSnap.data()?.status || userMemSnap.data()?.status || ''
+      );
+      if (curStatus === 'approved' || curStatus === 'muted') {
+        throw new Error(`@${targetUsername} is already a member of this community.`);
+      }
+      wasPending = curStatus === 'pending';
+
+      targetUsername = String(targetUserSnap.data().username || targetUsername);
+      targetDisplayName = String(targetUserSnap.data().displayName || targetUsername);
+      roomName = String(roomSnap.data()?.name || communityId);
+
+      if (!roomSnap.exists()) {
+        tx.set(roomRef, {
+          id: communityId,
+          name: roomName,
+          locked: false,
+          memberBase: seed.memberBase + 1,
+          onlineBase: seed.onlineBase,
+          botCount: 25,
+          activityLevel: 'medium',
+          rules: 'Respect fellow traders. No spam, phishing links, or unsolicited DMs.',
+          pinnedMessage: null,
+          pendingJoinCount: 0,
+          leaseHolder: '',
+          leaseUntil: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const nextMemberBase = Number(roomSnap.data().memberBase || seed.memberBase) + 1;
+        tx.update(roomRef, {
+          memberBase: nextMemberBase,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const preservedRole = roomMemSnap.data()?.role === 'admin' ? 'admin' : 'member';
+
+      tx.set(
+        roomMemRef,
+        {
+          uid: targetUid,
+          username: targetUsername,
+          displayName: targetDisplayName,
+          avatar: targetUserSnap.data().avatar || '',
+          isBot: false,
+          status: 'approved',
+          role: preservedRole,
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      tx.set(
+        userMemRef,
+        {
+          communityId,
+          status: 'approved',
+          role: preservedRole,
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      if (!joinMsgSnap.exists()) {
+        tx.set(joinMsgRef, {
+          authorId: targetUid,
+          authorUsername: 'System',
+          authorAvatar: '',
+          isAdmin: false,
+          isBot: false,
+          isSystem: true,
+          systemEvent: 'member_join',
+          targetUid,
+          targetUsername,
+          text: `${targetDisplayName} joined the group`,
+          visibleAt: Date.now(),
+          cancelled: false,
+          createdAt: serverTimestamp(),
+        });
+      }
+    });
+
+    try {
+      const pendingSnap = await getDocs(
+        query(
+          collection(db, 'communities_state', communityId, 'members'),
+          where('status', '==', 'pending'),
+          limit(100)
+        )
+      );
+      await updateDoc(roomRef, {
+        pendingJoinCount: pendingSnap.size,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Non-fatal
+    }
+
+    await Promise.all([
+      createNotification({
+        uid: targetUid,
+        title: wasPending ? `Approved for ${roomName}` : `Added to ${roomName}`,
+        message: wasPending
+          ? `Your join request for ${roomName} was accepted automatically. You now have full access to the community.`
+          : `An admin added you to ${roomName}. You now have immediate access without needing a join request.`,
+        type: 'community_approved',
+        communityId,
+        link: `/communities/${communityId}`,
+      }),
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: wasPending ? 'community_join_approved' : 'community_manual_add',
+        targetId: `${communityId}:${targetUid}`,
+        details: wasPending
+          ? `Auto-accepted @${targetUsername} via manual add in ${roomName}`
+          : `Manually added @${targetUsername} to ${roomName}`,
+      }),
+      pushAdminFeed({
+        category: 'community',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: wasPending
+          ? `@${adminUsername} approved @${targetUsername}'s join request for ${roomName}`
+          : `@${adminUsername} added @${targetUsername} to ${roomName}`,
+      }),
+    ]);
+
+    return {
+      uid: targetUid,
+      username: targetUsername,
+      isBot: false,
+      autoApprovedPending: wasPending,
+    };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export async function removeCommunityBot(params: {
   communityId: string;
   botId: string;
@@ -1597,13 +1855,17 @@ export async function reviewCommunityJoinRequest(params: {
     });
 
     try {
-      const latestRoom = await getDoc(roomRef);
-      if (latestRoom.exists() && Number(latestRoom.data().pendingJoinCount || 0) > 0) {
-        await updateDoc(roomRef, {
-          pendingJoinCount: Math.max(0, Number(latestRoom.data().pendingJoinCount || 1) - 1),
-          updatedAt: serverTimestamp(),
-        });
-      }
+      const pendingSnap = await getDocs(
+        query(
+          collection(db, 'communities_state', communityId, 'members'),
+          where('status', '==', 'pending'),
+          limit(100)
+        )
+      );
+      await updateDoc(roomRef, {
+        pendingJoinCount: pendingSnap.size,
+        updatedAt: serverTimestamp(),
+      });
     } catch {
       // Non-fatal
     }

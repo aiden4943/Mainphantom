@@ -10,17 +10,19 @@ import {
   MessageSquare,
   Plus,
   Radio,
+  Settings,
   Shield,
   Trash2,
   Unlock,
   UserMinus,
   UserPlus,
+  Users,
   Volume2,
   VolumeX,
   XCircle,
   Zap,
 } from 'lucide-react';
-import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
+import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import { UserAvatar } from '../Avatar';
 import { useToast } from '../Toast';
@@ -28,7 +30,7 @@ import { useAuth } from '../../hooks/useAuth';
 import { useMarketPrices } from '../../hooks/useMarketPrices';
 import { manageCommunity } from '../../lib/actions/adminActions';
 import {
-  addCommunityBot,
+  addMemberToCommunity,
   adminBotAction,
   adminClearChat,
   adminDropSignal,
@@ -102,6 +104,7 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
 
   const [roomSearch, setRoomSearch] = useState('');
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
+  const [roomSection, setRoomSection] = useState<'members' | 'requests' | 'settings'>('members');
   const [members, setMembers] = useState<CommunityMember[]>([]);
   const [pendingMembers, setPendingMembers] = useState<CommunityMember[]>([]);
   const [pendingRoomsList, setPendingRoomsList] = useState<CommunityState[]>([]);
@@ -181,7 +184,7 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
     const unsubRoster = onSnapshot(
       query(
         collection(db, 'communities_state', selectedRoomId, 'members'),
-        orderBy('joinedAt', 'asc'),
+        where('status', 'in', ['approved', 'muted']),
         limit(200)
       ),
       (snap) => {
@@ -304,13 +307,17 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
         });
       }
     }
-    if (selectedRoomId && pendingMembers.length > 0) {
-      const meta = availableRooms.find((r) => r.id === selectedRoomId);
-      map.set(selectedRoomId, {
-        id: selectedRoomId,
-        name: meta?.name || selectedRoomState?.name || selectedRoomId,
-        count: pendingMembers.length,
-      });
+    if (selectedRoomId) {
+      if (pendingMembers.length > 0) {
+        const meta = availableRooms.find((r) => r.id === selectedRoomId);
+        map.set(selectedRoomId, {
+          id: selectedRoomId,
+          name: meta?.name || selectedRoomState?.name || selectedRoomId,
+          count: pendingMembers.length,
+        });
+      } else {
+        map.delete(selectedRoomId);
+      }
     }
     return Array.from(map.values());
   }, [
@@ -437,8 +444,8 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
       });
       showToast(
         decision === 'approved'
-          ? `Approved join request for ${selectedRoomMeta.name}.`
-          : `Declined join request for ${selectedRoomMeta.name}.`,
+          ? `Accepted join request for ${selectedRoomMeta.name}.`
+          : `Rejected join request for ${selectedRoomMeta.name}.`,
         decision === 'approved' ? 'success' : 'info'
       );
     } catch (err) {
@@ -667,7 +674,10 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                   <button
                     key={room.id}
                     type="button"
-                    onClick={() => setSelectedRoomId(room.id)}
+                    onClick={() => {
+                      setSelectedRoomId(room.id);
+                      setRoomSection('requests');
+                    }}
                     className={`min-h-[32px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                       active
                         ? 'bg-amber-400 text-[#0B0B0F]'
@@ -711,104 +721,73 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
         </div>
 
         {selectedRoomMeta && (
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleToggleLock()}
-              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
-                selectedRoomState?.locked
-                  ? 'bg-[#22C55E] text-[#0B0B0F]'
-                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-              }`}
-            >
-              {selectedRoomState?.locked ? (
-                <>
-                  <Unlock className="w-3.5 h-3.5" />
-                  <span>Open Group</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="w-3.5 h-3.5" />
-                  <span>Lock Group</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleBotAction('say_active')}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
-            >
-              <MessageSquare className="w-3.5 h-3.5 text-[#AB9FF2]" />
-              <span>Say Active</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleBotAction('congratulate')}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Award className="w-3.5 h-3.5 text-[#AB9FF2]" />
-              <span>Congratulate</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleBotAction('drop_screenshot', 20)}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5"
-            >
-              <ImagePlus className="w-3.5 h-3.5" />
-              <span>Drop Screenshot (20)</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleBotAction('drop_all', 40)}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Zap className="w-3.5 h-3.5" />
-              <span>Drop All (40)</span>
-            </button>
-
-            <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
-              <input
-                type="text"
-                value={welcomeTarget}
-                onChange={(e) => setWelcomeTarget(e.target.value)}
-                placeholder="@username to welcome"
-                className="min-h-[40px] flex-1 sm:flex-initial w-full sm:w-44 min-w-0 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white focus:outline-none focus:border-[#AB9FF2]"
-              />
+          <div className="pt-2 border-t border-[#23232F] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={busy || !welcomeTarget.trim().replace(/^@/, '')}
-                onClick={() =>
-                  void handleBotAction('welcome_user', 6, welcomeTarget.trim().replace(/^@/, ''))
-                }
-                className="min-h-[40px] px-3 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold flex items-center gap-1 disabled:opacity-40 shrink-0"
+                onClick={() => setRoomSection('members')}
+                className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                  roomSection === 'members'
+                    ? 'bg-[#AB9FF2] text-[#0B0B0F]'
+                    : 'bg-[#1C1C26] border border-[#2C2C3D] text-zinc-200 hover:border-[#AB9FF2]/60'
+                }`}
               >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>Welcome</span>
+                <Users className="w-3.5 h-3.5" />
+                <span>Members</span>
+                <span
+                  className={`font-mono-tabular px-1.5 py-0.5 rounded text-[10px] ${
+                    roomSection === 'members'
+                      ? 'bg-[#0B0B0F]/15 text-[#0B0B0F]'
+                      : 'bg-[#14141B] text-zinc-400'
+                  }`}
+                >
+                  {members.filter((m) => m.status === 'approved' || m.status === 'muted').length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setRoomSection('requests')}
+                className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                  roomSection === 'requests'
+                    ? 'bg-amber-400 text-[#0B0B0F]'
+                    : pendingMembers.length > 0
+                      ? 'bg-amber-500/15 border border-amber-500/40 text-amber-200 hover:border-amber-400'
+                      : 'bg-[#1C1C26] border border-[#2C2C3D] text-zinc-200 hover:border-[#AB9FF2]/60'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Join Requests</span>
+                <span
+                  className={`font-mono-tabular px-1.5 py-0.5 rounded text-[10px] ${
+                    roomSection === 'requests'
+                      ? 'bg-[#0B0B0F]/20 text-[#0B0B0F]'
+                      : pendingMembers.length > 0
+                        ? 'bg-amber-500/25 text-amber-200'
+                        : 'bg-[#14141B] text-zinc-400'
+                  }`}
+                >
+                  {pendingMembers.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setRoomSection('settings')}
+                className={`min-h-[40px] px-4 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                  roomSection === 'settings'
+                    ? 'bg-[#AB9FF2] text-[#0B0B0F]'
+                    : 'bg-[#1C1C26] border border-[#2C2C3D] text-zinc-200 hover:border-[#AB9FF2]/60'
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>Settings</span>
               </button>
             </div>
 
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleClearChat()}
-              className="min-h-[40px] px-3.5 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>{confirmClear ? 'Tap again to confirm clear' : 'Clear Chat'}</span>
-            </button>
-
             <Link
               to={`/communities/${selectedRoomMeta.id}`}
-              className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 ml-auto"
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-zinc-200 flex items-center gap-1.5"
             >
               <span>Open Room</span>
               <ExternalLink className="w-3.5 h-3.5" />
@@ -817,7 +796,120 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
         )}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      {selectedRoomMeta && roomSection === 'settings' && (
+        <div className="space-y-6">
+          {/* Room Settings & Quick Controls */}
+          <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Settings className="w-4 h-4 text-[#AB9FF2]" />
+                <h3 className="font-semibold text-sm">
+                  Community Settings &amp; Controls — {selectedRoomMeta.name}
+                </h3>
+              </div>
+              <span className="text-xs text-zinc-400 font-mono-tabular">
+                {selectedRoomState?.locked ? 'Locked' : 'Open'} · {roomCounts.membersCount} total members
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleToggleLock()}
+                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
+                  selectedRoomState?.locked
+                    ? 'bg-[#22C55E] text-[#0B0B0F]'
+                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                }`}
+              >
+                {selectedRoomState?.locked ? (
+                  <>
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>Open Group</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Lock Group</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleBotAction('say_active')}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+              >
+                <MessageSquare className="w-3.5 h-3.5 text-[#AB9FF2]" />
+                <span>Say Active</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleBotAction('congratulate')}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Award className="w-3.5 h-3.5 text-[#AB9FF2]" />
+                <span>Congratulate</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleBotAction('drop_screenshot', 20)}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <ImagePlus className="w-3.5 h-3.5" />
+                <span>Drop Screenshot (20)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleBotAction('drop_all', 40)}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>Drop All (40)</span>
+              </button>
+
+              <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
+                <input
+                  type="text"
+                  value={welcomeTarget}
+                  onChange={(e) => setWelcomeTarget(e.target.value)}
+                  placeholder="@username to welcome"
+                  className="min-h-[40px] flex-1 sm:flex-initial w-full sm:w-44 min-w-0 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white focus:outline-none focus:border-[#AB9FF2]"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !welcomeTarget.trim().replace(/^@/, '')}
+                  onClick={() =>
+                    void handleBotAction('welcome_user', 6, welcomeTarget.trim().replace(/^@/, ''))
+                  }
+                  className="min-h-[40px] px-3 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold flex items-center gap-1 disabled:opacity-40 shrink-0"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>Welcome</span>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleClearChat()}
+                className="min-h-[40px] px-3.5 rounded-xl bg-red-500/15 text-red-400 border border-red-500/30 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{confirmClear ? 'Tap again to confirm clear' : 'Clear Chat'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Drop Signal Form */}
         <form
           noValidate
@@ -1265,74 +1357,84 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
               ))}
             </div>
           </div>
+          </div>
+        </div>
+      </div>
+      )}
 
-          {/* Pending Join Requests */}
-          <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+      {selectedRoomMeta && roomSection === 'requests' && (
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
               <div className="flex items-center gap-2">
                 <Clock className="w-4 h-4 text-amber-400" />
                 <h3 className="font-semibold text-sm">
-                  Pending Join Requests ({pendingMembers.length})
+                  Join Requests — {selectedRoomMeta.name} ({pendingMembers.length})
                 </h3>
               </div>
-              {pendingMembers.length > 0 && (
-                <span className="px-2.5 py-0.5 rounded-lg bg-amber-500/15 text-amber-300 text-[11px] font-bold">
-                  Needs Review
-                </span>
-              )}
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Traders waiting for approval to join this community. Pending users are kept separate from approved members until accepted.
+              </p>
             </div>
-
-            {pendingMembers.length === 0 ? (
-              <div className="rounded-2xl bg-[#1C1C26]/50 border border-[#23232F] py-5 px-4 text-center text-xs text-zinc-400">
-                No pending join requests for {selectedRoomMeta?.name || 'this community'}.
-              </div>
-            ) : (
-              <div className="max-h-64 overflow-y-auto space-y-2 pr-1">
-                {pendingMembers.map((req) => (
-                  <div
-                    key={req.uid}
-                    className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-3 py-2.5 flex flex-wrap items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <UserAvatar src={req.avatar} name={req.username} size="sm" color="#F59E0B" />
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-white truncate">
-                          @{req.username}
-                        </div>
-                        <div className="text-[11px] text-zinc-400">
-                          Requested {formatDateTime(req.joinedAt || req.updatedAt)}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={reviewingUid === req.uid || busy}
-                        onClick={() => void handleReviewJoinRequest(req.uid, 'approved')}
-                        className="min-h-[34px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Approve</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={reviewingUid === req.uid || busy}
-                        onClick={() => void handleReviewJoinRequest(req.uid, 'rejected')}
-                        className="min-h-[34px] px-3 rounded-xl bg-red-500/15 text-red-300 border border-red-500/30 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        <span>Reject</span>
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
+            {pendingMembers.length > 0 && (
+              <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 text-xs font-bold">
+                {pendingMembers.length} Pending
+              </span>
             )}
           </div>
 
-          {/* Active Members Moderation */}
-          <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3">
+          {pendingMembers.length === 0 ? (
+            <div className="rounded-2xl bg-[#1C1C26]/50 border border-[#23232F] py-8 px-4 text-center text-xs text-zinc-400">
+              No pending join requests for {selectedRoomMeta.name}.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {pendingMembers.map((req) => (
+                <div
+                  key={req.uid}
+                  className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <UserAvatar src={req.avatar} name={req.username} size="sm" color="#F59E0B" />
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-white truncate">
+                        @{req.username}
+                      </div>
+                      <div className="text-xs text-zinc-400">
+                        Requested {formatDateTime(req.joinedAt || req.updatedAt)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={reviewingUid === req.uid || busy}
+                      onClick={() => void handleReviewJoinRequest(req.uid, 'approved')}
+                      className="min-h-[38px] px-4 rounded-xl bg-[#22C55E] hover:bg-[#16A34A] text-[#0B0B0F] text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Accept</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={reviewingUid === req.uid || busy}
+                      onClick={() => void handleReviewJoinRequest(req.uid, 'rejected')}
+                      className="min-h-[38px] px-4 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <XCircle className="w-3.5 h-3.5" />
+                      <span>Reject</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {selectedRoomMeta && roomSection === 'members' && (
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="font-semibold text-sm">
@@ -1374,54 +1476,71 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <input
-                type="text"
-                value={newBotUsername}
-                onChange={(e) => setNewBotUsername(e.target.value)}
-                placeholder="Add member @username"
-                className="flex-1 min-w-[140px] min-h-[36px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
-              />
-              <select
-                value={newBotStyle}
-                onChange={(e) =>
-                  setNewBotStyle(
-                    e.target.value as 'veteran' | 'cautious' | 'hype' | 'newbie' | 'skeptic'
-                  )
-                }
-                className="min-h-[36px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-2.5 text-xs text-white"
-              >
-                <option value="veteran">Veteran</option>
-                <option value="cautious">Cautious</option>
-                <option value="hype">Hype</option>
-                <option value="newbie">Newbie</option>
-                <option value="skeptic">Skeptic</option>
-              </select>
-              <button
-                type="button"
-                disabled={busy || !selectedRoomMeta || !newBotUsername.trim()}
-                onClick={async () => {
-                  if (!selectedRoomMeta || !newBotUsername.trim()) return;
-                  setBusy(true);
-                  try {
-                    await ensureRoom();
-                    const res = await addCommunityBot({
-                      communityId: selectedRoomMeta.id,
-                      username: newBotUsername.trim(),
-                      style: newBotStyle,
-                    });
-                    setNewBotUsername('');
-                    showToast(`Added @${res.username}.`, 'success');
-                  } catch (err) {
-                    showToast(err instanceof Error ? err.message : 'Unable to add member.', 'error');
-                  } finally {
-                    setBusy(false);
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newBotUsername}
+                  onChange={(e) => setNewBotUsername(e.target.value)}
+                  placeholder="Add user or member @username"
+                  className="flex-1 min-w-[140px] min-h-[36px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
+                />
+                <select
+                  value={newBotStyle}
+                  onChange={(e) =>
+                    setNewBotStyle(
+                      e.target.value as 'veteran' | 'cautious' | 'hype' | 'newbie' | 'skeptic'
+                    )
                   }
-                }}
-                className="min-h-[36px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
-              >
-                Add Member
-              </button>
+                  className="min-h-[36px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-2.5 text-xs text-white"
+                >
+                  <option value="veteran">Veteran</option>
+                  <option value="cautious">Cautious</option>
+                  <option value="hype">Hype</option>
+                  <option value="newbie">Newbie</option>
+                  <option value="skeptic">Skeptic</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={busy || !selectedRoomMeta || !newBotUsername.trim()}
+                  onClick={async () => {
+                    if (!selectedRoomMeta || !newBotUsername.trim()) return;
+                    setBusy(true);
+                    try {
+                      await ensureRoom();
+                      const res = await addMemberToCommunity({
+                        communityId: selectedRoomMeta.id,
+                        username: newBotUsername.trim(),
+                        style: newBotStyle,
+                      });
+                      setNewBotUsername('');
+                      if (res.autoApprovedPending) {
+                        showToast(
+                          `Accepted @${res.username}'s pending join request and added to ${selectedRoomMeta.name}.`,
+                          'success'
+                        );
+                      } else if (!res.isBot) {
+                        showToast(
+                          `Added @${res.username} directly to ${selectedRoomMeta.name} (no join request needed).`,
+                          'success'
+                        );
+                      } else {
+                        showToast(`Added @${res.username}.`, 'success');
+                      }
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : 'Unable to add member.', 'error');
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="min-h-[36px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
+                >
+                  Add Member
+                </button>
+              </div>
+              <p className="text-[11px] text-zinc-400">
+                Existing users are approved immediately without needing a join request; pending requests are auto-accepted.
+              </p>
             </div>
 
             <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
@@ -1525,9 +1644,8 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                 ))
               )}
             </div>
-          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };

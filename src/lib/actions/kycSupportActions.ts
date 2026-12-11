@@ -42,6 +42,8 @@ export async function requestCommunityJoin(params: {
     const roomMemRef = doc(db, 'communities_state', communityId, 'members', user.uid);
     const username = String(userData.username || 'trader');
 
+    let alreadyActiveStatus: 'approved' | 'muted' | null = null;
+
     await runTransaction(db, async (tx) => {
       const [roomMemSnap, userMemSnap] = await Promise.all([
         tx.get(roomMemRef),
@@ -53,7 +55,8 @@ export async function requestCommunityJoin(params: {
       );
 
       if (currentStatus === 'approved' || currentStatus === 'muted') {
-        throw new Error('You are already a member of this community.');
+        alreadyActiveStatus = currentStatus;
+        return;
       }
       if (currentStatus === 'pending') {
         throw new Error('Your join request is already pending approval.');
@@ -79,6 +82,10 @@ export async function requestCommunityJoin(params: {
         updatedAt: serverTimestamp(),
       });
     });
+
+    if (alreadyActiveStatus) {
+      return { status: alreadyActiveStatus };
+    }
 
     // Best-effort pending counter sync outside the core transaction so legacy rules never block join requests
     try {

@@ -16,6 +16,7 @@ import {
   Reply,
   Rocket,
   Send,
+  Settings,
   Shield,
   ShieldAlert,
   ThumbsUp,
@@ -49,7 +50,7 @@ import { useToast } from '../components/Toast';
 import { useAuth } from '../hooks/useAuth';
 import { useMarketPrices } from '../hooks/useMarketPrices';
 import {
-  addCommunityBot,
+  addMemberToCommunity,
   adminBotAction,
   adminClearChat,
   adminDropSignal,
@@ -151,6 +152,7 @@ export const CommunityRoomPage: React.FC = () => {
   const [rulesSaving, setRulesSaving] = useState(false);
 
   const [showMembersModal, setShowMembersModal] = useState(false);
+  const [membersModalTab, setMembersModalTab] = useState<'members' | 'requests' | 'settings'>('members');
   const [membersSearch, setMembersSearch] = useState('');
   const [newBotUsername, setNewBotUsername] = useState('');
   const [newBotStyle, setNewBotStyle] = useState<'veteran' | 'cautious' | 'hype' | 'newbie' | 'skeptic'>('veteran');
@@ -333,7 +335,6 @@ export const CommunityRoomPage: React.FC = () => {
       query(
         collection(db, 'communities_state', communityId, 'members'),
         where('status', 'in', ['approved', 'muted']),
-        orderBy('joinedAt', 'asc'),
         limit(200)
       ),
       (snap) => {
@@ -931,11 +932,15 @@ export const CommunityRoomPage: React.FC = () => {
     }
     setJoinSubmitting(true);
     try {
-      await requestCommunityJoin({
+      const res = await requestCommunityJoin({
         communityId,
         communityName: roomName,
       });
-      showToast(`Join request submitted for ${roomName}. Pending approval.`, 'success');
+      if (res.status === 'approved' || res.status === 'muted') {
+        showToast(`You are already an approved member of ${roomName}.`, 'success');
+      } else {
+        showToast(`Join request submitted for ${roomName}. Pending approval.`, 'success');
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to submit join request.', 'error');
     } finally {
@@ -960,7 +965,7 @@ export const CommunityRoomPage: React.FC = () => {
         decision,
       });
       showToast(
-        decision === 'approved' ? 'Join request approved.' : 'Join request declined.',
+        decision === 'approved' ? 'Join request accepted.' : 'Join request rejected.',
         decision === 'approved' ? 'success' : 'info'
       );
     } catch (err) {
@@ -1080,6 +1085,23 @@ export const CommunityRoomPage: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {isRoomAdmin && pendingMembers.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setMembersModalTab('requests');
+                setShowMembersModal(true);
+              }}
+              aria-label="Join requests"
+              className="min-h-[38px] px-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 hover:border-amber-400 flex items-center gap-1.5 text-xs font-bold text-amber-300 whitespace-nowrap transition-colors"
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Join Requests</span>
+              <span className="font-mono-tabular px-1.5 py-0.5 rounded bg-amber-500/25 text-[10px]">
+                {pendingMembers.length}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -1096,17 +1118,15 @@ export const CommunityRoomPage: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setShowMembersModal(true)}
+            onClick={() => {
+              setMembersModalTab('members');
+              setShowMembersModal(true);
+            }}
             aria-label="Room members"
             className="min-h-[38px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#23232F] hover:border-[#22C55E]/50 flex items-center gap-1.5 text-xs font-mono-tabular font-semibold text-white whitespace-nowrap transition-colors"
           >
             <Users className="w-4 h-4 text-[#22C55E]" />
             <span>{counts.membersCount}</span>
-            {isRoomAdmin && pendingMembers.length > 0 && (
-              <span className="ml-0.5 px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[10px] font-bold">
-                +{pendingMembers.length}
-              </span>
-            )}
           </button>
         </div>
       </header>
@@ -1114,6 +1134,46 @@ export const CommunityRoomPage: React.FC = () => {
       {/* Admin Action Bar (horizontally scrollable, never cut off; bot buttons disabled when Locked) */}
       {isRoomAdmin && (
         <div className="shrink-0 bg-[#0E0E14] border-b border-[#23232F] px-3 py-2 flex items-center gap-2 scroll-x-fade">
+          <button
+            type="button"
+            onClick={() => {
+              setMembersModalTab('members');
+              setShowMembersModal(true);
+            }}
+            className="min-h-[34px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-white whitespace-nowrap shrink-0 flex items-center gap-1.5 hover:border-[#AB9FF2]"
+          >
+            <Users className="w-3.5 h-3.5 text-[#22C55E]" />
+            <span>Members</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMembersModalTab('requests');
+              setShowMembersModal(true);
+            }}
+            className={`min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+              pendingMembers.length > 0
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                : 'bg-[#1C1C26] border-[#2C2C3D] text-zinc-200 hover:border-[#AB9FF2]'
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>Join Requests ({pendingMembers.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMembersModalTab('settings');
+              setShowMembersModal(true);
+            }}
+            className="min-h-[34px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-zinc-200 whitespace-nowrap shrink-0 flex items-center gap-1.5 hover:border-[#AB9FF2]"
+          >
+            <Settings className="w-3.5 h-3.5 text-[#AB9FF2]" />
+            <span>Settings</span>
+          </button>
+
           <button
             type="button"
             disabled={isLocked || adminBusy}
@@ -1857,7 +1917,7 @@ export const CommunityRoomPage: React.FC = () => {
         </div>
       )}
 
-      {/* Community Members Modal (Visible to approved members; moderation controls for admins) */}
+      {/* Community Management Modal (Separated Members / Join Requests / Settings) */}
       {showMembersModal && (
         <div
           onClick={() => setShowMembersModal(false)}
@@ -1870,7 +1930,13 @@ export const CommunityRoomPage: React.FC = () => {
             <div className="w-10 h-1 rounded-full bg-zinc-700 mx-auto -mt-1 sm:hidden shrink-0" />
             <div className="flex items-center justify-between shrink-0">
               <div>
-                <h3 className="text-lg font-bold">Community Members</h3>
+                <h3 className="text-lg font-bold">
+                  {!isRoomAdmin || membersModalTab === 'members'
+                    ? 'Community Members'
+                    : membersModalTab === 'requests'
+                      ? 'Join Requests'
+                      : 'Community Settings'}
+                </h3>
                 <p className="text-xs text-zinc-400 font-mono-tabular">
                   {counts.onlineCount} chatting · {counts.membersCount} members
                 </p>
@@ -1880,36 +1946,70 @@ export const CommunityRoomPage: React.FC = () => {
               </button>
             </div>
 
-            <div className="shrink-0">
-              <input
-                type="search"
-                value={membersSearch}
-                onChange={(e) => setMembersSearch(e.target.value)}
-                placeholder="Search members by @username..."
-                className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#AB9FF2]"
-              />
-            </div>
+            {isRoomAdmin && (
+              <div className="shrink-0 grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setMembersModalTab('members')}
+                  className={`min-h-[38px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                    membersModalTab === 'members'
+                      ? 'bg-[#AB9FF2] text-[#0B0B0F]'
+                      : 'bg-[#1C1C26] border border-[#2C2C3D] text-zinc-300'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Members</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMembersModalTab('requests')}
+                  className={`min-h-[38px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                    membersModalTab === 'requests'
+                      ? 'bg-amber-400 text-[#0B0B0F]'
+                      : pendingMembers.length > 0
+                        ? 'bg-amber-500/15 border border-amber-500/40 text-amber-200'
+                        : 'bg-[#1C1C26] border border-[#2C2C3D] text-zinc-300'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Requests ({pendingMembers.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMembersModalTab('settings')}
+                  className={`min-h-[38px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                    membersModalTab === 'settings'
+                      ? 'bg-[#AB9FF2] text-[#0B0B0F]'
+                      : 'bg-[#1C1C26] border border-[#2C2C3D] text-zinc-300'
+                  }`}
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  <span>Settings</span>
+                </button>
+              </div>
+            )}
 
-            {isRoomAdmin && pendingMembers.length > 0 && (
-              <div className="shrink-0 rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>Pending Join Requests ({pendingMembers.length})</span>
-                  </span>
-                </div>
-                <div className="max-h-40 overflow-y-auto ios-scroll space-y-1.5 pr-0.5">
-                  {pendingMembers.map((req) => (
+            {isRoomAdmin && membersModalTab === 'requests' ? (
+              <div className="overflow-y-auto ios-scroll space-y-2.5 flex-1 min-h-0 pr-0.5">
+                {pendingMembers.length === 0 ? (
+                  <div className="rounded-2xl bg-[#1C1C26]/50 border border-[#23232F] py-8 px-4 text-center text-xs text-zinc-400">
+                    No pending join requests for {roomName}.
+                  </div>
+                ) : (
+                  pendingMembers.map((req) => (
                     <div
                       key={req.uid}
-                      className="rounded-xl bg-[#14141B] border border-[#23232F] px-3 py-2 flex items-center justify-between gap-2"
+                      className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-3 flex flex-wrap items-center justify-between gap-2.5"
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-white truncate">
-                          @{req.username}
-                        </div>
-                        <div className="text-[10px] text-zinc-400">
-                          Requested {formatDateTime(req.joinedAt || req.updatedAt)}
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <UserAvatar src={req.avatar} name={req.username} size="sm" color="#F59E0B" />
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-white truncate">
+                            @{req.username}
+                          </div>
+                          <div className="text-[11px] text-zinc-400">
+                            Requested {formatDateTime(req.joinedAt || req.updatedAt)}
+                          </div>
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -1917,206 +2017,331 @@ export const CommunityRoomPage: React.FC = () => {
                           type="button"
                           disabled={reviewBusyUid === req.uid}
                           onClick={() => void handleReviewPending(req.uid, 'approved')}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-[#22C55E] text-[#0B0B0F] text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                          className="min-h-[34px] px-3 rounded-xl bg-[#22C55E] hover:bg-[#16A34A] text-[#0B0B0F] text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
                         >
                           <Check className="w-3.5 h-3.5" />
-                          <span>Approve</span>
+                          <span>Accept</span>
                         </button>
                         <button
                           type="button"
                           disabled={reviewBusyUid === req.uid}
                           onClick={() => void handleReviewPending(req.uid, 'rejected')}
-                          className="min-h-[32px] px-2.5 rounded-lg bg-red-500/15 text-red-300 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                          className="min-h-[34px] px-3 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
                         >
                           <XCircle className="w-3.5 h-3.5" />
                           <span>Reject</span>
                         </button>
                       </div>
                     </div>
-                  ))}
-                </div>
+                  ))
+                )}
               </div>
-            )}
+            ) : isRoomAdmin && membersModalTab === 'settings' ? (
+              <div className="overflow-y-auto ios-scroll space-y-3 flex-1 min-h-0 pr-0.5">
+                <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-white">Room Access &amp; Lock</div>
+                      <div className="text-xs text-zinc-400">
+                        {isLocked ? 'Chat is currently locked to admins only.' : 'Approved members can post in this chat.'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={adminBusy}
+                      onClick={() =>
+                        void runAdminAction(
+                          () => adminToggleLock(communityId, !isLocked),
+                          !isLocked ? 'Group locked' : 'Group opened'
+                        )
+                      }
+                      className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 ${
+                        isLocked
+                          ? 'bg-[#22C55E] text-[#0B0B0F]'
+                          : 'bg-amber-500/15 border border-amber-500/40 text-amber-300'
+                      }`}
+                    >
+                      {isLocked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                      <span>{isLocked ? 'Open Group' : 'Lock Group'}</span>
+                    </button>
+                  </div>
+                </div>
 
-            {isRoomAdmin && (
-              <div className="shrink-0 rounded-2xl bg-[#1C1C26]/70 border border-[#2C2C3D] p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-zinc-300">Member Roster Controls</span>
+                <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-white">Community Rules ({structuredRules.length})</div>
+                      <div className="text-xs text-zinc-400">Manage room rules or post them directly to chat.</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={adminBusy}
+                        onClick={() =>
+                          void runAdminAction(
+                            () => adminBotAction({ communityId, botAction: 'post_rules' }),
+                            'Rules posted to room'
+                          )
+                        }
+                        className="min-h-[36px] px-3 rounded-xl bg-[#14141B] border border-[#2C2C3D] text-xs font-semibold text-zinc-200"
+                      >
+                        Post Rules
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowMembersModal(false);
+                          setRulesDraft(
+                            structuredRules.map((r) => ({ id: r.id, title: r.title, body: r.body }))
+                          );
+                          setEditingRules(true);
+                          setShowRulesModal(true);
+                        }}
+                        className="min-h-[36px] px-3 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold"
+                      >
+                        Edit Rules
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-white">Clear Chat History</div>
+                    <div className="text-xs text-zinc-400">Hide current messages in this community room.</div>
+                  </div>
                   <button
                     type="button"
                     disabled={adminBusy}
-                    onClick={() =>
-                      void runAdminAction(
-                        () => syncCommunityBots({ communityId, count: 12 }),
-                        'Synced desk members into roster'
-                      )
-                    }
-                    className="px-2.5 py-1 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-[11px] font-bold"
+                    onClick={() => void runAdminAction(() => adminClearChat(communityId), 'Chat cleared')}
+                    className="min-h-[36px] px-3.5 rounded-xl bg-red-500/15 border border-red-500/35 text-xs font-semibold text-red-300 shrink-0"
                   >
-                    Sync Desk Members
-                  </button>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={newBotUsername}
-                    onChange={(e) => setNewBotUsername(e.target.value)}
-                    placeholder="New member @username"
-                    className="flex-1 min-w-[140px] min-h-[36px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs text-white"
-                  />
-                  <select
-                    value={newBotStyle}
-                    onChange={(e) =>
-                      setNewBotStyle(
-                        e.target.value as 'veteran' | 'cautious' | 'hype' | 'newbie' | 'skeptic'
-                      )
-                    }
-                    className="min-h-[36px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-2.5 text-xs text-white"
-                  >
-                    <option value="veteran">Veteran</option>
-                    <option value="cautious">Cautious</option>
-                    <option value="hype">Hype</option>
-                    <option value="newbie">Newbie</option>
-                    <option value="skeptic">Skeptic</option>
-                  </select>
-                  <button
-                    type="button"
-                    disabled={adminBusy || !newBotUsername.trim()}
-                    onClick={() => {
-                      const handle = newBotUsername.trim();
-                      void runAdminAction(
-                        async () => {
-                          await addCommunityBot({
-                            communityId,
-                            username: handle,
-                            style: newBotStyle,
-                          });
-                          setNewBotUsername('');
-                        },
-                        `Added @${handle.replace(/^@/, '')}`
-                      );
-                    }}
-                    className="min-h-[36px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
-                  >
-                    Add Member
+                    Clear Chat
                   </button>
                 </div>
               </div>
-            )}
+            ) : (
+              <>
+                <div className="shrink-0">
+                  <input
+                    type="search"
+                    value={membersSearch}
+                    onChange={(e) => setMembersSearch(e.target.value)}
+                    placeholder="Search members by @username..."
+                    className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#AB9FF2]"
+                  />
+                </div>
 
-            <div className="overflow-y-auto ios-scroll space-y-2 flex-1 min-h-0 pr-0.5">
-              {filteredRoomMembers.map((m) => (
-                <div
-                  key={m.uid}
-                  className="rounded-2xl bg-[#1C1C26] p-3 flex items-center justify-between gap-3"
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <UserAvatar src={m.avatar} name={m.username} size="sm" />
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                        <span className="text-sm font-semibold text-white truncate">@{m.username}</span>
-                        {m.role === 'admin' && (
-                          <span className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#4ADE80] text-[10px] font-bold">
-                            Community Admin
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-zinc-400">
-                        {m.status === 'muted' ? 'Muted' : 'Member'}
-                        {m.joinedAt ? ` · Joined ${formatDateTime(m.joinedAt)}` : ''}
-                      </div>
+                {isRoomAdmin && (
+                  <div className="shrink-0 rounded-2xl bg-[#1C1C26]/70 border border-[#2C2C3D] p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-zinc-300">Member Roster Controls</span>
+                      <button
+                        type="button"
+                        disabled={adminBusy}
+                        onClick={() =>
+                          void runAdminAction(
+                            () => syncCommunityBots({ communityId, count: 12 }),
+                            'Synced desk members into roster'
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-[11px] font-bold"
+                      >
+                        Sync Desk Members
+                      </button>
                     </div>
-                  </div>
-
-                  {isRoomAdmin && m.uid !== user?.uid && persistedMemberIds.has(m.uid) && (
-                    <div className="flex items-center gap-1 shrink-0">
-                      {m.isBot ? (
-                        <button
-                          type="button"
-                          disabled={adminBusy}
-                          onClick={() =>
-                            void runAdminAction(
-                              () => removeCommunityBot({ communityId, botId: m.uid }),
-                              `Removed @${m.username}`
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={newBotUsername}
+                          onChange={(e) => setNewBotUsername(e.target.value)}
+                          placeholder="Add user or member @username"
+                          className="flex-1 min-w-[140px] min-h-[36px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs text-white"
+                        />
+                        <select
+                          value={newBotStyle}
+                          onChange={(e) =>
+                            setNewBotStyle(
+                              e.target.value as 'veteran' | 'cautious' | 'hype' | 'newbie' | 'skeptic'
                             )
                           }
-                          className="px-2.5 py-1 rounded-lg bg-red-500/15 text-red-300 text-xs font-semibold shrink-0"
+                          className="min-h-[36px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-2.5 text-xs text-white"
                         >
-                          Remove
-                        </button>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            disabled={adminBusy}
-                            onClick={() =>
-                              void runAdminAction(
-                                () =>
-                                  adminMemberAction({
-                                    communityId,
-                                    targetUid: m.uid,
-                                    memberAction: m.status === 'muted' ? 'unmute' : 'mute',
-                                  }),
-                                `${m.status === 'muted' ? 'Unmuted' : 'Muted'} @${m.username}`
-                              )
+                          <option value="veteran">Veteran</option>
+                          <option value="cautious">Cautious</option>
+                          <option value="hype">Hype</option>
+                          <option value="newbie">Newbie</option>
+                          <option value="skeptic">Skeptic</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={adminBusy || !newBotUsername.trim()}
+                          onClick={async () => {
+                            const handle = newBotUsername.trim();
+                            if (!handle) return;
+                            setAdminBusy(true);
+                            try {
+                              await ensureRoom({
+                                communityId,
+                                name: roomName,
+                                coin: roomCoin,
+                                category: roomCategory,
+                                badgeColor: roomColor,
+                                description: catalogItem?.description || '',
+                              });
+                              const res = await addMemberToCommunity({
+                                communityId,
+                                username: handle,
+                                style: newBotStyle,
+                              });
+                              setNewBotUsername('');
+                              if (res.autoApprovedPending) {
+                                showToast(
+                                  `Accepted @${res.username}'s pending join request and added to ${roomName}.`,
+                                  'success'
+                                );
+                              } else if (!res.isBot) {
+                                showToast(
+                                  `Added @${res.username} directly to ${roomName} (no join request needed).`,
+                                  'success'
+                                );
+                              } else {
+                                showToast(`Added @${res.username}.`, 'success');
+                              }
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : 'Unable to add member.', 'error');
+                            } finally {
+                              setAdminBusy(false);
                             }
-                            title={m.status === 'muted' ? 'Unmute' : 'Mute'}
-                            className="min-h-[32px] min-w-[32px] rounded-lg bg-[#14141B] hover:bg-[#23232F] flex items-center justify-center"
-                          >
-                            {m.status === 'muted' ? (
-                              <Volume2 className="w-3.5 h-3.5 text-[#22C55E]" />
-                            ) : (
-                              <VolumeX className="w-3.5 h-3.5 text-amber-400" />
+                          }}
+                          className="min-h-[36px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
+                        >
+                          Add Member
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-zinc-400">
+                        Existing users are approved immediately without needing a join request; pending requests are auto-accepted.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="overflow-y-auto ios-scroll space-y-2 flex-1 min-h-0 pr-0.5">
+                  {filteredRoomMembers.map((m) => (
+                    <div
+                      key={m.uid}
+                      className="rounded-2xl bg-[#1C1C26] p-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <UserAvatar src={m.avatar} name={m.username} size="sm" />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="text-sm font-semibold text-white truncate">@{m.username}</span>
+                            {m.role === 'admin' && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#4ADE80] text-[10px] font-bold">
+                                Community Admin
+                              </span>
                             )}
-                          </button>
-                          {isSiteAdmin && (
+                          </div>
+                          <div className="text-[11px] text-zinc-400">
+                            {m.status === 'muted' ? 'Muted' : 'Member'}
+                            {m.joinedAt ? ` · Joined ${formatDateTime(m.joinedAt)}` : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      {isRoomAdmin && m.uid !== user?.uid && persistedMemberIds.has(m.uid) && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {m.isBot ? (
                             <button
                               type="button"
                               disabled={adminBusy}
                               onClick={() =>
                                 void runAdminAction(
-                                  () =>
-                                    adminMemberAction({
-                                      communityId,
-                                      targetUid: m.uid,
-                                      memberAction: m.role === 'admin' ? 'demote' : 'promote',
-                                    }),
-                                  m.role === 'admin'
-                                    ? `Removed Community Admin from @${m.username}`
-                                    : `Promoted @${m.username} to Community Admin`
+                                  () => removeCommunityBot({ communityId, botId: m.uid }),
+                                  `Removed @${m.username}`
                                 )
                               }
-                              title={m.role === 'admin' ? 'Remove Community Admin' : 'Promote to Community Admin'}
-                              className="min-h-[32px] min-w-[32px] rounded-lg bg-[#14141B] hover:bg-[#23232F] flex items-center justify-center text-[#AB9FF2]"
+                              className="px-2.5 py-1 rounded-lg bg-red-500/15 text-red-300 text-xs font-semibold shrink-0"
                             >
-                              <Shield className="w-3.5 h-3.5" />
+                              Remove
                             </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={adminBusy}
+                                onClick={() =>
+                                  void runAdminAction(
+                                    () =>
+                                      adminMemberAction({
+                                        communityId,
+                                        targetUid: m.uid,
+                                        memberAction: m.status === 'muted' ? 'unmute' : 'mute',
+                                      }),
+                                    `${m.status === 'muted' ? 'Unmuted' : 'Muted'} @${m.username}`
+                                  )
+                                }
+                                title={m.status === 'muted' ? 'Unmute' : 'Mute'}
+                                className="min-h-[32px] min-w-[32px] rounded-lg bg-[#14141B] hover:bg-[#23232F] flex items-center justify-center"
+                              >
+                                {m.status === 'muted' ? (
+                                  <Volume2 className="w-3.5 h-3.5 text-[#22C55E]" />
+                                ) : (
+                                  <VolumeX className="w-3.5 h-3.5 text-amber-400" />
+                                )}
+                              </button>
+                              {isSiteAdmin && (
+                                <button
+                                  type="button"
+                                  disabled={adminBusy}
+                                  onClick={() =>
+                                    void runAdminAction(
+                                      () =>
+                                        adminMemberAction({
+                                          communityId,
+                                          targetUid: m.uid,
+                                          memberAction: m.role === 'admin' ? 'demote' : 'promote',
+                                        }),
+                                      m.role === 'admin'
+                                        ? `Removed Community Admin from @${m.username}`
+                                        : `Promoted @${m.username} to Community Admin`
+                                    )
+                                  }
+                                  title={m.role === 'admin' ? 'Remove Community Admin' : 'Promote to Community Admin'}
+                                  className="min-h-[32px] min-w-[32px] rounded-lg bg-[#14141B] hover:bg-[#23232F] flex items-center justify-center text-[#AB9FF2]"
+                                >
+                                  <Shield className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={adminBusy}
+                                onClick={() =>
+                                  void runAdminAction(
+                                    () => adminMemberAction({ communityId, targetUid: m.uid, memberAction: 'kick' }),
+                                    `Removed @${m.username}`
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-red-500/15 text-red-300 text-xs font-semibold shrink-0"
+                              >
+                                Kick
+                              </button>
+                            </>
                           )}
-                          <button
-                            type="button"
-                            disabled={adminBusy}
-                            onClick={() =>
-                              void runAdminAction(
-                                () => adminMemberAction({ communityId, targetUid: m.uid, memberAction: 'kick' }),
-                                `Removed @${m.username}`
-                              )
-                            }
-                            className="px-2.5 py-1 rounded-lg bg-red-500/15 text-red-300 text-xs font-semibold shrink-0"
-                          >
-                            Kick
-                          </button>
-                        </>
+                        </div>
                       )}
+                    </div>
+                  ))}
+                  {filteredRoomMembers.length === 0 && (
+                    <div className="text-center py-6 text-xs text-zinc-400">
+                      No members match that filter.
                     </div>
                   )}
                 </div>
-              ))}
-              {filteredRoomMembers.length === 0 && (
-                <div className="text-center py-6 text-xs text-zinc-400">
-                  No members match that filter.
-                </div>
-              )}
-            </div>
+              </>
+            )}
           </div>
         </div>
       )}

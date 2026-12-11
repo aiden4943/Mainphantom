@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Clock, Lock, Search, ShieldCheck } from 'lucide-react';
+import { Check, Clock, Lock, Search, ShieldCheck } from 'lucide-react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { useNavigate } from 'react-router-dom';
 import { CoinBadge } from '../components/Avatar';
@@ -114,11 +114,16 @@ export const CommunitiesPage: React.FC = () => {
 
     setJoiningId(c.id);
     try {
-      await requestCommunityJoin({
+      const res = await requestCommunityJoin({
         communityId: c.id,
         communityName: c.name,
       });
-      showToast(`Join request submitted for ${c.name}. Pending approval.`, 'success');
+      if (res.status === 'approved' || res.status === 'muted') {
+        showToast(`You are already an approved member of ${c.name}.`, 'success');
+        navigate(`/communities/${c.id}`);
+      } else {
+        showToast(`Join request submitted for ${c.name}. Pending approval.`, 'success');
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to submit join request.', 'error');
     } finally {
@@ -165,13 +170,19 @@ export const CommunitiesPage: React.FC = () => {
           </span>
 
           {isJoined ? (
-            <button
-              type="button"
-              onClick={() => navigate(`/communities/${c.id}`)}
-              className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold transition-colors whitespace-nowrap shrink-0"
-            >
-              Open Chat
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="min-h-[32px] px-2.5 rounded-lg bg-[#22C55E]/15 border border-[#22C55E]/30 text-[#4ADE80] text-[11px] font-bold whitespace-nowrap inline-flex items-center gap-1">
+                <Check className="w-3 h-3" />
+                <span>Joined</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => navigate(`/communities/${c.id}`)}
+                className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+              >
+                Open Chat
+              </button>
+            </div>
           ) : isPending ? (
             <span className="min-h-[40px] px-3.5 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center gap-1.5">
               <Clock className="w-3.5 h-3.5" />

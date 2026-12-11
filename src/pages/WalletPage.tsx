@@ -120,7 +120,7 @@ export const WalletPage: React.FC = () => {
   const activePriceUpdatedMs =
     activeDepositCoin === 'SOL' ? adminSolUpdatedMs : livePrices.btcUpdatedAtMs;
   const activeRateSource =
-    activeDepositCoin === 'SOL' ? 'Admin Configured Rate' : livePrices.provider;
+    activeDepositCoin === 'SOL' ? '' : livePrices.provider;
   const cryptoDecimals = activeDepositCoin === 'BTC' ? 8 : 6;
 
   // Deposit form + txHash submission
@@ -230,7 +230,7 @@ export const WalletPage: React.FC = () => {
     if (activeDepositCoin === 'SOL') {
       if (!activeLivePriceUsd) {
         showToast(
-          'SOL/USD exchange rate is not configured by an administrator yet. Please try again later.',
+          'SOL/USD exchange rate is currently unavailable. Please try again later.',
           'error'
         );
         return;
@@ -456,7 +456,7 @@ export const WalletPage: React.FC = () => {
     {
       id: 'deposit',
       label: 'Deposit',
-      subtitle: activeDepositCoin === 'SOL' ? 'SOL admin rate' : 'BTC live rate',
+      subtitle: activeDepositCoin === 'SOL' ? 'SOL deposit' : 'BTC live rate',
       icon: ArrowDownToLine,
       accent: true,
     },
@@ -588,16 +588,12 @@ export const WalletPage: React.FC = () => {
                 <p className="text-xs text-zinc-400 mt-0.5">
                   Limits: {formatUsd(settings.minDeposit)} – {formatUsd(settings.maxDeposit)} ·{' '}
                   {activeDepositCoin === 'SOL'
-                    ? 'Calculated via Admin Configured Rate'
+                    ? 'Converted at current SOL/USD deposit rate'
                     : 'Converted strictly via live market prices'}
                 </p>
               </div>
 
-              {activeDepositCoin === 'SOL' ? (
-                <div className="min-h-[34px] px-3 rounded-xl bg-[#AB9FF2]/15 border border-[#AB9FF2]/35 text-xs font-semibold text-[#AB9FF2] flex items-center">
-                  Admin Configured Rate
-                </div>
-              ) : (
+              {activeDepositCoin !== 'SOL' && (
                 <button
                   type="button"
                   onClick={() => void livePrices.refresh(true)}
@@ -642,7 +638,7 @@ export const WalletPage: React.FC = () => {
 
               <div>
                 <div className="text-[11px] text-zinc-400">
-                  {activeDepositCoin === 'SOL' ? 'Last Admin Update' : 'Last Price Update'}
+                  {activeDepositCoin === 'SOL' ? 'Rate Updated' : 'Last Price Update'}
                 </div>
                 <div className="text-xs font-mono-tabular text-zinc-200 mt-1 flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
@@ -657,7 +653,7 @@ export const WalletPage: React.FC = () => {
                           })
                       : activeDepositCoin === 'BTC' && livePrices.loading
                         ? 'Fetching...'
-                        : 'Not set'}
+                        : 'Unavailable'}
                   </span>
                 </div>
                 {activeRateSource && (
@@ -666,14 +662,14 @@ export const WalletPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Missing Admin SOL Rate or Live Market Warning */}
+            {/* Missing SOL Rate or Live Market Warning */}
             {activeDepositCoin === 'SOL' && !activeLivePriceUsd && (
               <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3.5 text-xs text-amber-200 flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                 <div>
-                  <div className="font-semibold">SOL / USD deposit rate not configured</div>
+                  <div className="font-semibold">SOL / USD deposit rate unavailable</div>
                   <div className="text-amber-200/80 mt-0.5">
-                    An administrator must configure the SOL/USD exchange rate in Deposit Rate Management before SOL deposits can be processed. No fixed fallback rate is applied.
+                    SOL deposits are temporarily unavailable while the exchange rate is being updated. Please check back shortly.
                   </div>
                 </div>
               </div>
@@ -775,7 +771,7 @@ export const WalletPage: React.FC = () => {
                       {liveConvertedCrypto !== null
                         ? `${liveConvertedCrypto.toFixed(cryptoDecimals)} ${activeDepositCoin}`
                         : activeDepositCoin === 'SOL'
-                          ? 'Waiting for admin rate...'
+                          ? 'Rate currently unavailable'
                           : 'Waiting for live rate...'}
                     </span>
                     {liveConvertedCrypto !== null && (

@@ -352,30 +352,6 @@ export const AdminPage: React.FC = () => {
     return unsub;
   }, [isSiteAdmin, selectedTicketId]);
 
-  if (!isAnyAdmin) {
-    return (
-      <div className="max-w-lg mx-auto p-6 mt-12 rounded-3xl bg-[#14141B] border border-[#23232F] text-center space-y-4">
-        <ShieldAlert className="w-10 h-10 text-amber-400 mx-auto" />
-        <h1 className="text-xl font-bold">Admin Access Required</h1>
-        <p className="text-sm text-zinc-400">
-          This area is restricted to site administrators and assigned community moderators.
-        </p>
-        <Link
-          to="/"
-          className="inline-flex items-center gap-2 min-h-[44px] px-5 rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-sm"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>Return Home</span>
-        </Link>
-      </div>
-    );
-  }
-
-  const pendingDeposits = deposits.filter(
-    (d) => d.status === 'pending' || d.status === 'under_review'
-  );
-  const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
-
   const feedPendingRooms = useMemo(() => {
     const byName = new Map<string, { id: string; name: string }>();
     for (const c of COMMUNITY_CATALOG) {
@@ -434,6 +410,31 @@ export const AdminPage: React.FC = () => {
     for (const val of countsById.values()) total += val;
     return total;
   }, [pendingJoinRooms, feedPendingRooms, isSiteAdmin, managedCommunityIds]);
+
+  if (!isAnyAdmin) {
+    return (
+      <div className="max-w-lg mx-auto p-6 mt-12 rounded-3xl bg-[#14141B] border border-[#23232F] text-center space-y-4">
+        <ShieldAlert className="w-10 h-10 text-amber-400 mx-auto" />
+        <h1 className="text-xl font-bold">Admin Access Required</h1>
+        <p className="text-sm text-zinc-400">
+          This area is restricted to site administrators and assigned community moderators.
+        </p>
+        <Link
+          to="/"
+          className="inline-flex items-center gap-2 min-h-[44px] px-5 rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-sm"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>Return Home</span>
+        </Link>
+      </div>
+    );
+  }
+
+  const pendingDeposits = deposits.filter(
+    (d) => d.status === 'pending' || d.status === 'under_review'
+  );
+  const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
+
   const visibleSignals = isSiteAdmin
     ? signalsList
     : signalsList.filter((s) => managedCommunityIds.includes(s.communityId));
