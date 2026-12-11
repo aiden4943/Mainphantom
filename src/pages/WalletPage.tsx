@@ -95,9 +95,13 @@ export const WalletPage: React.FC = () => {
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
 
-  // Deposit rate feeds (SOL uses Admin Configured Rate; BTC uses live market feeds)
+  // Deposit rate feeds (SOL uses Admin Configured Rate from Firestore; BTC uses live market feeds)
   const activeDepositCoin: DepositCryptoCoin = settings.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
-  const livePrices = useLiveCryptoPrices(settings.priceRefreshSeconds, activeDepositCoin);
+  const livePrices = useLiveCryptoPrices(
+    settings.priceRefreshSeconds,
+    activeDepositCoin,
+    activeDepositCoin === 'BTC'
+  );
   const activeReceivingAddress = (
     activeDepositCoin === 'SOL'
       ? settings.solDepositAddress || settings.depositAddress
@@ -112,17 +116,11 @@ export const WalletPage: React.FC = () => {
       ? settings.solRateUpdatedAtMs
       : null;
   const activeLivePriceUsd =
-    activeDepositCoin === 'SOL'
-      ? adminSolRate ?? (livePrices.solUsd && livePrices.solUsd > 0 ? livePrices.solUsd : null)
-      : livePrices.btcUsd;
+    activeDepositCoin === 'SOL' ? adminSolRate : livePrices.btcUsd;
   const activePriceUpdatedMs =
-    activeDepositCoin === 'SOL'
-      ? adminSolUpdatedMs ?? livePrices.solUpdatedAtMs
-      : livePrices.btcUpdatedAtMs;
+    activeDepositCoin === 'SOL' ? adminSolUpdatedMs : livePrices.btcUpdatedAtMs;
   const activeRateSource =
-    activeDepositCoin === 'SOL'
-      ? livePrices.solRateSource || 'Admin Configured Rate'
-      : livePrices.provider;
+    activeDepositCoin === 'SOL' ? 'Admin Configured Rate' : livePrices.provider;
   const cryptoDecimals = activeDepositCoin === 'BTC' ? 8 : 6;
 
   // Deposit form + txHash submission
@@ -247,14 +245,18 @@ export const WalletPage: React.FC = () => {
 
     setBusy(true);
     try {
-      // Lock authoritative conversion quote strictly on the server from live market API
+      // Lock authoritative conversion quote strictly on the server
       const quoteResp = await callApi<ServerQuoteResponse>(
         'deposit-quote',
         { coin: activeDepositCoin, usdAmount: amt },
         { includeRequestId: false, retries: 1 }
       );
       if (!quoteResp.ok || !quoteResp.quote) {
-        throw new Error('Unable to generate live deposit quote.');
+        throw new Error(
+          activeDepositCoin === 'SOL'
+            ? 'Unable to generate SOL deposit quote.'
+            : 'Unable to generate live deposit quote.'
+        );
       }
 
       const res = await requestDeposit({
@@ -591,21 +593,21 @@ export const WalletPage: React.FC = () => {
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={() => void livePrices.refresh(true)}
-                disabled={livePrices.loading}
-                className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 disabled:opacity-60"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${livePrices.loading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
-                <span>
-                  {livePrices.loading
-                    ? 'Updating...'
-                    : activeDepositCoin === 'SOL'
-                      ? 'Sync Rate'
-                      : 'Refresh Live Price'}
-                </span>
-              </button>
+              {activeDepositCoin === 'SOL' ? (
+                <div className="min-h-[34px] px-3 rounded-xl bg-[#AB9FF2]/15 border border-[#AB9FF2]/35 text-xs font-semibold text-[#AB9FF2] flex items-center">
+                  Admin Configured Rate
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void livePrices.refresh(true)}
+                  disabled={livePrices.loading}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${livePrices.loading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
+                  <span>{livePrices.loading ? 'Updating...' : 'Refresh Live Price'}</span>
+                </button>
+              )}
             </div>
 
             {/* Deposit Rate Strip */}
@@ -616,7 +618,7 @@ export const WalletPage: React.FC = () => {
                     ? 'SOL / USD Exchange Rate'
                     : 'Live BTC / USD Market Rate'}
                 </div>
-                {livePrices.loading && activeLivePriceUsd === null ? (
+                {activeDepositCoin === 'BTC' && livePrices.loading && activeLivePriceUsd === null ? (
                   <SkeletonBox className="h-6 w-28 mt-1" />
                 ) : activeLivePriceUsd ? (
                   <div className="text-lg font-bold font-mono-tabular text-white mt-0.5">
@@ -653,7 +655,7 @@ export const WalletPage: React.FC = () => {
                             minute: '2-digit',
                             second: '2-digit',
                           })
-                      : livePrices.loading
+                      : activeDepositCoin === 'BTC' && livePrices.loading
                         ? 'Fetching...'
                         : 'Not set'}
                   </span>
@@ -738,7 +740,11 @@ export const WalletPage: React.FC = () => {
               )}
 
               <ol className="text-[11px] text-zinc-400 list-decimal list-inside space-y-0.5 pt-1">
-                <li>Enter your USD deposit amount and verify the live {activeDepositCoin} conversion below.</li>
+                <li>
+                  {activeDepositCoin === 'SOL'
+                    ? 'Enter your USD deposit amount and verify the calculated SOL amount below.'
+                    : 'Enter your USD deposit amount and verify the live BTC conversion below.'}
+                </li>
                 <li>Click <strong>Lock Quote &amp; Create Deposit</strong> to record your rate and crypto amount.</li>
                 <li>Send the exact {activeDepositCoin} amount to the address above, then submit your blockchain Transaction Hash (txHash).</li>
                 <li>Funds are credited to Main Balance only after on-chain verification &amp; confirmation.</li>
@@ -768,7 +774,9 @@ export const WalletPage: React.FC = () => {
                     <span className="font-mono-tabular font-bold text-[#AB9FF2]">
                       {liveConvertedCrypto !== null
                         ? `${liveConvertedCrypto.toFixed(cryptoDecimals)} ${activeDepositCoin}`
-                        : 'Waiting for live rate...'}
+                        : activeDepositCoin === 'SOL'
+                          ? 'Waiting for admin rate...'
+                          : 'Waiting for live rate...'}
                     </span>
                     {liveConvertedCrypto !== null && (
                       <button

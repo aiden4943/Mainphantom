@@ -359,12 +359,6 @@ service cloud.firestore {
                 && incoming().updatedAt == request.time
               ) ||
               (
-                existing().kycStatus != 'approved'
-                && incoming().kycStatus == 'pending'
-                && incoming().diff(existing()).affectedKeys().hasOnly(['kycStatus', 'updatedAt'])
-                && incoming().updatedAt == request.time
-              ) ||
-              (
                 incoming().kycStatus == existing().kycStatus
                 && incoming().diff(existing()).affectedKeys().hasOnly(['stats', 'updatedAt'])
                 && incoming().stats is map
@@ -1181,20 +1175,6 @@ service cloud.firestore {
           );
         allow delete: if false;
       }
-    }
-
-    // --- KYC Requests ---
-    match /kyc_requests/{kycId} {
-      allow get: if isValidId(kycId) && isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
-      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
-      allow create: if isValidId(kycId)
-        && isVerified()
-        && userIsNotBanned(request.auth.uid)
-        && incoming().uid == request.auth.uid
-        && incoming().status == 'pending'
-        && incoming().createdAt == request.time;
-      allow update: if isValidId(kycId) && isAdmin();
-      allow delete: if false;
     }
 
     // --- Support Tickets ---

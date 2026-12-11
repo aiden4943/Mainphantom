@@ -127,7 +127,7 @@ export const SupportPage: React.FC = () => {
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Support &amp; Help</h1>
         <p className="text-sm text-zinc-400">
-          Direct desk assistance for deposits, withdrawals, verification, and execution questions.
+          Direct desk assistance for deposits, withdrawals, communities, and execution questions.
         </p>
       </div>
 

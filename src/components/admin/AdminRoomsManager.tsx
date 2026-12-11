@@ -52,12 +52,24 @@ interface AdminRoomsManagerProps {
   isSiteAdmin: boolean;
   managedCommunityIds: string[];
   liveRooms: Record<string, CommunityState>;
+  pendingFeedRooms?: Array<{ id: string; name: string; count: number }>;
+}
+
+function getTimestampMillis(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof ts === 'number') return ts;
+  if (typeof ts === 'object' && ts !== null && 'toMillis' in ts) {
+    const fn = (ts as { toMillis?: () => number }).toMillis;
+    if (typeof fn === 'function') return fn.call(ts);
+  }
+  return 0;
 }
 
 export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   isSiteAdmin,
   managedCommunityIds,
   liveRooms,
+  pendingFeedRooms = [],
 }) => {
   const { settings } = useAuth();
   const { coins, getPrice } = useMarketPrices();
@@ -181,11 +193,16 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
       query(
         collection(db, 'communities_state', selectedRoomId, 'members'),
         where('status', '==', 'pending'),
-        orderBy('joinedAt', 'asc'),
         limit(100)
       ),
       (snap) => {
-        setPendingMembers(snap.docs.map((d) => d.data() as CommunityMember));
+        const list = snap.docs.map((d) => d.data() as CommunityMember);
+        list.sort(
+          (a, b) =>
+            getTimestampMillis(a.joinedAt || a.updatedAt) -
+            getTimestampMillis(b.joinedAt || b.updatedAt)
+        );
+        setPendingMembers(list);
       },
       (err) =>
         handleFirestoreError(
@@ -262,6 +279,50 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   const roomCounts = selectedRoomMeta
     ? getCommunityCounts(selectedRoomMeta.id, selectedRoomState)
     : { membersCount: 0, onlineCount: 0 };
+
+  const pendingRoomsDisplay = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; count: number }>();
+    for (const room of pendingRoomsList) {
+      const meta = availableRooms.find((r) => r.id === room.id);
+      map.set(room.id, {
+        id: room.id,
+        name: meta?.name || room.name || room.id,
+        count: Math.max(1, Number(room.pendingJoinCount || 1)),
+      });
+    }
+    for (const fr of pendingFeedRooms) {
+      if (!isSiteAdmin && !managedCommunityIds.includes(fr.id)) continue;
+      const existing = map.get(fr.id);
+      if (existing) {
+        existing.count = Math.max(existing.count, fr.count);
+      } else {
+        const meta = availableRooms.find((r) => r.id === fr.id);
+        map.set(fr.id, {
+          id: fr.id,
+          name: meta?.name || fr.name || fr.id,
+          count: Math.max(1, fr.count),
+        });
+      }
+    }
+    if (selectedRoomId && pendingMembers.length > 0) {
+      const meta = availableRooms.find((r) => r.id === selectedRoomId);
+      map.set(selectedRoomId, {
+        id: selectedRoomId,
+        name: meta?.name || selectedRoomState?.name || selectedRoomId,
+        count: pendingMembers.length,
+      });
+    }
+    return Array.from(map.values());
+  }, [
+    pendingRoomsList,
+    pendingFeedRooms,
+    availableRooms,
+    isSiteAdmin,
+    managedCommunityIds,
+    selectedRoomId,
+    selectedRoomState?.name,
+    pendingMembers.length,
+  ]);
 
   const ensureRoom = async () => {
     if (!selectedRoomMeta) return;
@@ -593,16 +654,15 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
           </form>
         )}
 
-        {pendingRoomsList.length > 0 && (
+        {pendingRoomsDisplay.length > 0 && (
           <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3 space-y-2">
             <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
               <Clock className="w-3.5 h-3.5" />
-              <span>Communities With Pending Join Requests ({pendingRoomsList.length})</span>
+              <span>Communities With Pending Join Requests ({pendingRoomsDisplay.length})</span>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {pendingRoomsList.map((room) => {
+              {pendingRoomsDisplay.map((room) => {
                 const active = selectedRoomId === room.id;
-                const meta = availableRooms.find((r) => r.id === room.id);
                 return (
                   <button
                     key={room.id}
@@ -614,13 +674,13 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                         : 'bg-[#14141B] border border-amber-500/35 text-amber-200 hover:border-amber-400'
                     }`}
                   >
-                    <span>{meta?.name || room.name || room.id}</span>
+                    <span>{room.name}</span>
                     <span
                       className={`font-mono-tabular px-1.5 py-0.5 rounded text-[10px] font-bold ${
                         active ? 'bg-[#0B0B0F]/20 text-[#0B0B0F]' : 'bg-amber-500/20 text-amber-300'
                       }`}
                     >
-                      {room.pendingJoinCount || 1}
+                      {room.count}
                     </span>
                   </button>
                 );

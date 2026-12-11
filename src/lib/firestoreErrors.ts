@@ -30,13 +30,13 @@ export function friendlyErrorMessage(raw: unknown): string {
   const msg = raw instanceof Error ? raw.message : String(raw || '');
   const lower = msg.toLowerCase();
   if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied')) {
-    return 'You do not have access to this view right now. Please check your verification or account status.';
+    return 'You do not have permission for this action right now. Please refresh or sign in again.';
   }
   if (lower.includes('signal not found')) {
     return 'This trading signal is no longer active.';
   }
   if (lower.includes('approved community membership required')) {
-    return 'Verify your account to unlock full community access.';
+    return 'Community admin approval is required for full community access.';
   }
   if (lower.includes('quota exceeded')) {
     return 'Service is temporarily busy. Please try again in a moment.';

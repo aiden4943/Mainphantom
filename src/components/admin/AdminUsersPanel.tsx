@@ -159,7 +159,7 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({ users, current
                 <div className="min-w-0">
                   <div className="text-sm font-semibold truncate">@{u.username}</div>
                   <div className="text-[11px] text-zinc-400 truncate">
-                    {u.role} · KYC {u.kycStatus}
+                    {u.role}
                   </div>
                 </div>
               </div>

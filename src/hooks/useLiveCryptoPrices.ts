@@ -22,7 +22,8 @@ const STALE_THRESHOLD_MS = 120_000;
 
 export function useLiveCryptoPrices(
   refreshSeconds = 30,
-  preferredCoin?: 'BTC' | 'SOL'
+  preferredCoin?: 'BTC' | 'SOL',
+  enabled = true
 ): LiveCryptoPricesState {
   const [btcUsd, setBtcUsd] = useState<number | null>(null);
   const [solUsd, setSolUsd] = useState<number | null>(null);
@@ -33,7 +34,7 @@ export function useLiveCryptoPrices(
   const [solUpdatedAtMs, setSolUpdatedAtMs] = useState<number | null>(null);
   const [fetchedAtMs, setFetchedAtMs] = useState<number | null>(null);
   const [provider, setProvider] = useState<string>('');
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(enabled);
   const [error, setError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const mountedRef = useRef(true);
@@ -46,6 +47,11 @@ export function useLiveCryptoPrices(
   const fetchPrices = useCallback(
     async (force = false) => {
       if (!mountedRef.current) return;
+      if (!enabled && !force) {
+        setLoading(false);
+        setError(null);
+        return;
+      }
       setLoading(true);
       try {
         const params = new URLSearchParams();
@@ -115,11 +121,18 @@ export function useLiveCryptoPrices(
         }
       }
     },
-    [preferredCoin]
+    [preferredCoin, enabled]
   );
 
   useEffect(() => {
     mountedRef.current = true;
+    if (!enabled) {
+      setLoading(false);
+      setError(null);
+      return () => {
+        mountedRef.current = false;
+      };
+    }
     void fetchPrices(false);
     const unsubAuth = onAuthStateChanged(auth, () => {
       void fetchPrices(false);
@@ -136,10 +149,10 @@ export function useLiveCryptoPrices(
       clearInterval(id);
       clearInterval(staleTimer);
     };
-  }, [fetchPrices, safeIntervalMs]);
+  }, [fetchPrices, safeIntervalMs, enabled]);
 
   const stale =
-    preferredCoin === 'SOL'
+    !enabled || preferredCoin === 'SOL'
       ? false
       : Boolean(error) ||
         (fetchedAtMs !== null &&

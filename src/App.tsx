@@ -71,7 +71,6 @@ const CommunitiesPage = lazyWithRetry(() => import('./pages/CommunitiesPage').th
 const CommunityRoomPage = lazyWithRetry(() => import('./pages/CommunityRoomPage').then((m) => ({ default: m.CommunityRoomPage })));
 const SignalsPage = lazyWithRetry(() => import('./pages/SignalsPage').then((m) => ({ default: m.SignalsPage })));
 const HowItWorksPage = lazyWithRetry(() => import('./pages/HowItWorksPage').then((m) => ({ default: m.HowItWorksPage })));
-const KycPage = lazyWithRetry(() => import('./pages/KycPage').then((m) => ({ default: m.KycPage })));
 const NotificationsPage = lazyWithRetry(() => import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
 const LeaderboardPage = lazyWithRetry(() => import('./pages/LeaderboardPage').then((m) => ({ default: m.LeaderboardPage })));
 const ReferralsPage = lazyWithRetry(() => import('./pages/ReferralsPage').then((m) => ({ default: m.ReferralsPage })));
@@ -151,7 +150,7 @@ const AppShell: React.FC = () => {
             <Route path="/communities/:communityId" element={<CommunityRoomPage />} />
             <Route path="/signals" element={<SignalsPage />} />
             <Route path="/how-it-works" element={<HowItWorksPage />} />
-            <Route path="/kyc" element={<KycPage />} />
+            <Route path="/kyc" element={<Navigate to="/communities" replace />} />
             <Route path="/leaderboard" element={<LeaderboardPage />} />
             <Route path="/referrals" element={<ReferralsPage />} />
             <Route path="/notifications" element={<NotificationsPage />} />

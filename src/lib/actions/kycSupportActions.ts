@@ -3,141 +3,23 @@ import {
   deleteDoc,
   doc,
   getDoc,
-  getDocs,
   increment,
-  limit,
-  query,
   runTransaction,
   serverTimestamp,
+  setDoc,
   updateDoc,
-  where,
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { getSeededCommunityCounts } from '../communityCounts';
-import { BOT_PERSONAS } from '../botContent';
 import {
   asActionError,
   createNotification,
   pushAdminFeed,
-  pushAuditLog,
   requireAuthUser,
   sanitizeId,
   sanitizeText,
 } from './common';
-
-export async function submitKyc(params: {
-  fullName: string;
-  country: string;
-  idType: string;
-  idNumber: string;
-  communityId: string;
-  communityName: string;
-  idPhotoData: string;
-  selfiePhotoData: string;
-}): Promise<{ kycId: string }> {
-  try {
-    const user = requireAuthUser();
-    const fullName = sanitizeText(params.fullName, 100);
-    const country = sanitizeText(params.country, 80);
-    const idType = sanitizeText(params.idType, 40);
-    const idNumber = sanitizeText(params.idNumber, 64);
-    const communityId = sanitizeId(params.communityId || 'btc-alpha-desk', 'community');
-    const communityName = sanitizeText(params.communityName, 80, 'Trading Community');
-    const idPhotoData = typeof params.idPhotoData === 'string' ? params.idPhotoData : '';
-    const selfiePhotoData = typeof params.selfiePhotoData === 'string' ? params.selfiePhotoData : '';
-
-    if (fullName.length < 2 || country.length < 2 || idNumber.length < 4) {
-      throw new Error('Please complete all required identity fields.');
-    }
-    if (!idPhotoData.startsWith('data:image/') || !selfiePhotoData.startsWith('data:image/')) {
-      throw new Error('Please upload valid ID and selfie photos.');
-    }
-    if (idPhotoData.length > 360000 || selfiePhotoData.length > 360000) {
-      throw new Error('Uploaded images are too large. Please retry with smaller photos.');
-    }
-
-    const userRef = doc(db, 'users', user.uid);
-    const userSnap = await getDoc(userRef);
-    if (!userSnap.exists()) throw new Error('User profile not found.');
-    const userData = userSnap.data();
-
-    const kycRef = doc(collection(db, 'kyc_requests'));
-    const userMemRef = doc(db, 'users', user.uid, 'memberships', communityId);
-    const roomMemRef = doc(db, 'communities_state', communityId, 'members', user.uid);
-
-    await runTransaction(db, async (tx) => {
-      const roomMemSnap = await tx.get(roomMemRef);
-      const currentStatus = roomMemSnap.exists() ? String(roomMemSnap.data().status || '') : '';
-      const skipMemUpdate = currentStatus === 'approved' || currentStatus === 'kicked';
-
-      tx.set(kycRef, {
-        uid: user.uid,
-        username: userData.username,
-        email: (user.email || '').toLowerCase(),
-        fullName,
-        country,
-        idType,
-        idNumber,
-        idPhotoData,
-        selfiePhotoData,
-        communityId,
-        communityName,
-        status: 'pending',
-        adminNote: '',
-        reviewedBy: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      if (userData.kycStatus !== 'approved') {
-        tx.update(userRef, {
-          kycStatus: 'pending',
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      if (!skipMemUpdate) {
-        tx.set(userMemRef, {
-          communityId,
-          status: 'pending',
-          role: 'member',
-          joinedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(roomMemRef, {
-          uid: user.uid,
-          username: userData.username,
-          avatar: userData.avatar || '',
-          status: 'pending',
-          role: 'member',
-          joinedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    });
-
-    await Promise.all([
-      createNotification({
-        uid: user.uid,
-        title: 'KYC & Community Request Submitted',
-        message: `Your verification for ${communityName} is under review.`,
-        type: 'kyc_pending',
-        link: '/kyc',
-      }),
-      pushAdminFeed({
-        category: 'kyc',
-        actorUid: user.uid,
-        actorUsername: String(userData.username),
-        summary: `@${userData.username} submitted KYC to join ${communityName}`,
-      }),
-    ]);
-
-    return { kycId: kycRef.id };
-  } catch (err) {
-    throw asActionError(err);
-  }
-}
 
 export async function requestCommunityJoin(params: {
   communityId: string;
@@ -149,7 +31,7 @@ export async function requestCommunityJoin(params: {
     const communityName = sanitizeText(params.communityName, 80, communityId);
     const userRef = doc(db, 'users', user.uid);
     const userSnap = await getDoc(userRef);
-    if (!userSnap.exists()) throw new Error('Profile not found.');
+    if (!userSnap.exists()) throw new Error('Profile not found. Please refresh and try again.');
     const userData = userSnap.data();
     if (userData.banned || userData.frozen) {
       throw new Error('Your account is currently restricted from joining communities.');
@@ -158,14 +40,12 @@ export async function requestCommunityJoin(params: {
     const userMemRef = doc(db, 'users', user.uid, 'memberships', communityId);
     const roomRef = doc(db, 'communities_state', communityId);
     const roomMemRef = doc(db, 'communities_state', communityId, 'members', user.uid);
-    const seed = getSeededCommunityCounts(communityId);
-    const joinDisplay = String(userData.displayName || userData.username || 'Trader');
+    const username = String(userData.username || 'trader');
 
     await runTransaction(db, async (tx) => {
-      const [roomMemSnap, userMemSnap, roomSnap] = await Promise.all([
+      const [roomMemSnap, userMemSnap] = await Promise.all([
         tx.get(roomMemRef),
         tx.get(userMemRef),
-        tx.get(roomRef),
       ]);
 
       const currentStatus = String(
@@ -182,8 +62,35 @@ export async function requestCommunityJoin(params: {
         throw new Error('You were removed from this community by an administrator.');
       }
 
-      if (!roomSnap.exists()) {
-        tx.set(roomRef, {
+      tx.set(userMemRef, {
+        communityId,
+        status: 'pending',
+        role: 'member',
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      tx.set(roomMemRef, {
+        uid: user.uid,
+        username,
+        avatar: userData.avatar || '',
+        status: 'pending',
+        role: 'member',
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    // Best-effort pending counter sync outside the core transaction so legacy rules never block join requests
+    try {
+      const roomSnap = await getDoc(roomRef);
+      if (roomSnap.exists()) {
+        await updateDoc(roomRef, {
+          pendingJoinCount: increment(1),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const seed = getSeededCommunityCounts(communityId);
+        await setDoc(roomRef, {
           id: communityId,
           name: communityName,
           locked: false,
@@ -199,35 +106,12 @@ export async function requestCommunityJoin(params: {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-      } else {
-        const curPending = Math.max(0, Number(roomSnap.data().pendingJoinCount || 0));
-        tx.update(roomRef, {
-          pendingJoinCount: curPending + 1,
-          updatedAt: serverTimestamp(),
-        });
       }
+    } catch {
+      // Non-fatal: admin feeds and member listeners still surface pending requests
+    }
 
-      tx.set(userMemRef, {
-        communityId,
-        status: 'pending',
-        role: 'member',
-        joinedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      tx.set(roomMemRef, {
-        uid: user.uid,
-        username: userData.username,
-        displayName: joinDisplay,
-        avatar: userData.avatar || '',
-        isBot: false,
-        status: 'pending',
-        role: 'member',
-        joinedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    });
-
-    await Promise.all([
+    await Promise.allSettled([
       createNotification({
         uid: user.uid,
         title: 'Join Request Submitted',
@@ -239,207 +123,12 @@ export async function requestCommunityJoin(params: {
       pushAdminFeed({
         category: 'community',
         actorUid: user.uid,
-        actorUsername: String(userData.username),
-        summary: `@${userData.username} requested to join ${communityName}`,
+        actorUsername: username,
+        summary: `@${username} requested to join ${communityName}`,
       }),
     ]);
 
     return { status: 'pending' };
-  } catch (err) {
-    throw asActionError(err);
-  }
-}
-
-export async function reviewKyc(params: {
-  kycId: string;
-  decision: 'approved' | 'rejected';
-  adminNote?: string;
-}): Promise<{ decision: 'approved' | 'rejected' }> {
-  try {
-    const user = requireAuthUser();
-    const kycId = sanitizeId(params.kycId, 'KYC request');
-    const decision = params.decision === 'approved' ? 'approved' : 'rejected';
-    const adminNote = sanitizeText(params.adminNote, 300, '');
-
-    const kycRef = doc(db, 'kyc_requests', kycId);
-    const adminSnap = await getDoc(doc(db, 'users', user.uid));
-    const adminUsername = String(adminSnap.data()?.username || 'Admin');
-
-    let targetUid = '';
-    let targetUsername = '';
-    let communityId = '';
-    let communityName = '';
-
-    await runTransaction(db, async (tx) => {
-      const kycSnap = await tx.get(kycRef);
-      if (!kycSnap.exists()) throw new Error('KYC request not found.');
-      const kyc = kycSnap.data();
-      if (kyc.status !== 'pending') {
-        throw new Error(`This KYC request was already ${kyc.status}.`);
-      }
-
-      targetUid = String(kyc.uid);
-      targetUsername = String(kyc.username);
-      communityId = String(kyc.communityId || 'btc-alpha-desk');
-      communityName = String(kyc.communityName || communityId);
-
-      const targetUserRef = doc(db, 'users', targetUid);
-      const userMemRef = doc(db, 'users', targetUid, 'memberships', communityId);
-      const roomRef = doc(db, 'communities_state', communityId);
-      const roomMemRef = doc(db, 'communities_state', communityId, 'members', targetUid);
-      const joinMsgRef = doc(db, 'communities_state', communityId, 'messages', `sys_join_${targetUid}`);
-      const [targetUserSnap, roomSnap, roomMemSnap, joinMsgSnap] = await Promise.all([
-        tx.get(targetUserRef),
-        tx.get(roomRef),
-        tx.get(roomMemRef),
-        tx.get(joinMsgRef),
-      ]);
-      const seed = getSeededCommunityCounts(communityId);
-      const joinDisplay = String(targetUserSnap.data()?.displayName || targetUsername);
-
-      tx.update(kycRef, {
-        status: decision,
-        adminNote,
-        reviewedBy: user.uid,
-        updatedAt: serverTimestamp(),
-      });
-
-      if (targetUserSnap.exists()) {
-        tx.update(targetUserRef, {
-          kycStatus: decision,
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      if (decision === 'approved') {
-        if (!roomSnap.exists()) {
-          tx.set(roomRef, {
-            id: communityId,
-            name: communityName,
-            locked: false,
-            memberBase: seed.memberBase,
-            onlineBase: seed.onlineBase,
-            botCount: 25,
-            activityLevel: 'medium',
-            rules: 'Respect fellow traders. No spam, phishing links, or unsolicited DMs.',
-            pinnedMessage: null,
-            leaseHolder: '',
-            leaseUntil: 0,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else if (!roomMemSnap.exists() || roomMemSnap.data().status !== 'approved') {
-          tx.update(roomRef, {
-            memberBase: increment(1),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        tx.set(userMemRef, {
-          communityId,
-          status: 'approved',
-          role: 'member',
-          joinedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        tx.set(roomMemRef, {
-          uid: targetUid,
-          username: targetUsername,
-          displayName: joinDisplay,
-          avatar: targetUserSnap.data()?.avatar || '',
-          isBot: false,
-          status: 'approved',
-          role: 'member',
-          joinedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-
-        if (!joinMsgSnap.exists()) {
-          tx.set(joinMsgRef, {
-            authorId: targetUid,
-            authorUsername: 'System',
-            authorAvatar: '',
-            isAdmin: false,
-            isBot: false,
-            isSystem: true,
-            systemEvent: 'member_join',
-            targetUid,
-            targetUsername,
-            text: `${joinDisplay} joined the group`,
-            visibleAt: Date.now(),
-            cancelled: false,
-            createdAt: serverTimestamp(),
-          });
-        }
-      } else {
-        tx.set(userMemRef, {
-          communityId,
-          status: 'rejected',
-          role: 'member',
-          updatedAt: serverTimestamp(),
-        });
-        if (roomMemSnap.exists()) {
-          tx.delete(roomMemRef);
-        }
-      }
-    });
-
-    if (decision === 'approved' && communityId) {
-      try {
-        const existingBotsSnap = await getDocs(
-          query(collection(db, 'communities_state', communityId, 'members'), where('isBot', '==', true), limit(1))
-        );
-        if (existingBotsSnap.empty) {
-          const botBatch = writeBatch(db);
-          const initialBots = BOT_PERSONAS.slice(0, 8);
-          for (const bot of initialBots) {
-            botBatch.set(doc(db, 'communities_state', communityId, 'members', bot.id), {
-              uid: bot.id,
-              username: bot.username,
-              displayName: bot.username,
-              avatar: '',
-              isBot: true,
-              botStyle: bot.style,
-              status: 'approved',
-              role: 'member',
-              joinedAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-          await botBatch.commit();
-        }
-      } catch {
-        // Non-fatal
-      }
-    }
-
-    await Promise.all([
-      createNotification({
-        uid: targetUid,
-        title: decision === 'approved' ? 'KYC Approved' : 'KYC Rejected',
-        message:
-          decision === 'approved'
-            ? `Your verification was approved! You now have full access to ${communityName}.`
-            : `Your KYC submission was declined. ${adminNote || 'Please re-submit clear documents.'}`,
-        type: decision === 'approved' ? 'kyc_approved' : 'kyc_rejected',
-        link: decision === 'approved' ? `/communities/${communityId}` : '/kyc',
-      }),
-      pushAuditLog({
-        adminUid: user.uid,
-        adminUsername,
-        action: `kyc_${decision}`,
-        targetId: kycId,
-        details: `${decision} KYC for @${targetUsername} (${communityName})${adminNote ? ` — ${adminNote}` : ''}`,
-      }),
-      pushAdminFeed({
-        category: 'kyc',
-        actorUid: user.uid,
-        actorUsername: adminUsername,
-        summary: `Admin @${adminUsername} ${decision} KYC for @${targetUsername}`,
-      }),
-    ]);
-
-    return { decision };
   } catch (err) {
     throw asActionError(err);
   }

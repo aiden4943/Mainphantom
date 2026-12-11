@@ -384,24 +384,6 @@ export interface CommunityMessage {
   failed?: boolean;
 }
 
-export interface KycRequest {
-  id: string;
-  uid: string;
-  username: string;
-  email: string;
-  fullName: string;
-  country: string;
-  idType: string;
-  idNumber: string;
-  idPhotoData: string;
-  selfiePhotoData: string;
-  communityId: string;
-  communityName: string;
-  status: 'pending' | 'approved' | 'rejected';
-  adminNote?: string;
-  createdAt?: unknown;
-}
-
 export interface SupportTicket {
   id: string;
   uid: string;

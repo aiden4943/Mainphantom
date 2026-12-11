@@ -8,7 +8,6 @@ import {
   Coins,
   Database,
   ExternalLink,
-  FileCheck2,
   HelpCircle,
   ImagePlus,
   LayoutDashboard,
@@ -47,7 +46,8 @@ import {
   updateSolDepositRate,
   verifyDepositOnChain,
 } from '../lib/actions/adminActions';
-import { closeTicket, replyTicket, reviewKyc } from '../lib/actions/kycSupportActions';
+import { closeTicket, replyTicket } from '../lib/actions/kycSupportActions';
+import { COMMUNITY_CATALOG } from '../lib/communityCatalog';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { formatDateTime, formatPrice, formatSignedUsd, formatUsd } from '../lib/format';
@@ -61,7 +61,6 @@ import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type {
   CommunityState,
   DepositRequest,
-  KycRequest,
   PlatformSettings,
   PositionRecord,
   SignalData,
@@ -77,7 +76,6 @@ type AdminTab =
   | 'users'
   | 'deposits'
   | 'withdrawals'
-  | 'kyc'
   | 'communities'
   | 'signals'
   | 'screenshots'
@@ -142,7 +140,6 @@ export const AdminPage: React.FC = () => {
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
-  const [kycs, setKycs] = useState<KycRequest[]>([]);
   const [openPositions, setOpenPositions] = useState<PositionRecord[]>([]);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [signalsList, setSignalsList] = useState<SignalData[]>([]);
@@ -155,9 +152,8 @@ export const AdminPage: React.FC = () => {
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [feedFilter, setFeedFilter] = useState<string>('all');
 
-  // Review note + KYC image preview
+  // Review note
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
-  const [previewKyc, setPreviewKyc] = useState<KycRequest | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   // Screenshot upload
@@ -196,12 +192,17 @@ export const AdminPage: React.FC = () => {
   const [solPreviewUsd, setSolPreviewUsd] = useState('70');
   const [pendingJoinRooms, setPendingJoinRooms] = useState<CommunityState[]>([]);
 
+  const shouldPollBtc =
+    (tab === 'deposits' && settings.depositCryptoCoin === 'BTC') ||
+    (tab === 'settings' && settingsDraft.depositCryptoCoin === 'BTC');
+
   const liveCrypto = useLiveCryptoPrices(
     settingsDraft.priceRefreshSeconds || settings.priceRefreshSeconds || 30,
-    settingsDraft.depositCryptoCoin || settings.depositCryptoCoin || 'BTC'
+    settingsDraft.depositCryptoCoin || settings.depositCryptoCoin || 'BTC',
+    shouldPollBtc
   );
 
-  useBodyScrollLock(Boolean(previewKyc || selectedSignalId));
+  useBodyScrollLock(Boolean(selectedSignalId));
 
   useEffect(() => {
     setSettingsDraft(settings);
@@ -262,11 +263,6 @@ export const AdminPage: React.FC = () => {
         query(collection(db, 'withdrawals'), orderBy('createdAt', 'desc'), limit(60)),
         (s) => setWithdrawals(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<WithdrawalRequest, 'id'>) }))),
         (e) => handleFirestoreError(e, OperationType.LIST, 'admin/withdrawals')
-      ),
-      onSnapshot(
-        query(collection(db, 'kyc_requests'), orderBy('createdAt', 'desc'), limit(60)),
-        (s) => setKycs(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<KycRequest, 'id'>) }))),
-        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/kyc_requests')
       ),
       onSnapshot(
         query(collection(db, 'positions'), where('status', '==', 'open'), orderBy('openedAt', 'desc'), limit(60)),
@@ -379,14 +375,65 @@ export const AdminPage: React.FC = () => {
     (d) => d.status === 'pending' || d.status === 'under_review'
   );
   const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
-  const pendingKycs = kycs.filter((k) => k.status === 'pending');
+
+  const feedPendingRooms = useMemo(() => {
+    const byName = new Map<string, { id: string; name: string }>();
+    for (const c of COMMUNITY_CATALOG) {
+      byName.set(c.name.toLowerCase(), { id: c.id, name: c.name });
+    }
+    for (const r of Object.values(liveRooms)) {
+      if (r.name) byName.set(r.name.toLowerCase(), { id: r.id, name: r.name });
+      byName.set(r.id.toLowerCase(), { id: r.id, name: r.name || r.id });
+    }
+
+    const pendingUsersByRoom = new Map<string, Set<string>>();
+    const chrono = [...feed].reverse();
+    for (const item of chrono) {
+      if (item.category !== 'community') continue;
+      const reqMatch = item.summary.match(/^@(\S+)\s+requested to join\s+(.+)$/);
+      if (reqMatch) {
+        const [, reqUser, roomLabel] = reqMatch;
+        const matched = byName.get(roomLabel.trim().toLowerCase());
+        const roomId = matched?.id || roomLabel.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+        const set = pendingUsersByRoom.get(roomId) || new Set<string>();
+        set.add(reqUser.toLowerCase());
+        pendingUsersByRoom.set(roomId, set);
+        continue;
+      }
+      const revMatch = item.summary.match(/^@\S+\s+(?:approved|rejected)\s+@(\S+?)'s join request for\s+(.+)$/);
+      if (revMatch) {
+        const [, targetUser, roomLabel] = revMatch;
+        const matched = byName.get(roomLabel.trim().toLowerCase());
+        const roomId = matched?.id || roomLabel.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+        pendingUsersByRoom.get(roomId)?.delete(targetUser.toLowerCase());
+      }
+    }
+
+    const result: Array<{ id: string; name: string; count: number }> = [];
+    for (const [id, set] of pendingUsersByRoom.entries()) {
+      if (set.size === 0) continue;
+      const cat = COMMUNITY_CATALOG.find((c) => c.id === id);
+      const name = liveRooms[id]?.name || cat?.name || id;
+      result.push({ id, name, count: set.size });
+    }
+    return result;
+  }, [feed, liveRooms]);
+
   const pendingRoomJoinTotal = useMemo(() => {
     const allowed = new Set(managedCommunityIds);
-    return pendingJoinRooms.reduce((sum, r) => {
-      if (!isSiteAdmin && !allowed.has(r.id)) return sum;
-      return sum + Math.max(0, Number(r.pendingJoinCount || 0));
-    }, 0);
-  }, [pendingJoinRooms, isSiteAdmin, managedCommunityIds]);
+    const countsById = new Map<string, number>();
+    for (const r of pendingJoinRooms) {
+      if (!isSiteAdmin && !allowed.has(r.id)) continue;
+      countsById.set(r.id, Math.max(0, Number(r.pendingJoinCount || 0)));
+    }
+    for (const fr of feedPendingRooms) {
+      if (!isSiteAdmin && !allowed.has(fr.id)) continue;
+      countsById.set(fr.id, Math.max(countsById.get(fr.id) || 0, fr.count));
+    }
+    let total = 0;
+    for (const val of countsById.values()) total += val;
+    return total;
+  }, [pendingJoinRooms, feedPendingRooms, isSiteAdmin, managedCommunityIds]);
   const visibleSignals = isSiteAdmin
     ? signalsList
     : signalsList.filter((s) => managedCommunityIds.includes(s.communityId));
@@ -440,23 +487,6 @@ export const AdminPage: React.FC = () => {
       showToast(`Withdrawal ${decision}.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to review withdrawal.', 'error');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleReviewKyc = async (kycId: string, decision: 'approved' | 'rejected') => {
-    setBusyId(kycId);
-    try {
-      await reviewKyc({
-        kycId,
-        decision,
-        adminNote: reviewNotes[kycId] || '',
-      });
-      setPreviewKyc(null);
-      showToast(`KYC ${decision}.`, 'success');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to review KYC.', 'error');
     } finally {
       setBusyId(null);
     }
@@ -602,6 +632,17 @@ export const AdminPage: React.FC = () => {
       return;
     }
 
+    const trimmedSolRate = solRateInput.trim();
+    let parsedSolRate: number | undefined;
+    if (trimmedSolRate !== '') {
+      const rateNum = Number(trimmedSolRate);
+      if (!Number.isFinite(rateNum) || rateNum < 0.01 || rateNum > 10_000_000) {
+        showToast('Enter a valid manual SOL/USD deposit rate greater than $0.', 'error');
+        return;
+      }
+      parsedSolRate = rateNum;
+    }
+
     setBusyId('settings');
     try {
       const parsedDurations = durationsInput
@@ -611,9 +652,15 @@ export const AdminPage: React.FC = () => {
 
       await updatePlatformSettings({
         ...settingsDraft,
+        ...(parsedSolRate !== undefined ? { solUsdRate: parsedSolRate } : {}),
         defaultSignalDurations: parsedDurations.length > 0 ? parsedDurations : [5, 15, 30, 60],
       });
-      showToast('Platform settings saved.', 'success');
+      showToast(
+        parsedSolRate !== undefined
+          ? `Platform settings & SOL rate ($${parsedSolRate.toLocaleString('en-US')}) saved.`
+          : 'Platform settings saved.',
+        'success'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to save settings.', 'error');
     } finally {
@@ -621,8 +668,8 @@ export const AdminPage: React.FC = () => {
     }
   };
 
-  const handleSaveSolRate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSaveSolRate = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     const rate = Number(solRateInput);
     if (!Number.isFinite(rate) || rate < 0.01 || rate > 10_000_000) {
       showToast('Enter a valid SOL/USD exchange rate greater than $0.', 'error');
@@ -635,7 +682,6 @@ export const AdminPage: React.FC = () => {
         `SOL/USD exchange rate saved: 1 SOL = $${rate.toLocaleString('en-US')} USD.`,
         'success'
       );
-      await liveCrypto.refresh(true);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to save SOL/USD rate.', 'error');
     } finally {
@@ -701,7 +747,6 @@ export const AdminPage: React.FC = () => {
           { id: 'users', label: 'Users', icon: Users, badge: users.length },
           { id: 'deposits', label: 'Deposits', icon: Wallet, badge: pendingDeposits.length },
           { id: 'withdrawals', label: 'Withdrawals', icon: Wallet, badge: pendingWithdrawals.length },
-          { id: 'kyc', label: 'KYC', icon: FileCheck2, badge: pendingKycs.length },
           { id: 'communities', label: 'Communities', icon: MessageSquare, badge: pendingRoomJoinTotal },
           { id: 'signals', label: 'Signals', icon: Radio, badge: activeSignalsCount },
           { id: 'screenshots', label: 'Screenshots', icon: ImagePlus },
@@ -720,7 +765,7 @@ export const AdminPage: React.FC = () => {
     { label: 'Users', count: users.length, color: '#AB9FF2' },
     { label: 'Deposits', count: deposits.length, color: '#22C55E' },
     { label: 'Withdraws', count: withdrawals.length, color: '#F59E0B' },
-    { label: 'KYC', count: kycs.length, color: '#38BDF8' },
+    { label: 'Signals', count: signalsList.length, color: '#38BDF8' },
     { label: 'Open Pos', count: openPositions.length, color: '#EC4899' },
     { label: 'Trades', count: trades.length, color: '#14F195' },
   ];
@@ -742,7 +787,7 @@ export const AdminPage: React.FC = () => {
           </div>
           <p className="text-sm text-zinc-400">
             {isSiteAdmin
-              ? 'Full operational control across balances, markets, verification, desks, and live activity.'
+              ? 'Full operational control across balances, markets, communities, and live activity.'
               : `Managing ${managedCommunityIds.length} assigned trading communities.`}
           </p>
         </div>
@@ -809,9 +854,9 @@ export const AdminPage: React.FC = () => {
               </div>
             </div>
             <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4">
-              <div className="text-xs text-zinc-400">Pending KYC</div>
+              <div className="text-xs text-zinc-400">Pending Joins</div>
               <div className="text-2xl font-bold font-mono-tabular text-[#AB9FF2] mt-1">
-                {pendingKycs.length}
+                {pendingRoomJoinTotal}
               </div>
             </div>
             <div className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4">
@@ -878,7 +923,6 @@ export const AdminPage: React.FC = () => {
                   <option value="withdrawal">Withdrawals</option>
                   <option value="community">Communities</option>
                   <option value="settings">Rate &amp; Settings</option>
-                  <option value="kyc">KYC</option>
                   <option value="signal">Signals</option>
                   <option value="auth">Signups</option>
                 </select>
@@ -946,19 +990,27 @@ export const AdminPage: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-3 text-xs">
               <div className="rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 py-2 font-mono-tabular">
-                <div className="text-[10px] text-zinc-400">Active Deposit Rates</div>
+                <div className="text-[10px] text-zinc-400">
+                  {settings.depositCryptoCoin === 'SOL'
+                    ? 'SOL Deposit Rate (Admin Configured Rate)'
+                    : 'BTC Deposit Rate (Live Market Feed)'}
+                </div>
                 <div className="font-semibold text-white">
-                  SOL (Admin):{' '}
-                  {settings.solUsdRate && settings.solUsdRate > 0
-                    ? formatUsd(settings.solUsdRate)
-                    : 'Not Configured'}{' '}
-                  · BTC (Live): {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : 'Unavailable'}
+                  {settings.depositCryptoCoin === 'SOL' ? (
+                    settings.solUsdRate && settings.solUsdRate > 0 ? (
+                      `1 SOL = ${formatUsd(settings.solUsdRate)}`
+                    ) : (
+                      'Not Configured'
+                    )
+                  ) : (
+                    <>1 BTC = {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : 'Unavailable'}</>
+                  )}
                 </div>
                 <div className="text-[10px] text-zinc-500">
                   {settings.depositCryptoCoin === 'SOL'
                     ? settings.solRateUpdatedAtMs
-                      ? `Admin Rate Updated ${formatDateTime(settings.solRateUpdatedAtMs)}`
-                      : 'SOL/USD rate not configured yet'
+                      ? `Updated ${formatDateTime(settings.solRateUpdatedAtMs)}`
+                      : 'Set manual SOL/USD rate below'
                     : liveCrypto.fetchedAtMs
                       ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)}`
                       : liveCrypto.loading
@@ -966,14 +1018,16 @@ export const AdminPage: React.FC = () => {
                         : 'No live snapshot'}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => void liveCrypto.refresh(true)}
-                className="min-h-[38px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${liveCrypto.loading ? 'animate-spin' : ''}`} />
-                <span>Refresh</span>
-              </button>
+              {settings.depositCryptoCoin === 'BTC' && (
+                <button
+                  type="button"
+                  onClick={() => void liveCrypto.refresh(true)}
+                  className="min-h-[38px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${liveCrypto.loading ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setTab('settings')}
@@ -1312,152 +1366,13 @@ export const AdminPage: React.FC = () => {
         </div>
       )}
 
-      {/* TAB: KYC QUEUE */}
-      {isSiteAdmin && tab === 'kyc' && (
-        <div className="space-y-4">
-          {kycs.length === 0 ? (
-            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center text-sm text-zinc-400">
-              No KYC submissions yet.
-            </div>
-          ) : (
-            kycs.map((k) => (
-              <div
-                key={k.id}
-                className="rounded-2xl bg-[#14141B] border border-[#23232F] p-4 flex flex-wrap items-center justify-between gap-4"
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-white">{k.fullName}</span>
-                    <span className="text-xs text-[#AB9FF2]">@{k.username}</span>
-                    <span className="text-xs capitalize text-zinc-400">({k.status})</span>
-                  </div>
-                  <div className="text-xs text-zinc-400">
-                    {k.country} · {k.idType} #{k.idNumber} · Community: {k.communityName}
-                  </div>
-                  <div className="text-[11px] text-zinc-500">{formatDateTime(k.createdAt)}</div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setPreviewKyc(k)}
-                    className="min-h-[38px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold"
-                  >
-                    Inspect Docs
-                  </button>
-
-                  {k.status === 'pending' && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={busyId === k.id}
-                        onClick={() => void handleReviewKyc(k.id, 'approved')}
-                        className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold"
-                      >
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyId === k.id}
-                        onClick={() => void handleReviewKyc(k.id, 'rejected')}
-                        className="min-h-[38px] px-3.5 rounded-xl bg-red-500/15 text-red-400 text-xs font-bold"
-                      >
-                        Reject
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-            ))
-          )}
-
-          {previewKyc && (
-            <div
-              onClick={() => setPreviewKyc(null)}
-              className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overscroll-none"
-            >
-              <div
-                onClick={(e) => e.stopPropagation()}
-                className="max-w-2xl w-full rounded-3xl bg-[#14141B] border border-[#2C2C3D] p-5 space-y-4 max-h-[90dvh] overflow-y-auto ios-scroll"
-              >
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="font-bold">
-                      {previewKyc.fullName} (@{previewKyc.username})
-                    </h3>
-                    <p className="text-xs text-zinc-400">
-                      {previewKyc.idType} #{previewKyc.idNumber} · {previewKyc.country}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewKyc(null)}
-                    className="p-2 rounded-xl bg-[#1C1C26]"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <div className="text-xs text-zinc-400 mb-1">ID Document</div>
-                    <img
-                      src={previewKyc.idPhotoData}
-                      alt="ID Document"
-                      className="w-full h-56 object-contain rounded-2xl bg-[#0B0B0F]"
-                    />
-                  </div>
-                  <div>
-                    <div className="text-xs text-zinc-400 mb-1">Selfie</div>
-                    <img
-                      src={previewKyc.selfiePhotoData}
-                      alt="Selfie"
-                      className="w-full h-56 object-contain rounded-2xl bg-[#0B0B0F]"
-                    />
-                  </div>
-                </div>
-
-                {previewKyc.status === 'pending' && (
-                  <div className="flex flex-wrap items-center gap-2 pt-2">
-                    <input
-                      type="text"
-                      value={reviewNotes[previewKyc.id] || ''}
-                      onChange={(e) =>
-                        setReviewNotes((p) => ({ ...p, [previewKyc.id]: e.target.value }))
-                      }
-                      placeholder="Optional rejection / approval note"
-                      className="flex-1 min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
-                    />
-                    <button
-                      type="button"
-                      disabled={busyId === previewKyc.id}
-                      onClick={() => void handleReviewKyc(previewKyc.id, 'approved')}
-                      className="min-h-[40px] px-4 rounded-xl bg-[#22C55E] text-[#0B0B0F] font-bold text-xs"
-                    >
-                      Approve &amp; Grant Access
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyId === previewKyc.id}
-                      onClick={() => void handleReviewKyc(previewKyc.id, 'rejected')}
-                      className="min-h-[40px] px-4 rounded-xl bg-red-500/20 text-red-400 font-bold text-xs"
-                    >
-                      Reject
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
       {/* TAB: COMMUNITIES */}
       {tab === 'communities' && (
         <AdminRoomsManager
           isSiteAdmin={isSiteAdmin}
           managedCommunityIds={managedCommunityIds}
           liveRooms={liveRooms}
+          pendingFeedRooms={feedPendingRooms}
         />
       )}
 
@@ -2243,13 +2158,13 @@ export const AdminPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Admin-Controlled Live Crypto Deposit Configuration */}
+            {/* Admin-Controlled Crypto Deposit Configuration */}
             <div className="rounded-2xl bg-[#1C1C26]/70 border border-[#2C2C3D] p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-white">Crypto Deposit Configuration</h3>
                   <p className="text-[11px] text-zinc-400">
-                    Only one cryptocurrency can be active at a time. SOL uses the Admin Configured Rate; BTC streams from live market feeds.
+                    Only one cryptocurrency can be active at a time. SOL uses your manual Admin Configured Rate (no live market feed); BTC uses live market feeds.
                   </p>
                 </div>
                 <button
@@ -2272,39 +2187,54 @@ export const AdminPage: React.FC = () => {
 
               {/* Active Rate Bar */}
               <div className="rounded-xl bg-[#14141B] border border-[#23232F] p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="space-y-0.5 font-mono-tabular">
-                  <div className="text-white font-semibold">
-                    SOL/USD (Admin):{' '}
-                    <span className="text-[#AB9FF2]">
-                      {settings.solUsdRate && settings.solUsdRate > 0
-                        ? formatUsd(settings.solUsdRate)
-                        : 'Not Configured'}
-                    </span>{' '}
-                    · BTC/USD:{' '}
-                    <span className="text-[#22C55E]">
-                      {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : liveCrypto.loading ? 'Loading...' : 'Unavailable'}
+                {settingsDraft.depositCryptoCoin === 'SOL' ? (
+                  <>
+                    <div className="space-y-0.5 font-mono-tabular">
+                      <div className="text-white font-semibold">
+                        Active SOL/USD Deposit Rate:{' '}
+                        <span className="text-[#AB9FF2]">
+                          {settings.solUsdRate && settings.solUsdRate > 0
+                            ? `1 SOL = ${formatUsd(settings.solUsdRate)}`
+                            : 'Not Configured'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        {settings.solRateUpdatedAtMs
+                          ? `Source: Admin Configured Rate · Updated ${formatDateTime(settings.solRateUpdatedAtMs)}${settings.solRateUpdatedBy ? ` (@${settings.solRateUpdatedBy})` : ''}`
+                          : 'Source: Admin Configured Rate · Enter manual SOL/USD price below'}
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-[11px] font-bold">
+                      Manual Admin Rate
                     </span>
-                  </div>
-                  <div className="text-[11px] text-zinc-400">
-                    {settingsDraft.depositCryptoCoin === 'SOL'
-                      ? settings.solRateUpdatedAtMs
-                        ? `Admin Configured Rate · Updated ${formatDateTime(settings.solRateUpdatedAtMs)}`
-                        : 'Set SOL/USD exchange rate in Deposit Rate Management'
-                      : liveCrypto.fetchedAtMs
-                        ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)} · Provider: ${liveCrypto.provider}`
-                        : liveCrypto.loading
-                          ? 'Contacting market price API...'
-                          : 'Awaiting valid live market price'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void liveCrypto.refresh(true)}
-                  className="min-h-[34px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold flex items-center gap-1"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${liveCrypto.loading ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
-                </button>
+                  </>
+                ) : (
+                  <>
+                    <div className="space-y-0.5 font-mono-tabular">
+                      <div className="text-white font-semibold">
+                        Live BTC/USD Market Rate:{' '}
+                        <span className="text-[#22C55E]">
+                          {liveCrypto.btcUsd ? formatUsd(liveCrypto.btcUsd) : liveCrypto.loading ? 'Loading...' : 'Unavailable'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-400">
+                        {liveCrypto.fetchedAtMs
+                          ? `Updated ${formatDateTime(liveCrypto.fetchedAtMs)} · Provider: ${liveCrypto.provider}`
+                          : liveCrypto.loading
+                            ? 'Contacting market price API...'
+                            : 'Awaiting valid live market price'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void liveCrypto.refresh(true)}
+                      className="min-h-[34px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${liveCrypto.loading ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </>
+                )}
               </div>
 
               {settingsDraft.depositCryptoCoin === 'SOL' &&
@@ -2312,7 +2242,7 @@ export const AdminPage: React.FC = () => {
                   <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-3 py-2 text-xs text-amber-200 flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0" />
                     <span>
-                      SOL is active, but the SOL/USD exchange rate is not configured yet. Configure it in Deposit Rate Management below or in the Deposits tab.
+                      SOL is selected, but no manual SOL/USD rate is saved yet. Enter the price per 1 SOL below and click Save SOL Rate or Save Platform Settings.
                     </span>
                   </div>
                 )}
@@ -2396,22 +2326,71 @@ export const AdminPage: React.FC = () => {
                 </div>
               </div>
 
-              <div>
-                <label className="text-xs text-zinc-400">Price Refresh Interval (seconds, 10–300)</label>
-                <input
-                  type="number"
-                  min={10}
-                  max={300}
-                  value={settingsDraft.priceRefreshSeconds}
-                  onChange={(e) =>
-                    setSettingsDraft((p) => ({
-                      ...p,
-                      priceRefreshSeconds: Number(e.target.value),
-                    }))
-                  }
-                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
-                />
+              {/* Manual SOL / USD Deposit Price right inside Crypto Deposit Configuration */}
+              <div className="rounded-xl bg-[#14141B] border border-[#AB9FF2]/30 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-white">
+                      Manual SOL / USD Deposit Price ($ per 1 SOL)
+                    </div>
+                    <div className="text-[11px] text-zinc-400">
+                      Replaces live market pricing for all SOL deposits (SOL Amount = USD &divide; Manual Rate).
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-lg bg-[#22C55E]/15 text-[#4ADE80] text-[10px] font-bold">
+                    Admin Configured Rate
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="flex-1 min-w-[180px]">
+                    <input
+                      type="number"
+                      step="any"
+                      min={0.01}
+                      value={solRateInput}
+                      onChange={(e) => setSolRateInput(e.target.value)}
+                      placeholder="Enter USD price per 1 SOL"
+                      className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyId === 'solRate'}
+                    onClick={() => void handleSaveSolRate()}
+                    className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-xs disabled:opacity-60"
+                  >
+                    {busyId === 'solRate' ? 'Saving...' : 'Save SOL Rate'}
+                  </button>
+                </div>
+                {Number(solRateInput) > 0 && (
+                  <div className="text-[11px] font-mono-tabular text-zinc-400">
+                    Preview: $100 USD ={' '}
+                    <span className="text-[#AB9FF2] font-semibold">
+                      {(100 / Number(solRateInput)).toFixed(6)} SOL
+                    </span>
+                    {' '}at 1 SOL = {formatUsd(Number(solRateInput))}
+                  </div>
+                )}
               </div>
+
+              {settingsDraft.depositCryptoCoin === 'BTC' && (
+                <div>
+                  <label className="text-xs text-zinc-400">BTC Live Price Refresh Interval (seconds, 10–300)</label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={300}
+                    value={settingsDraft.priceRefreshSeconds}
+                    onChange={(e) =>
+                      setSettingsDraft((p) => ({
+                        ...p,
+                        priceRefreshSeconds: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full min-h-[40px] mt-1 rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
+                  />
+                </div>
+              )}
             </div>
 
             <button

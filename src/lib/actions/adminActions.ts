@@ -812,6 +812,7 @@ export async function updatePlatformSettings(params: {
   depositCryptoActive?: boolean;
   btcDepositAddress?: string;
   solDepositAddress?: string;
+  solUsdRate?: number | null;
   priceRefreshSeconds?: number;
   startingBonus: number;
   referralBonus: number;
@@ -888,6 +889,41 @@ export async function updatePlatformSettings(params: {
         : btcDepositAddress || sanitizeText(params.depositAddress, 256, '');
     const activeNetwork = depositCryptoCoin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)';
 
+    const settingsRef = doc(db, 'settings', 'platform');
+    let solRatePatch: {
+      solUsdRate?: number;
+      solRateUpdatedAtMs?: number;
+      solRateUpdatedBy?: string;
+    } = {};
+    let solRateChangeDetails: { prevText: string; nextRate: number } | null = null;
+
+    if (
+      params.solUsdRate !== undefined &&
+      params.solUsdRate !== null &&
+      String(params.solUsdRate).trim() !== ''
+    ) {
+      const parsedSolRate = Number(
+        safeNum(params.solUsdRate, 0.01, 10_000_000, 'SOL/USD exchange rate').toFixed(6)
+      );
+      const prevSnap = await getDoc(settingsRef);
+      const prevRaw = prevSnap.exists() ? Number(prevSnap.data().solUsdRate) : NaN;
+      const changed = !Number.isFinite(prevRaw) || Math.abs(prevRaw - parsedSolRate) > 0.000001;
+      if (changed) {
+        solRatePatch = {
+          solUsdRate: parsedSolRate,
+          solRateUpdatedAtMs: Date.now(),
+          solRateUpdatedBy: adminUsername,
+        };
+        solRateChangeDetails = {
+          prevText:
+            Number.isFinite(prevRaw) && prevRaw > 0
+              ? `$${prevRaw.toLocaleString('en-US')}`
+              : 'Unset',
+          nextRate: parsedSolRate,
+        };
+      }
+    }
+
     const nextSettings = {
       minDeposit: safeNum(params.minDeposit, 1, 100000, 'min deposit'),
       maxDeposit: safeNum(params.maxDeposit, 10, 10000000, 'max deposit'),
@@ -911,20 +947,42 @@ export async function updatePlatformSettings(params: {
       depositCryptoActive,
       btcDepositAddress,
       solDepositAddress,
+      ...solRatePatch,
       priceRefreshSeconds: Math.round(priceRefreshSeconds),
       startingBonus: safeNum(params.startingBonus, 0, 10000, 'starting bonus'),
       referralBonus: safeNum(params.referralBonus, 0, 5000, 'referral bonus'),
       maintenanceMode: Boolean(params.maintenanceMode),
       updatedAt: serverTimestamp(),
     };
-    await setDoc(doc(db, 'settings', 'platform'), nextSettings, { merge: true });
-    await pushAuditLog({
-      adminUid: user.uid,
-      adminUsername,
-      action: 'update_settings',
-      targetId: 'platform',
-      details: `Updated platform settings (deposit ${depositCryptoCoin} ${depositCryptoActive ? 'active' : 'paused'}, refresh ${Math.round(priceRefreshSeconds)}s)`,
-    });
+    await setDoc(settingsRef, nextSettings, { merge: true });
+
+    const postSaves: Promise<unknown>[] = [
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'update_settings',
+        targetId: 'platform',
+        details: `Updated platform settings (deposit ${depositCryptoCoin} ${depositCryptoActive ? 'active' : 'paused'}, refresh ${Math.round(priceRefreshSeconds)}s)`,
+      }),
+    ];
+    if (solRateChangeDetails) {
+      postSaves.push(
+        pushAuditLog({
+          adminUid: user.uid,
+          adminUsername,
+          action: 'update_sol_deposit_rate',
+          targetId: 'platform',
+          details: `SOL/USD rate changed from ${solRateChangeDetails.prevText} to $${solRateChangeDetails.nextRate.toLocaleString('en-US')}`,
+        }),
+        pushAdminFeed({
+          category: 'settings',
+          actorUid: user.uid,
+          actorUsername: adminUsername,
+          summary: `@${adminUsername} updated SOL/USD deposit rate to $${solRateChangeDetails.nextRate.toLocaleString('en-US')}`,
+        })
+      );
+    }
+    await Promise.all(postSaves);
   } catch (err) {
     throw asActionError(err);
   }

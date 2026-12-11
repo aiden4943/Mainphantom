@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Award, Settings, ShieldCheck, TrendingUp, Wallet } from 'lucide-react';
+import { Award, Settings, TrendingUp, Wallet } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import { UserAvatar } from '../components/Avatar';
@@ -65,13 +65,6 @@ export const ProfilePage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Link
-            to="/kyc"
-            className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold flex items-center gap-1.5 hover:border-[#AB9FF2]"
-          >
-            <ShieldCheck className="w-4 h-4 text-[#22C55E]" />
-            <span>KYC: {profile?.kycStatus || 'none'}</span>
-          </Link>
           <Link
             to="/settings"
             className="min-h-[40px] px-3.5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold flex items-center gap-1.5"

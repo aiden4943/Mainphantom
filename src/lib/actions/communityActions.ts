@@ -1517,6 +1517,8 @@ export async function reviewCommunityJoinRequest(params: {
       );
       roomName = String(roomSnap.data()?.name || communityId);
 
+      let hadRoomPendingCount = false;
+
       if (!roomSnap.exists()) {
         tx.set(roomRef, {
           id: communityId,
@@ -1535,16 +1537,14 @@ export async function reviewCommunityJoinRequest(params: {
           updatedAt: serverTimestamp(),
         });
       } else {
-        const nextPendingCount = Math.max(0, Number(roomSnap.data().pendingJoinCount || 1) - 1);
-        const nextMemberBase =
-          decision === 'approved'
-            ? Number(roomSnap.data().memberBase || seed.memberBase) + 1
-            : Number(roomSnap.data().memberBase || seed.memberBase);
-        tx.update(roomRef, {
-          pendingJoinCount: nextPendingCount,
-          memberBase: nextMemberBase,
-          updatedAt: serverTimestamp(),
-        });
+        hadRoomPendingCount = Number(roomSnap.data().pendingJoinCount || 0) > 0;
+        if (decision === 'approved') {
+          const nextMemberBase = Number(roomSnap.data().memberBase || seed.memberBase) + 1;
+          tx.update(roomRef, {
+            memberBase: nextMemberBase,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
 
       tx.set(
@@ -1592,7 +1592,21 @@ export async function reviewCommunityJoinRequest(params: {
           createdAt: serverTimestamp(),
         });
       }
+
+      return hadRoomPendingCount;
     });
+
+    try {
+      const latestRoom = await getDoc(roomRef);
+      if (latestRoom.exists() && Number(latestRoom.data().pendingJoinCount || 0) > 0) {
+        await updateDoc(roomRef, {
+          pendingJoinCount: Math.max(0, Number(latestRoom.data().pendingJoinCount || 1) - 1),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
 
     await Promise.all([
       createNotification({

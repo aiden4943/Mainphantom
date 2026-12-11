@@ -18,7 +18,6 @@ import {
   Receipt,
   Settings,
   ShieldAlert,
-  ShieldCheck,
   Trophy,
   Wallet,
   X,
@@ -55,7 +54,6 @@ const SIDEBAR_ITEMS: NavLinkItem[] = [
   { to: '/leaderboard', label: 'Leaderboard', icon: Trophy },
   { to: '/referrals', label: 'Referrals', icon: Gift },
   { to: '/notifications', label: 'Notifications', icon: Bell },
-  { to: '/kyc', label: 'KYC Verification', icon: ShieldCheck },
   { to: '/support', label: 'Support & Help', icon: HelpCircle },
   { to: '/settings', label: 'Settings', icon: Settings },
   { to: '/admin', label: 'Admin Panel', icon: ShieldAlert, adminOnly: true },
@@ -221,7 +219,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold truncate">@{profile?.username || 'trader'}</div>
             <div className="text-xs text-zinc-400 flex items-center gap-1.5">
-              <span>KYC: {profile?.kycStatus || 'none'}</span>
+              <span>{profile?.frozen ? 'Account Frozen' : 'Active Trader'}</span>
               {isAnyAdmin && (
                 <>
                   <span>·</span>

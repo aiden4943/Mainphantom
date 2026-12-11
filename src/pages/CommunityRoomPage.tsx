@@ -350,15 +350,26 @@ export const CommunityRoomPage: React.FC = () => {
       setPendingMembers([]);
       return;
     }
+    const toMs = (ts: unknown): number => {
+      if (typeof ts === 'number') return ts;
+      if (typeof ts === 'object' && ts !== null && 'toMillis' in ts) {
+        const fn = (ts as { toMillis?: () => number }).toMillis;
+        if (typeof fn === 'function') return fn.call(ts);
+      }
+      return 0;
+    };
     const unsubPending = onSnapshot(
       query(
         collection(db, 'communities_state', communityId, 'members'),
         where('status', '==', 'pending'),
-        orderBy('joinedAt', 'asc'),
         limit(100)
       ),
       (snap) => {
-        setPendingMembers(snap.docs.map((d) => d.data() as CommunityMember));
+        const list = snap.docs.map((d) => d.data() as CommunityMember);
+        list.sort(
+          (a, b) => toMs(a.joinedAt || a.updatedAt) - toMs(b.joinedAt || b.updatedAt)
+        );
+        setPendingMembers(list);
       },
       (err) =>
         handleFirestoreError(
