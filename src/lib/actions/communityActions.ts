@@ -302,8 +302,9 @@ export async function syncCommunityBots(params: {
           if (!uSnap.exists()) {
             const seedHash = bot.username.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
             const totalTrades = 8 + (seedHash % 38);
-            const wins = Math.max(3, Math.round(totalTrades * 0.65));
+            const winningTrades = Math.max(3, Math.round(totalTrades * 0.65));
             const totalProfit = Number((120 + (seedHash % 24) * 135.4).toFixed(2));
+            const bestTrade = Number((45 + (seedHash % 18) * 28.5).toFixed(2));
             userBatch.set(uRef, {
               uid: bot.id,
               username: bot.username,
@@ -320,9 +321,9 @@ export async function syncCommunityBots(params: {
               following: [],
               stats: {
                 totalTrades,
-                wins,
+                winningTrades,
                 totalProfit,
-                winRate: Number(((wins / Math.max(1, totalTrades)) * 100).toFixed(1)),
+                bestTrade,
               },
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -453,7 +454,7 @@ export async function addCommunityBot(params: {
             referredBy: '',
             watchlist: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSD'],
             following: [],
-            stats: { totalTrades: 12, wins: 8, totalProfit: 420.5, winRate: 66.7 },
+            stats: { totalTrades: 12, winningTrades: 8, totalProfit: 420.5, bestTrade: 145.0 },
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -488,7 +489,7 @@ export async function removeCommunityBot(params: {
     const communityId = sanitizeId(params.communityId, 'community');
     const botId = sanitizeId(params.botId, 'bot');
     if (!botId.startsWith('bot_')) {
-      throw new Error('Only bot participant records can be removed with this control.');
+      throw new Error('Only roster participant records can be removed with this control.');
     }
 
     const botRef = doc(db, 'communities_state', communityId, 'members', botId);
@@ -497,7 +498,7 @@ export async function removeCommunityBot(params: {
 
     await runTransaction(db, async (tx) => {
       const [botSnap, roomSnap] = await Promise.all([tx.get(botRef), tx.get(roomRef)]);
-      if (!botSnap.exists()) throw new Error('Bot member not found.');
+      if (!botSnap.exists()) throw new Error('Member not found.');
       botUsername = String(botSnap.data().username || botId);
 
       tx.delete(botRef);
@@ -713,7 +714,7 @@ export async function adminToggleLock(
         category: 'community_lock',
         actorUid: user.uid,
         actorUsername: adminUsername,
-        summary: `@${adminUsername} ${locked ? 'locked' : 'opened'} community ${communityId}${cancelledCount ? ` (${cancelledCount} scheduled bots cancelled)` : ''}`,
+        summary: `@${adminUsername} ${locked ? 'locked' : 'opened'} community ${communityId}${cancelledCount ? ` (${cancelledCount} scheduled messages cancelled)` : ''}`,
       }),
       pushAuditLog({
         adminUid: user.uid,

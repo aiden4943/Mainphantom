@@ -1019,17 +1019,44 @@ export async function syncBotUsersToDirectory(force = false): Promise<{ created:
       return { created: 0 };
     }
 
+    const SYNC_SCHEMA_VERSION = 2;
     const sentinelRef = doc(db, 'settings', 'bot_users_sync');
     if (!force) {
       const sentinelSnap = await getDoc(sentinelRef);
-      if (sentinelSnap.exists() && Number(sentinelSnap.data()?.count || 0) >= BOT_PERSONAS.length) {
+      if (
+        sentinelSnap.exists() &&
+        Number(sentinelSnap.data()?.schemaVersion || 0) >= SYNC_SCHEMA_VERSION &&
+        Number(sentinelSnap.data()?.count || 0) >= BOT_PERSONAS.length
+      ) {
         return { created: 0 };
       }
     }
 
-    const existingUsersSnap = await getDocs(query(collection(db, 'users'), limit(250)));
-    const existingIds = new Set(existingUsersSnap.docs.map((d) => d.id));
-    const missing = BOT_PERSONAS.filter((p) => !existingIds.has(p.id));
+    const existingBotsSnap = await getDocs(
+      query(
+        collection(db, 'users'),
+        where('uid', '>=', 'bot_'),
+        where('uid', '<=', 'bot_\uf8ff'),
+        limit(250)
+      )
+    );
+    const existingById = new Map(existingBotsSnap.docs.map((d) => [d.id, d.data()]));
+    const missing = BOT_PERSONAS.filter((p) => !existingById.has(p.id));
+    const needsStatsUpgrade = BOT_PERSONAS.filter((p) => {
+      const data = existingById.get(p.id);
+      if (!data) return false;
+      const st = data.stats as Record<string, unknown> | undefined;
+      return !st || typeof st.winningTrades !== 'number' || typeof st.bestTrade !== 'number';
+    });
+
+    const buildStatsForPersona = (username: string) => {
+      const seedHash = username.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+      const totalTrades = 8 + (seedHash % 38);
+      const winningTrades = Math.max(3, Math.round(totalTrades * (0.54 + (seedHash % 24) / 100)));
+      const totalProfit = Number((120 + (seedHash % 24) * 135.4).toFixed(2));
+      const bestTrade = Number((45 + (seedHash % 18) * 28.5).toFixed(2));
+      return { totalTrades, winningTrades, totalProfit, bestTrade };
+    };
 
     let created = 0;
     const chunkSize = 150; // each persona writes 2 docs (profile + wallet) -> 300 writes < 500 batch limit
@@ -1038,11 +1065,8 @@ export async function syncBotUsersToDirectory(force = false): Promise<{ created:
       const batch = writeBatch(db);
       for (const p of slice) {
         const seedHash = p.username.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-        const totalTrades = 8 + (seedHash % 38);
-        const wins = Math.max(3, Math.round(totalTrades * (0.54 + ((seedHash % 24) / 100))));
-        const totalProfit = Number((120 + (seedHash % 24) * 135.4).toFixed(2));
-        const winRate = Number(((wins / Math.max(1, totalTrades)) * 100).toFixed(1));
-        const referralCode = `PT${p.username.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6)}${seedHash % 90 + 10}`;
+        const stats = buildStatsForPersona(p.username);
+        const referralCode = `PT${p.username.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6)}${(seedHash % 90) + 10}`;
 
         batch.set(doc(db, 'users', p.id), {
           uid: p.id,
@@ -1058,7 +1082,7 @@ export async function syncBotUsersToDirectory(force = false): Promise<{ created:
           referredBy: '',
           watchlist: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSD'],
           following: [],
-          stats: { totalTrades, wins, totalProfit, winRate },
+          stats,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -1077,10 +1101,23 @@ export async function syncBotUsersToDirectory(force = false): Promise<{ created:
       await batch.commit();
     }
 
+    for (let i = 0; i < needsStatsUpgrade.length; i += 300) {
+      const slice = needsStatsUpgrade.slice(i, i + 300);
+      const batch = writeBatch(db);
+      for (const p of slice) {
+        batch.update(doc(db, 'users', p.id), {
+          stats: buildStatsForPersona(p.username),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+
     await setDoc(
       sentinelRef,
       {
         synced: true,
+        schemaVersion: SYNC_SCHEMA_VERSION,
         count: BOT_PERSONAS.length,
         updatedAt: serverTimestamp(),
       },
