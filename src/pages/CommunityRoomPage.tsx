@@ -19,6 +19,7 @@ import {
   Settings,
   Shield,
   ShieldAlert,
+  SlidersHorizontal,
   ThumbsUp,
   Trash2,
   Unlock,
@@ -64,6 +65,7 @@ import {
   removeCommunityBot,
   reviewCommunityJoinRequest,
   saveCommunityRules,
+  saveCommunityScreenshotProfitRange,
   syncCommunityBots,
   triggerAiBotReply,
 } from '../lib/actions/communityActions';
@@ -159,6 +161,9 @@ export const CommunityRoomPage: React.FC = () => {
 
   const [showSignalModal, setShowSignalModal] = useState(false);
   const [showWelcomeModal, setShowWelcomeModal] = useState(false);
+  const [showPnlLimitModal, setShowPnlLimitModal] = useState(false);
+  const [pnlMinInput, setPnlMinInput] = useState('');
+  const [pnlMaxInput, setPnlMaxInput] = useState('');
   const [showMemberActionModal, setShowMemberActionModal] = useState<'kick' | 'mute' | null>(null);
   const [welcomeSearch, setWelcomeSearch] = useState('');
   const [actionTargetUsername, setActionTargetUsername] = useState('');
@@ -198,6 +203,7 @@ export const CommunityRoomPage: React.FC = () => {
     showMembersModal ||
     showSignalModal ||
     showWelcomeModal ||
+    showPnlLimitModal ||
     Boolean(showMemberActionModal) ||
     Boolean(lightboxImage);
 
@@ -1206,6 +1212,8 @@ export const CommunityRoomPage: React.FC = () => {
                     count: 20,
                     coin: roomCoin,
                     livePrice: `$${formatPrice(liveCoinPrice, matchedCoin.decimals)}`,
+                    profitMin: roomState?.screenshotProfitMin ?? null,
+                    profitMax: roomState?.screenshotProfitMax ?? null,
                   }),
                 'Screenshots staggered'
               )
@@ -1227,6 +1235,8 @@ export const CommunityRoomPage: React.FC = () => {
                     count: 40,
                     coin: roomCoin,
                     livePrice: `$${formatPrice(liveCoinPrice, matchedCoin.decimals)}`,
+                    profitMin: roomState?.screenshotProfitMin ?? null,
+                    profitMax: roomState?.screenshotProfitMax ?? null,
                   }),
                 'Staggered drops scheduled'
               )
@@ -1234,6 +1244,27 @@ export const CommunityRoomPage: React.FC = () => {
             className="min-h-[34px] px-3 rounded-xl bg-[#22C55E]/15 border border-[#22C55E]/35 text-xs font-semibold text-[#4ADE80] whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
           >
             Drop All (40)
+          </button>
+
+          <button
+            type="button"
+            disabled={adminBusy}
+            onClick={() => {
+              const curMin = roomState?.screenshotProfitMin;
+              const curMax = roomState?.screenshotProfitMax;
+              setPnlMinInput(typeof curMin === 'number' && Number.isFinite(curMin) ? String(curMin) : '');
+              setPnlMaxInput(typeof curMax === 'number' && Number.isFinite(curMax) ? String(curMax) : '');
+              setShowPnlLimitModal(true);
+            }}
+            className="min-h-[34px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-[#AB9FF2] whitespace-nowrap shrink-0 flex items-center gap-1.5"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>
+              {typeof roomState?.screenshotProfitMin === 'number' &&
+              typeof roomState?.screenshotProfitMax === 'number'
+                ? `PnL: ${formatUsd(roomState.screenshotProfitMin)}–${formatUsd(roomState.screenshotProfitMax)}`
+                : 'PnL Limit'}
+            </span>
           </button>
 
           <button
@@ -2874,6 +2905,136 @@ export const CommunityRoomPage: React.FC = () => {
           </div>
         </div>
       )}
+      {/* Room PnL Profit Limit Modal */}
+      {showPnlLimitModal && (
+        <div
+          onClick={() => setShowPnlLimitModal(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const minNum = Number(pnlMinInput);
+              const maxNum = Number(pnlMaxInput);
+              if (
+                pnlMinInput.trim() === '' ||
+                pnlMaxInput.trim() === '' ||
+                !Number.isFinite(minNum) ||
+                !Number.isFinite(maxNum) ||
+                minNum < 1 ||
+                maxNum > 10_000_000
+              ) {
+                showToast('Enter valid Min and Max profit amounts between $1 and $10,000,000.', 'error');
+                return;
+              }
+              if (minNum > maxNum) {
+                showToast('Min profit cannot be greater than Max profit.', 'error');
+                return;
+              }
+              await runAdminAction(
+                () =>
+                  saveCommunityScreenshotProfitRange({
+                    communityId,
+                    minProfitUsd: minNum,
+                    maxProfitUsd: maxNum,
+                    name: roomName,
+                    coin: roomCoin,
+                    category: roomCategory,
+                    badgeColor: roomColor,
+                    description: catalogItem?.description || '',
+                  }),
+                `PnL limit set to ${formatUsd(minNum)} – ${formatUsd(maxNum)}`
+              );
+              setShowPnlLimitModal(false);
+            }}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 pb-safe space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-white">PnL Card Profit Limit</h3>
+                <p className="text-xs text-zinc-400">
+                  {roomName} ({roomCoin}) — random profit shown on dropped PnL cards.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPnlLimitModal(false)}
+                className="p-2 text-zinc-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs text-zinc-400 block mb-1">Min Profit ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={1}
+                  max={10000000}
+                  value={pnlMinInput}
+                  onChange={(e) => setPnlMinInput(e.target.value)}
+                  placeholder="e.g. 500"
+                  className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400 block mb-1">Max Profit ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={1}
+                  max={10000000}
+                  value={pnlMaxInput}
+                  onChange={(e) => setPnlMaxInput(e.target.value)}
+                  placeholder="e.g. 600"
+                  className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="submit"
+                disabled={adminBusy}
+                className="flex-1 min-h-[44px] rounded-2xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-sm disabled:opacity-40"
+              >
+                {adminBusy ? 'Saving...' : 'Save Limit'}
+              </button>
+              {typeof roomState?.screenshotProfitMin === 'number' &&
+                typeof roomState?.screenshotProfitMax === 'number' && (
+                  <button
+                    type="button"
+                    disabled={adminBusy}
+                    onClick={async () => {
+                      await runAdminAction(
+                        () =>
+                          saveCommunityScreenshotProfitRange({
+                            communityId,
+                            minProfitUsd: null,
+                            maxProfitUsd: null,
+                            name: roomName,
+                            coin: roomCoin,
+                            category: roomCategory,
+                            badgeColor: roomColor,
+                            description: catalogItem?.description || '',
+                          }),
+                        'PnL profit limit reset to default'
+                      );
+                      setShowPnlLimitModal(false);
+                    }}
+                    className="min-h-[44px] px-4 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-zinc-300"
+                  >
+                    Reset
+                  </button>
+                )}
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Lightbox Screenshot Zoom Modal */}
       {lightboxImage && (
         <div

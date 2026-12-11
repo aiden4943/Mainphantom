@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { SlidersHorizontal } from 'lucide-react';
+import { collection, doc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { useToast } from '../Toast';
-import { ensureRoom, saveCommunityScreenshotProfitRange } from '../../lib/actions/communityActions';
+import { saveCommunityScreenshotProfitRange } from '../../lib/actions/communityActions';
 import { COMMUNITY_CATALOG } from '../../lib/communityCatalog';
+import { db } from '../../lib/firebase';
 import { formatUsd } from '../../lib/format';
 import type { CommunityState } from '../../types';
 
@@ -12,6 +14,32 @@ interface AdminPnlLimitsPanelProps {
 
 export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRooms }) => {
   const { showToast } = useToast();
+  const [groupSearch, setGroupSearch] = useState('');
+  const [customStateRooms, setCustomStateRooms] = useState<Record<string, CommunityState>>({});
+  const [selectedLiveDoc, setSelectedLiveDoc] = useState<CommunityState | null>(null);
+
+  useEffect(() => {
+    const unsubCustom = onSnapshot(
+      query(
+        collection(db, 'communities_state'),
+        where('screenshotProfitMin', '>', 0),
+        limit(200)
+      ),
+      (snap) => {
+        const next: Record<string, CommunityState> = {};
+        snap.forEach((d) => {
+          next[d.id] = { id: d.id, ...(d.data() as Omit<CommunityState, 'id'>) };
+        });
+        setCustomStateRooms(next);
+      },
+      () => {
+        // Fallback smoothly to liveRooms prop if query index/read unavailable
+      }
+    );
+    return unsubCustom;
+  }, []);
+
+  const mergedRoomsMap = useMemo(() => ({ ...liveRooms, ...customStateRooms }), [liveRooms, customStateRooms]);
 
   const rooms = useMemo(() => {
     const map = new Map<
@@ -21,7 +49,7 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
     for (const c of COMMUNITY_CATALOG) {
       map.set(c.id, c);
     }
-    for (const r of Object.values(liveRooms)) {
+    for (const r of Object.values(mergedRoomsMap)) {
       const prev = map.get(r.id);
       map.set(r.id, {
         id: r.id,
@@ -33,7 +61,18 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
       });
     }
     return Array.from(map.values());
-  }, [liveRooms]);
+  }, [mergedRoomsMap]);
+
+  const filteredRooms = useMemo(() => {
+    const q = groupSearch.trim().toLowerCase();
+    if (!q) return rooms;
+    return rooms.filter(
+      (r) =>
+        r.name.toLowerCase().includes(q) ||
+        r.coin.toLowerCase().includes(q) ||
+        r.id.toLowerCase().includes(q)
+    );
+  }, [rooms, groupSearch]);
 
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [minInput, setMinInput] = useState('');
@@ -46,11 +85,38 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
     }
   }, [rooms, selectedRoomId]);
 
+  useEffect(() => {
+    if (filteredRooms.length > 0 && !filteredRooms.some((r) => r.id === selectedRoomId)) {
+      setSelectedRoomId(filteredRooms[0].id);
+    }
+  }, [filteredRooms, selectedRoomId]);
+
+  useEffect(() => {
+    if (!selectedRoomId) {
+      setSelectedLiveDoc(null);
+      return;
+    }
+    const unsubSelected = onSnapshot(
+      doc(db, 'communities_state', selectedRoomId),
+      (snap) => {
+        if (snap.exists()) {
+          setSelectedLiveDoc({ id: snap.id, ...(snap.data() as Omit<CommunityState, 'id'>) });
+        } else {
+          setSelectedLiveDoc(null);
+        }
+      },
+      () => {
+        setSelectedLiveDoc(null);
+      }
+    );
+    return unsubSelected;
+  }, [selectedRoomId]);
+
   const selectedMeta = useMemo(
     () => rooms.find((r) => r.id === selectedRoomId) || null,
     [rooms, selectedRoomId]
   );
-  const selectedState = selectedRoomId ? liveRooms[selectedRoomId] : undefined;
+  const selectedState = selectedLiveDoc || (selectedRoomId ? mergedRoomsMap[selectedRoomId] : undefined);
 
   useEffect(() => {
     const minVal = selectedState?.screenshotProfitMin;
@@ -62,7 +128,7 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
   const configuredRooms = useMemo(() => {
     return rooms
       .map((r) => {
-        const st = liveRooms[r.id];
+        const st = r.id === selectedRoomId ? selectedState : mergedRoomsMap[r.id];
         if (
           typeof st?.screenshotProfitMin === 'number' &&
           typeof st?.screenshotProfitMax === 'number'
@@ -76,7 +142,7 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
         return null;
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
-  }, [rooms, liveRooms]);
+  }, [rooms, mergedRoomsMap, selectedRoomId, selectedState]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -101,18 +167,15 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
 
     setBusy(true);
     try {
-      await ensureRoom({
+      const saved = await saveCommunityScreenshotProfitRange({
         communityId: selectedMeta.id,
+        minProfitUsd: minNum,
+        maxProfitUsd: maxNum,
         name: selectedMeta.name,
         coin: selectedMeta.coin,
         category: selectedMeta.category,
         description: selectedMeta.description,
         badgeColor: selectedMeta.badgeColor,
-      });
-      const saved = await saveCommunityScreenshotProfitRange({
-        communityId: selectedMeta.id,
-        minProfitUsd: minNum,
-        maxProfitUsd: maxNum,
       });
       showToast(
         `Saved ${selectedMeta.name} PnL limit: ${formatUsd(saved.screenshotProfitMin ?? minNum)} – ${formatUsd(saved.screenshotProfitMax ?? maxNum)}.`,
@@ -129,18 +192,15 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
     if (!selectedMeta) return;
     setBusy(true);
     try {
-      await ensureRoom({
+      await saveCommunityScreenshotProfitRange({
         communityId: selectedMeta.id,
+        minProfitUsd: null,
+        maxProfitUsd: null,
         name: selectedMeta.name,
         coin: selectedMeta.coin,
         category: selectedMeta.category,
         description: selectedMeta.description,
         badgeColor: selectedMeta.badgeColor,
-      });
-      await saveCommunityScreenshotProfitRange({
-        communityId: selectedMeta.id,
-        minProfitUsd: null,
-        maxProfitUsd: null,
       });
       setMinInput('');
       setMaxInput('');
@@ -176,76 +236,90 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
         </span>
       </div>
 
-      <form onSubmit={(e) => void handleSave(e)} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
-        <div className="lg:col-span-2">
-          <label className="text-xs text-zinc-400 block mb-1">Select Group</label>
-          <select
-            value={selectedRoomId}
-            onChange={(e) => setSelectedRoomId(e.target.value)}
-            className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
-          >
-            {rooms.map((r) => {
-              const st = liveRooms[r.id];
-              const customTag =
-                typeof st?.screenshotProfitMin === 'number' &&
-                typeof st?.screenshotProfitMax === 'number'
-                  ? ` [${formatUsd(st.screenshotProfitMin)} – ${formatUsd(st.screenshotProfitMax)}]`
-                  : '';
-              return (
-                <option key={r.id} value={r.id}>
-                  {r.name} ({r.coin}){customTag}
-                </option>
-              );
-            })}
-          </select>
-        </div>
-
-        <div>
-          <label className="text-xs text-zinc-400 block mb-1">Min Profit ($)</label>
-          <input
-            type="number"
-            step="any"
-            min={1}
-            max={10000000}
-            value={minInput}
-            onChange={(e) => setMinInput(e.target.value)}
-            placeholder="e.g. 600"
-            className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
-          />
-        </div>
-
-        <div>
-          <label className="text-xs text-zinc-400 block mb-1">Max Profit ($)</label>
-          <input
-            type="number"
-            step="any"
-            min={1}
-            max={10000000}
-            value={maxInput}
-            onChange={(e) => setMaxInput(e.target.value)}
-            placeholder="e.g. 1000"
-            className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
-          />
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="submit"
-            disabled={busy || !selectedMeta}
-            className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
-          >
-            Save Limit
-          </button>
-          {hasCustomLimit && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleReset()}
-              className="min-h-[42px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-zinc-300 hover:border-[#AB9FF2]/60 disabled:opacity-40"
+      <form onSubmit={(e) => void handleSave(e)} className="space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="text-xs text-zinc-400 block mb-1">Filter Group</label>
+            <input
+              type="search"
+              value={groupSearch}
+              onChange={(e) => setGroupSearch(e.target.value)}
+              placeholder="Search group name or coin (e.g. SOL, BTC)..."
+              className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
+            />
+          </div>
+          <div>
+            <label className="text-xs text-zinc-400 block mb-1">Select Group</label>
+            <select
+              value={selectedRoomId}
+              onChange={(e) => setSelectedRoomId(e.target.value)}
+              className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
             >
-              Reset
+              {filteredRooms.map((r) => {
+                const st = r.id === selectedRoomId ? selectedState : mergedRoomsMap[r.id];
+                const customTag =
+                  typeof st?.screenshotProfitMin === 'number' &&
+                  typeof st?.screenshotProfitMax === 'number'
+                    ? ` [${formatUsd(st.screenshotProfitMin)} – ${formatUsd(st.screenshotProfitMax)}]`
+                    : '';
+                return (
+                  <option key={r.id} value={r.id}>
+                    {r.name} ({r.coin}){customTag}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+          <div>
+            <label className="text-xs text-zinc-400 block mb-1">Min Profit ($)</label>
+            <input
+              type="number"
+              step="any"
+              min={1}
+              max={10000000}
+              value={minInput}
+              onChange={(e) => setMinInput(e.target.value)}
+              placeholder="e.g. 500"
+              className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+            />
+          </div>
+
+          <div>
+            <label className="text-xs text-zinc-400 block mb-1">Max Profit ($)</label>
+            <input
+              type="number"
+              step="any"
+              min={1}
+              max={10000000}
+              value={maxInput}
+              onChange={(e) => setMaxInput(e.target.value)}
+              placeholder="e.g. 600"
+              className="w-full min-h-[42px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              disabled={busy || !selectedMeta}
+              className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
+            >
+              {busy ? 'Saving...' : 'Save Limit'}
             </button>
-          )}
+            {hasCustomLimit && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleReset()}
+                className="min-h-[42px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-zinc-300 hover:border-[#AB9FF2]/60 disabled:opacity-40"
+              >
+                Reset
+              </button>
+            )}
+          </div>
         </div>
       </form>
 
@@ -259,7 +333,10 @@ export const AdminPnlLimitsPanel: React.FC<AdminPnlLimitsPanelProps> = ({ liveRo
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setSelectedRoomId(item.id)}
+                onClick={() => {
+                  setGroupSearch('');
+                  setSelectedRoomId(item.id);
+                }}
                 className={`min-h-[34px] px-3 rounded-xl text-xs font-medium flex items-center gap-2 transition-colors ${
                   selectedRoomId === item.id
                     ? 'bg-[#AB9FF2] text-[#0B0B0F] font-bold'

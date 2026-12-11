@@ -255,7 +255,7 @@ export const AdminPage: React.FC = () => {
   useEffect(() => {
     if (!user || !isAnyAdmin) return;
     const unsubRooms = onSnapshot(
-      query(collection(db, 'communities_state'), limit(100)),
+      query(collection(db, 'communities_state'), limit(600)),
       (snap) => {
         const map: Record<string, CommunityState> = {};
         snap.forEach((d) => {

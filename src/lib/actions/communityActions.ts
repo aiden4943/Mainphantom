@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   increment,
   limit,
@@ -225,6 +226,11 @@ export async function saveCommunityScreenshotProfitRange(params: {
   communityId: string;
   minProfitUsd: number | null;
   maxProfitUsd: number | null;
+  name?: string;
+  coin?: string;
+  category?: string;
+  badgeColor?: string;
+  description?: string;
 }): Promise<{ screenshotProfitMin: number | null; screenshotProfitMax: number | null }> {
   try {
     const user = requireAuthUser();
@@ -246,11 +252,57 @@ export async function saveCommunityScreenshotProfitRange(params: {
       }
     }
 
-    await updateDoc(doc(db, 'communities_state', communityId), {
-      screenshotProfitMin: minVal,
-      screenshotProfitMax: maxVal,
-      updatedAt: serverTimestamp(),
-    });
+    const roomRef = doc(db, 'communities_state', communityId);
+    const existingSnap = await getDocFromServer(roomRef).catch(() => getDoc(roomRef));
+
+    if (!existingSnap.exists()) {
+      const catItem = findCatalogCommunity(communityId);
+      const seed = getSeededCommunityCounts(communityId);
+      const defaultRulesList: CommunityRuleItem[] = [
+        { id: 'rule_1', title: 'Respect every trader', body: 'Keep discussions constructive across all sessions.', updatedAtMs: Date.now() },
+        { id: 'rule_2', title: 'Manage your own risk', body: 'Verify entries, leverage, and stop-loss levels before trading.', updatedAtMs: Date.now() },
+        { id: 'rule_3', title: 'Zero spam or phishing', body: 'No external referral links, impersonation, or unsolicited DMs.', updatedAtMs: Date.now() },
+      ];
+      await setDoc(roomRef, {
+        id: communityId,
+        name: sanitizeText(params.name || catItem?.name, 80, communityId),
+        coin: sanitizeText(params.coin || catItem?.coin, 24, 'BTC'),
+        category: sanitizeText(params.category || catItem?.category, 32, 'Majors'),
+        badgeColor: sanitizeText(params.badgeColor || catItem?.badgeColor, 20, '#AB9FF2'),
+        description: sanitizeText(params.description || catItem?.description, 240, ''),
+        locked: false,
+        memberBase: seed.memberBase,
+        onlineBase: seed.onlineBase,
+        botCount: 24,
+        activityLevel: 'medium',
+        rules:
+          '1. Respect every trader — Keep discussions constructive across all sessions.\n2. Manage your own risk — Verify entries, leverage, and stop-loss levels before trading.\n3. Zero spam or phishing — No external referral links, impersonation, or unsolicited DMs.',
+        rulesList: defaultRulesList,
+        pinnedMessage: null,
+        leaseHolder: '',
+        leaseUntil: 0,
+        screenshotProfitMin: minVal,
+        screenshotProfitMax: maxVal,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(roomRef, {
+        screenshotProfitMin: minVal,
+        screenshotProfitMax: maxVal,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const verifiedSnap = await getDocFromServer(roomRef).catch(() => null);
+    if (verifiedSnap?.exists()) {
+      const savedData = verifiedSnap.data();
+      const savedMin = savedData.screenshotProfitMin ?? null;
+      const savedMax = savedData.screenshotProfitMax ?? null;
+      if (savedMin !== minVal || savedMax !== maxVal) {
+        throw new Error('Profit limit could not be confirmed on the server. Please try again.');
+      }
+    }
 
     await pushAuditLog({
       adminUid: user.uid,
@@ -1127,6 +1179,8 @@ export async function adminBotAction(params: {
   livePrice?: string;
   targetUsername?: string;
   count?: number;
+  profitMin?: number | null;
+  profitMax?: number | null;
 }): Promise<{ scheduled?: number; posted?: number }> {
   try {
     const user = requireAuthUser();
@@ -1138,7 +1192,7 @@ export async function adminBotAction(params: {
 
     const roomRef = doc(db, 'communities_state', communityId);
     const [roomSnap, userSnap] = await Promise.all([
-      getDoc(roomRef),
+      getDocFromServer(roomRef).catch(() => getDoc(roomRef)),
       getDoc(doc(db, 'users', user.uid)),
     ]);
     const room = roomSnap.data() || {};
@@ -1277,13 +1331,21 @@ export async function adminBotAction(params: {
     }
 
     if (params.botAction === 'drop_screenshot' || params.botAction === 'drop_all') {
-      const rawMinProfit = Number(room.screenshotProfitMin);
-      const rawMaxProfit = Number(room.screenshotProfitMax);
+      const effectiveMinRaw =
+        room.screenshotProfitMin !== undefined
+          ? room.screenshotProfitMin
+          : params.profitMin;
+      const effectiveMaxRaw =
+        room.screenshotProfitMax !== undefined
+          ? room.screenshotProfitMax
+          : params.profitMax;
+      const rawMinProfit = Number(effectiveMinRaw);
+      const rawMaxProfit = Number(effectiveMaxRaw);
       const hasCustomProfitRange =
-        room.screenshotProfitMin !== null &&
-        room.screenshotProfitMin !== undefined &&
-        room.screenshotProfitMax !== null &&
-        room.screenshotProfitMax !== undefined &&
+        effectiveMinRaw !== null &&
+        effectiveMinRaw !== undefined &&
+        effectiveMaxRaw !== null &&
+        effectiveMaxRaw !== undefined &&
         Number.isFinite(rawMinProfit) &&
         Number.isFinite(rawMaxProfit) &&
         rawMinProfit >= 1 &&

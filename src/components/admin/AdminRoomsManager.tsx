@@ -158,7 +158,29 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
     () => availableRooms.find((r) => r.id === selectedRoomId) || null,
     [availableRooms, selectedRoomId]
   );
-  const selectedRoomState = selectedRoomId ? liveRooms[selectedRoomId] : undefined;
+  const [selectedLiveRoomState, setSelectedLiveRoomState] = useState<CommunityState | undefined>(undefined);
+  const selectedRoomState = selectedLiveRoomState || (selectedRoomId ? liveRooms[selectedRoomId] : undefined);
+
+  useEffect(() => {
+    if (!selectedRoomId) {
+      setSelectedLiveRoomState(undefined);
+      return;
+    }
+    const unsubRoom = onSnapshot(
+      doc(db, 'communities_state', selectedRoomId),
+      (snap) => {
+        if (snap.exists()) {
+          setSelectedLiveRoomState({ id: snap.id, ...(snap.data() as Omit<CommunityState, 'id'>) });
+        } else {
+          setSelectedLiveRoomState(undefined);
+        }
+      },
+      () => {
+        setSelectedLiveRoomState(undefined);
+      }
+    );
+    return unsubRoom;
+  }, [selectedRoomId]);
 
   useEffect(() => {
     if (!selectedRoomId) {
@@ -400,6 +422,8 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
         livePrice: coinPrice ? `$${coinPrice.toFixed(2)}` : 'current levels',
         count,
         targetUsername,
+        profitMin: selectedRoomState?.screenshotProfitMin ?? null,
+        profitMax: selectedRoomState?.screenshotProfitMax ?? null,
       });
       if (botAction === 'welcome_user') setWelcomeTarget('');
       showToast(`Triggered ${botAction.replace('_', ' ')} in ${selectedRoomMeta.name}.`, 'success');
@@ -433,11 +457,15 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
 
     setBusy(true);
     try {
-      await ensureRoom();
       const saved = await saveCommunityScreenshotProfitRange({
         communityId: selectedRoomMeta.id,
         minProfitUsd: minNum,
         maxProfitUsd: maxNum,
+        name: selectedRoomMeta.name,
+        coin: selectedRoomMeta.coin,
+        category: selectedRoomMeta.category,
+        description: selectedRoomMeta.description,
+        badgeColor: selectedRoomMeta.badgeColor,
       });
       showToast(
         `PnL card profit limit for ${selectedRoomMeta.name} set to ${formatUsd(saved.screenshotProfitMin ?? minNum)} – ${formatUsd(saved.screenshotProfitMax ?? maxNum)}.`,
@@ -454,11 +482,15 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
     if (!selectedRoomMeta) return;
     setBusy(true);
     try {
-      await ensureRoom();
       await saveCommunityScreenshotProfitRange({
         communityId: selectedRoomMeta.id,
         minProfitUsd: null,
         maxProfitUsd: null,
+        name: selectedRoomMeta.name,
+        coin: selectedRoomMeta.coin,
+        category: selectedRoomMeta.category,
+        description: selectedRoomMeta.description,
+        badgeColor: selectedRoomMeta.badgeColor,
       });
       setProfitMinInput('');
       setProfitMaxInput('');
