@@ -46,7 +46,11 @@ service cloud.firestore {
           && request.auth.token.email is string
           && request.auth.token.email.lower() == 'janny.will19@gmail.com'
         ) ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') in ['admin', 'owner']
+        )
       );
     }
 
@@ -520,7 +524,7 @@ service cloud.firestore {
       }
 
       match /memberships/{communityId} {
-        allow get: if isValidId(uid) && isValidId(communityId) && (isOwner(uid) || isAdmin());
+        allow get: if isValidId(uid) && isValidId(communityId) && (isOwner(uid) || isAdmin() || isRoomAdmin(communityId));
         allow list: if isOwner(uid) || isAdmin();
         allow create, update: if isValidId(uid)
           && isValidId(communityId)

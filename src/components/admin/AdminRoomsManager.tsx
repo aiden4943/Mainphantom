@@ -22,7 +22,7 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, limit, onSnapshot, query, serverTimestamp, updateDoc, where } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import { UserAvatar } from '../Avatar';
 import { useToast } from '../Toast';
@@ -54,7 +54,8 @@ interface AdminRoomsManagerProps {
   isSiteAdmin: boolean;
   managedCommunityIds: string[];
   liveRooms: Record<string, CommunityState>;
-  pendingFeedRooms?: Array<{ id: string; name: string; count: number }>;
+  verifiedPendingRooms?: Array<{ id: string; name: string; count: number }>;
+  onVerifiedPendingSync?: (communityId: string, count: number, roomName?: string) => void;
 }
 
 function getTimestampMillis(ts: unknown): number {
@@ -71,7 +72,8 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   isSiteAdmin,
   managedCommunityIds,
   liveRooms,
-  pendingFeedRooms = [],
+  verifiedPendingRooms = [],
+  onVerifiedPendingSync,
 }) => {
   const { settings } = useAuth();
   const { coins, getPrice } = useMarketPrices();
@@ -107,7 +109,7 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   const [roomSection, setRoomSection] = useState<'members' | 'requests' | 'settings'>('members');
   const [members, setMembers] = useState<CommunityMember[]>([]);
   const [pendingMembers, setPendingMembers] = useState<CommunityMember[]>([]);
-  const [pendingRoomsList, setPendingRoomsList] = useState<CommunityState[]>([]);
+  const [pendingLoadedRoomId, setPendingLoadedRoomId] = useState<string>('');
   const [reviewingUid, setReviewingUid] = useState<string | null>(null);
   const [memberSearch, setMemberSearch] = useState('');
   const [newBotUsername, setNewBotUsername] = useState('');
@@ -156,29 +158,10 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   const selectedRoomState = selectedRoomId ? liveRooms[selectedRoomId] : undefined;
 
   useEffect(() => {
-    const unsub = onSnapshot(
-      query(collection(db, 'communities_state'), where('pendingJoinCount', '>', 0), limit(100)),
-      (snap) => {
-        const list = snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<CommunityState, 'id'>),
-        }));
-        if (isSiteAdmin) {
-          setPendingRoomsList(list);
-        } else {
-          const allowed = new Set(managedCommunityIds);
-          setPendingRoomsList(list.filter((r) => allowed.has(r.id)));
-        }
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'communities_state/pending')
-    );
-    return unsub;
-  }, [isSiteAdmin, managedCommunityIds]);
-
-  useEffect(() => {
     if (!selectedRoomId) {
       setMembers([]);
       setPendingMembers([]);
+      setPendingLoadedRoomId('');
       return;
     }
     const unsubRoster = onSnapshot(
@@ -206,6 +189,8 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
             getTimestampMillis(b.joinedAt || b.updatedAt)
         );
         setPendingMembers(list);
+        setPendingLoadedRoomId(selectedRoomId);
+        onVerifiedPendingSync?.(selectedRoomId, list.length, selectedRoomMeta?.name);
       },
       (err) =>
         handleFirestoreError(
@@ -218,7 +203,17 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
       unsubRoster();
       unsubPending();
     };
-  }, [selectedRoomId]);
+  }, [selectedRoomId, selectedRoomMeta?.name, onVerifiedPendingSync]);
+
+  useEffect(() => {
+    if (!selectedRoomId || pendingLoadedRoomId !== selectedRoomId || !selectedRoomState) return;
+    if (Number(selectedRoomState.pendingJoinCount || 0) !== pendingMembers.length) {
+      void updateDoc(doc(db, 'communities_state', selectedRoomId), {
+        pendingJoinCount: pendingMembers.length,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }, [selectedRoomId, pendingLoadedRoomId, selectedRoomState, pendingMembers.length]);
 
   useEffect(() => {
     if (Array.isArray(selectedRoomState?.rulesList) && selectedRoomState.rulesList.length > 0) {
@@ -285,29 +280,17 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
 
   const pendingRoomsDisplay = useMemo(() => {
     const map = new Map<string, { id: string; name: string; count: number }>();
-    for (const room of pendingRoomsList) {
+    for (const room of verifiedPendingRooms) {
+      if (!isSiteAdmin && !managedCommunityIds.includes(room.id)) continue;
+      if (room.count <= 0) continue;
       const meta = availableRooms.find((r) => r.id === room.id);
       map.set(room.id, {
         id: room.id,
         name: meta?.name || room.name || room.id,
-        count: Math.max(1, Number(room.pendingJoinCount || 1)),
+        count: room.count,
       });
     }
-    for (const fr of pendingFeedRooms) {
-      if (!isSiteAdmin && !managedCommunityIds.includes(fr.id)) continue;
-      const existing = map.get(fr.id);
-      if (existing) {
-        existing.count = Math.max(existing.count, fr.count);
-      } else {
-        const meta = availableRooms.find((r) => r.id === fr.id);
-        map.set(fr.id, {
-          id: fr.id,
-          name: meta?.name || fr.name || fr.id,
-          count: Math.max(1, fr.count),
-        });
-      }
-    }
-    if (selectedRoomId) {
+    if (selectedRoomId && pendingLoadedRoomId === selectedRoomId) {
       if (pendingMembers.length > 0) {
         const meta = availableRooms.find((r) => r.id === selectedRoomId);
         map.set(selectedRoomId, {
@@ -321,12 +304,12 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
     }
     return Array.from(map.values());
   }, [
-    pendingRoomsList,
-    pendingFeedRooms,
+    verifiedPendingRooms,
     availableRooms,
     isSiteAdmin,
     managedCommunityIds,
     selectedRoomId,
+    pendingLoadedRoomId,
     selectedRoomState?.name,
     pendingMembers.length,
   ]);

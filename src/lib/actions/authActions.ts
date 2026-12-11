@@ -98,7 +98,7 @@ export async function bootstrapUser(
       const [userSnap, walletSnap, adminSnap] = await Promise.all([
         tx.get(userRef),
         tx.get(walletRef),
-        isOwner ? tx.get(adminRef) : Promise.resolve(null),
+        tx.get(adminRef),
       ]);
 
       const baseUsername = generateUsernameBase(firebaseUser.displayName || '', email, firebaseUser.uid);
@@ -171,11 +171,11 @@ export async function bootstrapUser(
           });
         }
 
-        if (isOwner && !adminSnap?.exists()) {
+        if ((isOwner || currentRole === 'admin' || currentRole === 'owner') && !adminSnap.exists()) {
           tx.set(adminRef, {
             uid: firebaseUser.uid,
             email,
-            role: 'owner',
+            role: isOwner || currentRole === 'owner' ? 'owner' : 'admin',
             createdAt: serverTimestamp(),
           });
         }

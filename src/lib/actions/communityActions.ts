@@ -2,6 +2,7 @@ import {
   Timestamp,
   addDoc,
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -26,6 +27,7 @@ import {
   pickNonRepeatingLines,
   TOPIC_LINES,
 } from '../botContent';
+import { findCatalogCommunity } from '../communityCatalog';
 import { getSeededCommunityCounts } from '../communityCounts';
 import { db } from '../firebase';
 import type { CommunityRuleItem, CommunitySystemEvent } from '../../types';
@@ -603,9 +605,9 @@ export async function addMemberToCommunity(params: {
       }
       wasPending = curStatus === 'pending';
 
-      targetUsername = String(targetUserSnap.data().username || targetUsername);
-      targetDisplayName = String(targetUserSnap.data().displayName || targetUsername);
-      roomName = String(roomSnap.data()?.name || communityId);
+      targetUsername = sanitizeText(targetUserSnap.data().username || targetUsername, 48, 'Trader');
+      targetDisplayName = sanitizeText(targetUserSnap.data().displayName || targetUsername, 64, targetUsername);
+      roomName = String(roomSnap.data()?.name || findCatalogCommunity(communityId)?.name || communityId);
 
       if (!roomSnap.exists()) {
         tx.set(roomRef, {
@@ -1745,114 +1747,160 @@ export async function reviewCommunityJoinRequest(params: {
     let targetDisplayName = 'Trader';
     let roomName = communityId;
 
-    await runTransaction(db, async (tx) => {
-      const [roomSnap, targetUserSnap, roomMemSnap, userMemSnap, joinMsgSnap] = await Promise.all([
-        tx.get(roomRef),
-        tx.get(targetUserRef),
-        tx.get(roomMemRef),
-        tx.get(userMemRef),
-        tx.get(joinMsgRef),
-      ]);
+    const runReviewTx = async () =>
+      runTransaction(db, async (tx) => {
+        const [roomSnap, targetUserSnap, roomMemSnap, userMemSnap, joinMsgSnap] = await Promise.all([
+          tx.get(roomRef),
+          tx.get(targetUserRef),
+          tx.get(roomMemRef),
+          tx.get(userMemRef),
+          tx.get(joinMsgRef),
+        ]);
 
-      const curStatus = String(
-        roomMemSnap.data()?.status || userMemSnap.data()?.status || ''
-      );
-      if (curStatus === 'approved') {
-        throw new Error('This user is already an approved member.');
-      }
-      if (curStatus === 'rejected') {
-        throw new Error('This join request has already been declined.');
-      }
-      if (curStatus !== 'pending') {
-        throw new Error('No pending join request found for this user.');
-      }
+        const curStatus = String(
+          roomMemSnap.data()?.status || userMemSnap.data()?.status || ''
+        );
+        if (curStatus === 'approved') {
+          throw new Error('This user is already an approved member.');
+        }
+        if (curStatus === 'rejected') {
+          throw new Error('This join request has already been declined.');
+        }
+        if (curStatus !== 'pending') {
+          throw new Error('No pending join request found for this user.');
+        }
 
-      targetUsername = String(
-        targetUserSnap.data()?.username || roomMemSnap.data()?.username || 'Trader'
-      );
-      targetDisplayName = String(
-        targetUserSnap.data()?.displayName || roomMemSnap.data()?.displayName || targetUsername
-      );
-      roomName = String(roomSnap.data()?.name || communityId);
+        targetUsername = sanitizeText(
+          targetUserSnap.data()?.username || roomMemSnap.data()?.username || 'Trader',
+          48,
+          'Trader'
+        );
+        targetDisplayName = sanitizeText(
+          targetUserSnap.data()?.displayName || roomMemSnap.data()?.displayName || targetUsername,
+          64,
+          targetUsername
+        );
+        roomName = String(
+          roomSnap.data()?.name || findCatalogCommunity(communityId)?.name || communityId
+        );
 
-      let hadRoomPendingCount = false;
+        let hadRoomPendingCount = false;
 
-      if (!roomSnap.exists()) {
-        tx.set(roomRef, {
-          id: communityId,
-          name: roomName,
-          locked: false,
-          memberBase: seed.memberBase + (decision === 'approved' ? 1 : 0),
-          onlineBase: seed.onlineBase,
-          botCount: 25,
-          activityLevel: 'medium',
-          rules: 'Respect fellow traders. No spam, phishing links, or unsolicited DMs.',
-          pinnedMessage: null,
-          pendingJoinCount: 0,
-          leaseHolder: '',
-          leaseUntil: 0,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        hadRoomPendingCount = Number(roomSnap.data().pendingJoinCount || 0) > 0;
-        if (decision === 'approved') {
-          const nextMemberBase = Number(roomSnap.data().memberBase || seed.memberBase) + 1;
-          tx.update(roomRef, {
-            memberBase: nextMemberBase,
+        if (!roomSnap.exists()) {
+          tx.set(roomRef, {
+            id: communityId,
+            name: roomName,
+            locked: false,
+            memberBase: seed.memberBase + (decision === 'approved' ? 1 : 0),
+            onlineBase: seed.onlineBase,
+            botCount: 25,
+            activityLevel: 'medium',
+            rules: 'Respect fellow traders. No spam, phishing links, or unsolicited DMs.',
+            pinnedMessage: null,
+            pendingJoinCount: 0,
+            leaseHolder: '',
+            leaseUntil: 0,
+            createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
+        } else {
+          const prevPendingCount = Number(roomSnap.data().pendingJoinCount || 0);
+          hadRoomPendingCount = prevPendingCount > 0;
+          const roomUpdates: Record<string, unknown> = {
+            updatedAt: serverTimestamp(),
+          };
+          if (decision === 'approved') {
+            roomUpdates.memberBase = Number(roomSnap.data().memberBase || seed.memberBase) + 1;
+          }
+          if (hadRoomPendingCount) {
+            roomUpdates.pendingJoinCount = Math.max(0, prevPendingCount - 1);
+          }
+          if (decision === 'approved' || hadRoomPendingCount) {
+            tx.update(roomRef, roomUpdates);
+          }
         }
+
+        tx.set(
+          roomMemRef,
+          {
+            uid: targetUid,
+            username: targetUsername,
+            displayName: targetDisplayName,
+            avatar: targetUserSnap.data()?.avatar || roomMemSnap.data()?.avatar || '',
+            isBot: false,
+            status: decision,
+            role: 'member',
+            ...(decision === 'approved' ? { joinedAt: serverTimestamp() } : {}),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        tx.set(
+          userMemRef,
+          {
+            communityId,
+            status: decision,
+            role: 'member',
+            ...(decision === 'approved' ? { joinedAt: serverTimestamp() } : {}),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        if (decision === 'approved' && !joinMsgSnap.exists()) {
+          tx.set(joinMsgRef, {
+            authorId: targetUid,
+            authorUsername: 'System',
+            authorAvatar: '',
+            isAdmin: false,
+            isBot: false,
+            isSystem: true,
+            systemEvent: 'member_join',
+            targetUid,
+            targetUsername,
+            text: `${targetDisplayName} joined the group`,
+            visibleAt: Date.now(),
+            cancelled: false,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        return hadRoomPendingCount;
+      });
+
+    try {
+      await runReviewTx();
+    } catch (txErr) {
+      const errMsg = txErr instanceof Error ? txErr.message.toLowerCase() : String(txErr).toLowerCase();
+      const isPermErr =
+        errMsg.includes('missing or insufficient permissions') || errMsg.includes('permission-denied');
+      if (decision === 'rejected' && isPermErr) {
+        // Legacy deployed Firestore rules may not yet include 'rejected' in incoming().status;
+        // cleanly remove the pending join records so the user stays outside and can request again.
+        const [roomSnap, targetUserSnap, roomMemSnap] = await Promise.all([
+          getDoc(roomRef).catch(() => null),
+          getDoc(targetUserRef).catch(() => null),
+          getDoc(roomMemRef).catch(() => null),
+        ]);
+        targetUsername = sanitizeText(
+          targetUserSnap?.data()?.username || roomMemSnap?.data()?.username || 'Trader',
+          48,
+          'Trader'
+        );
+        targetDisplayName = sanitizeText(
+          targetUserSnap?.data()?.displayName || roomMemSnap?.data()?.displayName || targetUsername,
+          64,
+          targetUsername
+        );
+        roomName = String(
+          roomSnap?.data()?.name || findCatalogCommunity(communityId)?.name || communityId
+        );
+        await Promise.all([deleteDoc(roomMemRef), deleteDoc(userMemRef)]);
+      } else {
+        throw txErr;
       }
-
-      tx.set(
-        roomMemRef,
-        {
-          uid: targetUid,
-          username: targetUsername,
-          displayName: targetDisplayName,
-          avatar: targetUserSnap.data()?.avatar || roomMemSnap.data()?.avatar || '',
-          isBot: false,
-          status: decision,
-          role: 'member',
-          ...(decision === 'approved' ? { joinedAt: serverTimestamp() } : {}),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-
-      tx.set(
-        userMemRef,
-        {
-          communityId,
-          status: decision,
-          role: 'member',
-          ...(decision === 'approved' ? { joinedAt: serverTimestamp() } : {}),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
-
-      if (decision === 'approved' && !joinMsgSnap.exists()) {
-        tx.set(joinMsgRef, {
-          authorId: targetUid,
-          authorUsername: 'System',
-          authorAvatar: '',
-          isAdmin: false,
-          isBot: false,
-          isSystem: true,
-          systemEvent: 'member_join',
-          targetUid,
-          targetUsername,
-          text: `${targetDisplayName} joined the group`,
-          visibleAt: Date.now(),
-          cancelled: false,
-          createdAt: serverTimestamp(),
-        });
-      }
-
-      return hadRoomPendingCount;
-    });
+    }
 
     try {
       const pendingSnap = await getDocs(

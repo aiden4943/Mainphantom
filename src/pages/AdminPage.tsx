@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -24,7 +24,18 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import { AdminRoomsManager } from '../components/admin/AdminRoomsManager';
 import { AdminUsersPanel } from '../components/admin/AdminUsersPanel';
@@ -191,6 +202,11 @@ export const AdminPage: React.FC = () => {
   );
   const [solPreviewUsd, setSolPreviewUsd] = useState('70');
   const [pendingJoinRooms, setPendingJoinRooms] = useState<CommunityState[]>([]);
+  const [verifiedPendingRooms, setVerifiedPendingRooms] = useState<
+    Array<{ id: string; name: string; count: number }>
+  >([]);
+  const liveRoomsRef = useRef<Record<string, CommunityState>>(liveRooms);
+  liveRoomsRef.current = liveRooms;
 
   const shouldPollBtc =
     (tab === 'deposits' && settings.depositCryptoCoin === 'BTC') ||
@@ -395,21 +411,93 @@ export const AdminPage: React.FC = () => {
     return result;
   }, [feed, liveRooms]);
 
-  const pendingRoomJoinTotal = useMemo(() => {
+  useEffect(() => {
+    if (!user || !isAnyAdmin) {
+      setVerifiedPendingRooms([]);
+      return;
+    }
     const allowed = new Set(managedCommunityIds);
-    const countsById = new Map<string, number>();
+    const candidateIds = new Set<string>();
     for (const r of pendingJoinRooms) {
-      if (!isSiteAdmin && !allowed.has(r.id)) continue;
-      countsById.set(r.id, Math.max(0, Number(r.pendingJoinCount || 0)));
+      if (isSiteAdmin || allowed.has(r.id)) candidateIds.add(r.id);
     }
     for (const fr of feedPendingRooms) {
-      if (!isSiteAdmin && !allowed.has(fr.id)) continue;
-      countsById.set(fr.id, Math.max(countsById.get(fr.id) || 0, fr.count));
+      if (isSiteAdmin || allowed.has(fr.id)) candidateIds.add(fr.id);
     }
-    let total = 0;
-    for (const val of countsById.values()) total += val;
-    return total;
-  }, [pendingJoinRooms, feedPendingRooms, isSiteAdmin, managedCommunityIds]);
+
+    if (candidateIds.size === 0) {
+      setVerifiedPendingRooms([]);
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const roomsSnapshot = liveRoomsRef.current;
+      const results = await Promise.all(
+        Array.from(candidateIds).map(async (rid) => {
+          try {
+            const snap = await getDocs(
+              query(
+                collection(db, 'communities_state', rid, 'members'),
+                where('status', '==', 'pending'),
+                limit(100)
+              )
+            );
+            const actualCount = snap.size;
+            const reported =
+              pendingJoinRooms.find((r) => r.id === rid)?.pendingJoinCount ??
+              roomsSnapshot[rid]?.pendingJoinCount ??
+              0;
+            if (Number(reported) !== actualCount) {
+              void updateDoc(doc(db, 'communities_state', rid), {
+                pendingJoinCount: actualCount,
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+            const cat = COMMUNITY_CATALOG.find((c) => c.id === rid);
+            const name = roomsSnapshot[rid]?.name || cat?.name || rid;
+            return { id: rid, name, count: actualCount };
+          } catch {
+            return null;
+          }
+        })
+      );
+      if (cancelled) return;
+      setVerifiedPendingRooms(
+        results.filter(
+          (item): item is { id: string; name: string; count: number } =>
+            item !== null && item.count > 0
+        )
+      );
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, isAnyAdmin, isSiteAdmin, managedCommunityIds, pendingJoinRooms, feedPendingRooms]);
+
+  const syncVerifiedRoomPending = useCallback(
+    (communityId: string, count: number, roomName?: string) => {
+      setVerifiedPendingRooms((prev) => {
+        const next = prev.filter((item) => item.id !== communityId);
+        if (count > 0) {
+          const cat = COMMUNITY_CATALOG.find((c) => c.id === communityId);
+          next.push({
+            id: communityId,
+            name: roomName || liveRoomsRef.current[communityId]?.name || cat?.name || communityId,
+            count,
+          });
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const pendingRoomJoinTotal = useMemo(
+    () => verifiedPendingRooms.reduce((sum, item) => sum + item.count, 0),
+    [verifiedPendingRooms]
+  );
 
   if (!isAnyAdmin) {
     return (
@@ -1373,7 +1461,8 @@ export const AdminPage: React.FC = () => {
           isSiteAdmin={isSiteAdmin}
           managedCommunityIds={managedCommunityIds}
           liveRooms={liveRooms}
-          pendingFeedRooms={feedPendingRooms}
+          verifiedPendingRooms={verifiedPendingRooms}
+          onVerifiedPendingSync={syncVerifiedRoomPending}
         />
       )}
 
