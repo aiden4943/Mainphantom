@@ -1277,14 +1277,6 @@ export async function adminBotAction(params: {
     }
 
     if (params.botAction === 'drop_screenshot' || params.botAction === 'drop_all') {
-      let uploadedImages: string[] = [];
-      try {
-        const shotsSnap = await getDocs(query(collection(db, 'screenshots'), limit(30)));
-        uploadedImages = shotsSnap.docs.map((d) => String(d.data().imageData || '')).filter(Boolean);
-      } catch {
-        // Fallback smoothly to generated profit cards
-      }
-
       const rawMinProfit = Number(room.screenshotProfitMin);
       const rawMaxProfit = Number(room.screenshotProfitMax);
       const hasCustomProfitRange =
@@ -1297,6 +1289,28 @@ export async function adminBotAction(params: {
         rawMinProfit >= 1 &&
         rawMaxProfit >= rawMinProfit;
 
+      let uploadedImages: string[] = [];
+      if (!hasCustomProfitRange) {
+        try {
+          const normalizedRoomCoin = coin.toUpperCase().replace(/[^A-Z0-9]/g, '');
+          const shotsSnap = await getDocs(query(collection(db, 'screenshots'), limit(30)));
+          uploadedImages = shotsSnap.docs
+            .filter((d) => {
+              const data = d.data();
+              const img = String(data.imageData || '');
+              if (!img || img.startsWith('data:image/svg+xml')) return false;
+              const shotCoin = String(data.coin || '')
+                .trim()
+                .toUpperCase()
+                .replace(/[^A-Z0-9]/g, '');
+              return !shotCoin || shotCoin === normalizedRoomCoin;
+            })
+            .map((d) => String(d.data().imageData || ''));
+        } catch {
+          // Fallback smoothly to generated profit cards
+        }
+      }
+
       const pickRandomProfitUsd = (): number => {
         if (!hasCustomProfitRange) {
           return 10_400 + Math.floor(Math.random() * 24_500);
@@ -1308,6 +1322,14 @@ export async function adminBotAction(params: {
           (rawMinProfit + Math.random() * (rawMaxProfit - rawMinProfit)).toFixed(2)
         );
       };
+
+      const uploadedCaptions = [
+        `closed cleanly on ${coin} 🔥`,
+        `locked in profits on that ${coin} move 🙌`,
+        `secured the ${coin} perp setup!!`,
+        `nice fill off the ${coin} setup`,
+        `clean execution on ${coin}, appreciate the desk!!`,
+      ];
 
       const totalToSchedule =
         params.botAction === 'drop_screenshot' ? Math.min(count, 20) : Math.min(count, 40);
@@ -1331,21 +1353,34 @@ export async function adminBotAction(params: {
         const includeImage = params.botAction === 'drop_screenshot' || i % 3 === 0;
 
         if (includeImage) {
-          const profitUsd = pickRandomProfitUsd();
-          const formattedProfit = profitUsd.toLocaleString('en-US', {
-            minimumFractionDigits: Number.isInteger(profitUsd) ? 0 : 2,
-            maximumFractionDigits: 2,
-          });
-          const leverage = [20, 25, 30, 50][i % 4];
-          const side = i % 5 === 0 ? 'SHORT' : 'LONG';
-          const roiPct = (140 + Math.floor(Math.random() * 280)).toFixed(1);
           const customImg =
             uploadedImages.length > 0 && i % 2 === 0
               ? uploadedImages[(i / 2) % uploadedImages.length]
               : undefined;
-          const cardUrl =
-            customImg ||
-            makeDefaultScreenshotDataUrl(
+
+          if (customImg) {
+            batch.set(doc(msgsCol), {
+              authorId: b.id,
+              authorUsername: b.username,
+              authorAvatar: '',
+              isAdmin: false,
+              isBot: true,
+              text: uploadedCaptions[i % uploadedCaptions.length],
+              imageData: customImg,
+              visibleAt: baseNow + delay,
+              cancelled: false,
+              createdAt: serverTimestamp(),
+            });
+          } else {
+            const profitUsd = pickRandomProfitUsd();
+            const formattedProfit = profitUsd.toLocaleString('en-US', {
+              minimumFractionDigits: Number.isInteger(profitUsd) ? 0 : 2,
+              maximumFractionDigits: 2,
+            });
+            const leverage = [20, 25, 30, 50][i % 4];
+            const side = i % 5 === 0 ? 'SHORT' : 'LONG';
+            const roiPct = (140 + Math.floor(Math.random() * 280)).toFixed(1);
+            const cardUrl = makeDefaultScreenshotDataUrl(
               `${coin} Signal Execution`,
               coin,
               `+$${formattedProfit}`,
@@ -1353,18 +1388,19 @@ export async function adminBotAction(params: {
               leverage,
               `+${roiPct}%`
             );
-          batch.set(doc(msgsCol), {
-            authorId: b.id,
-            authorUsername: b.username,
-            authorAvatar: '',
-            isAdmin: false,
-            isBot: true,
-            text: buildProfitScreenshotCaption(profitUsd, coin),
-            imageData: cardUrl,
-            visibleAt: baseNow + delay,
-            cancelled: false,
-            createdAt: serverTimestamp(),
-          });
+            batch.set(doc(msgsCol), {
+              authorId: b.id,
+              authorUsername: b.username,
+              authorAvatar: '',
+              isAdmin: false,
+              isBot: true,
+              text: buildProfitScreenshotCaption(profitUsd, coin),
+              imageData: cardUrl,
+              visibleAt: baseNow + delay,
+              cancelled: false,
+              createdAt: serverTimestamp(),
+            });
+          }
         } else {
           batch.set(doc(msgsCol), {
             authorId: b.id,
