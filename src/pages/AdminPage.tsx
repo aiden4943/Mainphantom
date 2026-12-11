@@ -42,6 +42,7 @@ import {
   reviewWithdrawal,
   seedDefaults,
   sendBroadcast,
+  syncBotUsersToDirectory,
   updatePlatformSettings,
   verifyDepositOnChain,
 } from '../lib/actions/adminActions';
@@ -55,6 +56,7 @@ import {
   getSignalExpiresAtMs,
   isSignalExpired,
 } from '../lib/signalScenario';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type {
   CommunityState,
   DepositRequest,
@@ -190,6 +192,8 @@ export const AdminPage: React.FC = () => {
     settingsDraft.priceRefreshSeconds || settings.priceRefreshSeconds || 30
   );
 
+  useBodyScrollLock(Boolean(previewKyc || selectedSignalId));
+
   useEffect(() => {
     setSettingsDraft(settings);
     setDurationsInput((settings.defaultSignalDurations || [5, 15, 30, 60]).join(', '));
@@ -215,10 +219,11 @@ export const AdminPage: React.FC = () => {
   // Site-admin-only subscriptions
   useEffect(() => {
     if (!user || !isSiteAdmin) return;
+    void syncBotUsersToDirectory(false);
 
     const unsubs = [
       onSnapshot(
-        query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(80)),
+        query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(200)),
         (s) => setUsers(s.docs.map((d) => d.data() as UserProfile)),
         (e) => handleFirestoreError(e, OperationType.LIST, 'admin/users')
       ),
@@ -1215,8 +1220,14 @@ export const AdminPage: React.FC = () => {
           )}
 
           {previewKyc && (
-            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="max-w-2xl w-full rounded-3xl bg-[#14141B] border border-[#2C2C3D] p-5 space-y-4">
+            <div
+              onClick={() => setPreviewKyc(null)}
+              className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overscroll-none"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="max-w-2xl w-full rounded-3xl bg-[#14141B] border border-[#2C2C3D] p-5 space-y-4 max-h-[90dvh] overflow-y-auto ios-scroll"
+              >
                 <div className="flex items-center justify-between">
                   <div>
                     <h3 className="font-bold">
@@ -1391,8 +1402,14 @@ export const AdminPage: React.FC = () => {
           )}
 
           {selectedSignalId && (
-            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-              <div className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-4 max-h-[82dvh] flex flex-col">
+            <div
+              onClick={() => setSelectedSignalId(null)}
+              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 pb-safe space-y-4 max-h-[82dvh] flex flex-col overflow-hidden"
+              >
                 <div className="flex items-center justify-between shrink-0">
                   <div>
                     <h3 className="text-base font-bold text-white">Signal Participants</h3>
@@ -1409,7 +1426,7 @@ export const AdminPage: React.FC = () => {
                   </button>
                 </div>
 
-                <div className="overflow-y-auto space-y-2 flex-1 pr-0.5">
+                <div className="overflow-y-auto ios-scroll space-y-2 flex-1 min-h-0 pr-0.5">
                   {signalParticipants.length === 0 ? (
                     <div className="text-center py-8 text-xs text-zinc-400">
                       No traders have joined this signal yet.

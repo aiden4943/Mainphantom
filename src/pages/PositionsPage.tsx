@@ -16,6 +16,7 @@ import {
   formatCountdown,
   scenarioFromPosition,
 } from '../lib/signalScenario';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type { PositionRecord, TradeRecord } from '../types';
 
 export const PositionsPage: React.FC = () => {
@@ -34,6 +35,8 @@ export const PositionsPage: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const syncedOnceRef = useRef(false);
+
+  useBodyScrollLock(Boolean(editingPos || closingPos));
 
   const hasOpenScenario = positions.some((p) => p.status === 'open' && p.isTrainingScenario);
   useEffect(() => {
@@ -377,10 +380,14 @@ export const PositionsPage: React.FC = () => {
 
       {/* Edit TP/SL Modal */}
       {editingPos && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
+        <div
+          onClick={() => setEditingPos(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
           <form
+            onClick={(e) => e.stopPropagation()}
             onSubmit={handleSaveTpSl}
-            className="w-full max-w-md rounded-3xl bg-[#14141B] border border-[#23232F] p-6 space-y-4"
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-6 pb-safe space-y-4 max-h-[85dvh] overflow-y-auto ios-scroll"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold">Edit TP / SL — {editingPos.symbol}</h3>
@@ -423,8 +430,14 @@ export const PositionsPage: React.FC = () => {
 
       {/* Close / Partial Close Modal */}
       {closingPos && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-3xl bg-[#14141B] border border-[#23232F] p-6 space-y-4">
+        <div
+          onClick={() => setClosingPos(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-6 pb-safe space-y-4 max-h-[85dvh] overflow-y-auto ios-scroll"
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold">
                 {closingPos.status === 'pending_limit' ? 'Cancel Limit Order' : `Close ${closingPos.symbol}`}

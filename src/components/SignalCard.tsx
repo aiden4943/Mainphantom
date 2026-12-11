@@ -15,14 +15,8 @@ import { useAuth } from '../hooks/useAuth';
 import { closeExpiredSignal } from '../lib/actions/communityActions';
 import { enterSignalTrade } from '../lib/actions/tradeActions';
 import { formatUsd } from '../lib/format';
-import {
-  computeRequiredBalanceUsd,
-  computeScenarioPnl,
-  formatCountdown,
-  getSignalCreatedAtMs,
-  getSignalExpiresAtMs,
-  isSignalExpired,
-} from '../lib/signalScenario';
+import { computeRequiredBalanceUsd, computeScenarioPnl, formatCountdown, getSignalCreatedAtMs, getSignalExpiresAtMs, isSignalExpired } from '../lib/signalScenario';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type { SignalData, SignalParticipant } from '../types';
 import { useToast } from './Toast';
 
@@ -48,6 +42,8 @@ export const SignalCard: React.FC<SignalCardProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [leverage, setLeverage] = useState(Number(signal.leverage || 10));
   const autoClosedRef = useRef(false);
+
+  useBodyScrollLock(showConfirm);
 
   const isSignalAdmin =
     isSiteAdmin ||
@@ -351,8 +347,14 @@ export const SignalCard: React.FC<SignalCardProps> = ({
 
       {/* Entry confirmation modal */}
       {showConfirm && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-4">
+        <div
+          onClick={() => setShowConfirm(false)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 pb-safe space-y-4 max-h-[90dvh] overflow-y-auto ios-scroll"
+          >
             <div className="flex items-center justify-between">
               <div>
                 <span className="text-[11px] text-[#AB9FF2] font-semibold">

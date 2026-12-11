@@ -14,7 +14,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { makeDefaultScreenshotDataUrl } from '../botContent';
+import { BOT_PERSONAS, makeDefaultScreenshotDataUrl } from '../botContent';
 import { callApi } from '../apiClient';
 import { db } from '../firebase';
 import type { DepositCryptoCoin, DepositTxVerification } from '../../types';
@@ -1005,6 +1005,94 @@ export async function sendBroadcast(params: {
   }
 }
 
+export async function syncBotUsersToDirectory(force = false): Promise<{ created: number }> {
+  try {
+    const user = requireAuthUser();
+    const [adminDocSnap, userDocSnap] = await Promise.all([
+      getDoc(doc(db, 'admins', user.uid)),
+      getDoc(doc(db, 'users', user.uid)),
+    ]);
+    const role = String(userDocSnap.data()?.role || 'user');
+    const isSiteAdmin =
+      isOwnerEmail(user.email) || adminDocSnap.exists() || role === 'admin' || role === 'owner';
+    if (!isSiteAdmin) {
+      return { created: 0 };
+    }
+
+    const sentinelRef = doc(db, 'settings', 'bot_users_sync');
+    if (!force) {
+      const sentinelSnap = await getDoc(sentinelRef);
+      if (sentinelSnap.exists() && Number(sentinelSnap.data()?.count || 0) >= BOT_PERSONAS.length) {
+        return { created: 0 };
+      }
+    }
+
+    const existingUsersSnap = await getDocs(query(collection(db, 'users'), limit(250)));
+    const existingIds = new Set(existingUsersSnap.docs.map((d) => d.id));
+    const missing = BOT_PERSONAS.filter((p) => !existingIds.has(p.id));
+
+    let created = 0;
+    const chunkSize = 150; // each persona writes 2 docs (profile + wallet) -> 300 writes < 500 batch limit
+    for (let i = 0; i < missing.length; i += chunkSize) {
+      const slice = missing.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const p of slice) {
+        const seedHash = p.username.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+        const totalTrades = 8 + (seedHash % 38);
+        const wins = Math.max(3, Math.round(totalTrades * (0.54 + ((seedHash % 24) / 100))));
+        const totalProfit = Number((120 + (seedHash % 24) * 135.4).toFixed(2));
+        const winRate = Number(((wins / Math.max(1, totalTrades)) * 100).toFixed(1));
+        const referralCode = `PT${p.username.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6)}${seedHash % 90 + 10}`;
+
+        batch.set(doc(db, 'users', p.id), {
+          uid: p.id,
+          username: p.username,
+          displayName: p.username,
+          avatar: '',
+          bio: '',
+          role: 'user',
+          kycStatus: 'approved',
+          frozen: false,
+          banned: false,
+          referralCode,
+          referredBy: '',
+          watchlist: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSD'],
+          following: [],
+          stats: { totalTrades, wins, totalProfit, winRate },
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        batch.set(doc(db, 'users', p.id, 'private', 'wallet'), {
+          uid: p.id,
+          mainBalance: 0,
+          tradeProfitBalance: 0,
+          bonusClaimed: false,
+          totalDeposited: 0,
+          totalWithdrawn: 0,
+          updatedAt: serverTimestamp(),
+        });
+        created += 1;
+      }
+      await batch.commit();
+    }
+
+    await setDoc(
+      sentinelRef,
+      {
+        synced: true,
+        count: BOT_PERSONAS.length,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    return { created };
+  } catch {
+    return { created: 0 };
+  }
+}
+
 export async function seedDefaults(): Promise<void> {
   try {
     const user = requireAuthUser();
@@ -1035,6 +1123,7 @@ export async function seedDefaults(): Promise<void> {
       }
     }
     await batch.commit();
+    await syncBotUsersToDirectory(true);
   } catch (err) {
     throw asActionError(err);
   }

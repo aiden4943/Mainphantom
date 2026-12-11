@@ -1,15 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Award,
-  Bot,
   ExternalLink,
   FileText,
   ImagePlus,
   Lock,
+  MessageSquare,
   Plus,
   Radio,
   Shield,
-  Sparkles,
   Trash2,
   Unlock,
   UserMinus,
@@ -89,7 +88,6 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [members, setMembers] = useState<CommunityMember[]>([]);
   const [memberSearch, setMemberSearch] = useState('');
-  const [memberFilter, setMemberFilter] = useState<'all' | 'humans' | 'bots'>('all');
   const [newBotUsername, setNewBotUsername] = useState('');
   const [newBotStyle, setNewBotStyle] = useState<'veteran' | 'cautious' | 'hype' | 'newbie' | 'skeptic'>('veteran');
   const [rulesDraft, setRulesDraft] = useState<Array<{ id: string; title: string; body: string }>>([]);
@@ -196,18 +194,22 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
 
   const activeMembers = useMemo(() => {
     const q = memberSearch.trim().toLowerCase().replace(/^@/, '');
-    return members.filter((m) => {
-      if (m.status !== 'approved' && m.status !== 'muted') return false;
-      if (memberFilter === 'humans' && m.isBot) return false;
-      if (memberFilter === 'bots' && !m.isBot) return false;
-      if (!q) return true;
-      return (
-        m.username.toLowerCase().includes(q) ||
-        String(m.displayName || '').toLowerCase().includes(q) ||
-        m.uid.toLowerCase().includes(q)
-      );
-    });
-  }, [members, memberSearch, memberFilter]);
+    return members
+      .filter((m) => {
+        if (m.status !== 'approved' && m.status !== 'muted') return false;
+        if (!q) return true;
+        return (
+          m.username.toLowerCase().includes(q) ||
+          String(m.displayName || '').toLowerCase().includes(q) ||
+          m.uid.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (a.role === 'admin' && b.role !== 'admin') return -1;
+        if (a.role !== 'admin' && b.role === 'admin') return 1;
+        return a.username.localeCompare(b.username);
+      });
+  }, [members, memberSearch]);
 
   const roomCounts = selectedRoomMeta
     ? getCommunityCounts(selectedRoomMeta.id, selectedRoomState)
@@ -234,7 +236,7 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
       const res = await adminToggleLock(selectedRoomMeta.id, nextLocked);
       showToast(
         nextLocked
-          ? `Room locked${res.cancelledCount ? ` (${res.cancelledCount} queued bot messages cancelled)` : ''}.`
+          ? `Room locked${res.cancelledCount ? ` (${res.cancelledCount} queued messages cancelled)` : ''}.`
           : 'Room opened.',
         'success'
       );
@@ -569,7 +571,7 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
               onClick={() => void handleBotAction('say_active')}
               className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
             >
-              <Sparkles className="w-3.5 h-3.5 text-[#AB9FF2]" />
+              <MessageSquare className="w-3.5 h-3.5 text-[#AB9FF2]" />
               <span>Say Active</span>
             </button>
 
@@ -1094,33 +1096,16 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
             </div>
           </div>
 
-          {/* Active Members & Bots Moderation */}
+          {/* Active Members Moderation */}
           <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="font-semibold text-sm">
-                  Members &amp; Bots ({roomCounts.membersCount} total)
+                  Community Members ({roomCounts.membersCount} total)
                 </h3>
                 <p className="text-[11px] text-zinc-400 font-mono-tabular">
-                  {members.filter((m) => !m.isBot && (m.status === 'approved' || m.status === 'muted')).length} traders ·{' '}
-                  {members.filter((m) => m.isBot).length} bots in roster
+                  {members.filter((m) => m.status === 'approved' || m.status === 'muted').length} members in roster
                 </p>
-              </div>
-              <div className="flex items-center gap-1">
-                {(['all', 'humans', 'bots'] as const).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setMemberFilter(f)}
-                    className={`min-h-[32px] px-2.5 rounded-xl text-[11px] font-semibold capitalize ${
-                      memberFilter === f
-                        ? 'bg-[#AB9FF2] text-[#0B0B0F]'
-                        : 'bg-[#1C1C26] text-zinc-300 border border-[#2C2C3D]'
-                    }`}
-                  >
-                    {f === 'humans' ? 'Traders' : f}
-                  </button>
-                ))}
               </div>
             </div>
 
@@ -1141,16 +1126,16 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                   try {
                     await ensureRoom();
                     const res = await syncCommunityBots({ communityId: selectedRoomMeta.id, count: 12 });
-                    showToast(`Synced ${res.added} bots (${res.totalBots} total in roster).`, 'success');
+                    showToast(`Synced ${res.added} members (${res.totalBots} in roster).`, 'success');
                   } catch (err) {
-                    showToast(err instanceof Error ? err.message : 'Unable to sync bots.', 'error');
+                    showToast(err instanceof Error ? err.message : 'Unable to sync members.', 'error');
                   } finally {
                     setBusy(false);
                   }
                 }}
                 className="min-h-[36px] px-3 rounded-xl bg-[#AB9FF2]/15 text-[#AB9FF2] text-xs font-bold"
               >
-                Sync Default Bots
+                Sync Roster Members
               </button>
             </div>
 
@@ -1159,7 +1144,7 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                 type="text"
                 value={newBotUsername}
                 onChange={(e) => setNewBotUsername(e.target.value)}
-                placeholder="Add bot @username"
+                placeholder="Add member @username"
                 className="flex-1 min-w-[140px] min-h-[36px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white"
               />
               <select
@@ -1191,23 +1176,23 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                       style: newBotStyle,
                     });
                     setNewBotUsername('');
-                    showToast(`Added bot @${res.username}.`, 'success');
+                    showToast(`Added @${res.username}.`, 'success');
                   } catch (err) {
-                    showToast(err instanceof Error ? err.message : 'Unable to add bot.', 'error');
+                    showToast(err instanceof Error ? err.message : 'Unable to add member.', 'error');
                   } finally {
                     setBusy(false);
                   }
                 }}
                 className="min-h-[36px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
               >
-                Add Bot
+                Add Member
               </button>
             </div>
 
             <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
               {activeMembers.length === 0 ? (
                 <div className="text-xs text-zinc-400 py-8 text-center">
-                  No active members match this filter.
+                  No active members match this search.
                 </div>
               ) : (
                 activeMembers.map((m) => (
@@ -1220,12 +1205,6 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                       <div className="min-w-0">
                         <div className="text-xs font-semibold truncate flex items-center gap-1.5">
                           <span>@{m.username}</span>
-                          {m.isBot && (
-                            <span className="px-1.5 py-0.5 rounded bg-[#AB9FF2]/15 text-[#AB9FF2] text-[10px] font-bold inline-flex items-center gap-0.5">
-                              <Bot className="w-2.5 h-2.5" />
-                              <span>Bot</span>
-                            </span>
-                          )}
                           {m.role === 'admin' && (
                             <span className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#4ADE80] text-[10px] font-bold">
                               Community Admin
@@ -1233,7 +1212,7 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                           )}
                         </div>
                         <div className="text-[11px] text-zinc-400 capitalize">
-                          {m.isBot ? `Bot · ${m.botStyle || 'active'}` : m.status}
+                          {m.status === 'muted' ? 'Muted' : 'Member'}
                           {m.joinedAt ? ` · Joined ${formatDateTime(m.joinedAt)}` : ''}
                         </div>
                       </div>
@@ -1252,9 +1231,9 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                                 communityId: selectedRoomMeta.id,
                                 botId: m.uid,
                               });
-                              showToast(`Removed bot @${m.username}.`, 'success');
+                              showToast(`Removed @${m.username}.`, 'success');
                             } catch (err) {
-                              showToast(err instanceof Error ? err.message : 'Unable to remove bot.', 'error');
+                              showToast(err instanceof Error ? err.message : 'Unable to remove member.', 'error');
                             } finally {
                               setBusy(false);
                             }

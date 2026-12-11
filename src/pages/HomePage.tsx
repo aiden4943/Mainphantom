@@ -26,7 +26,7 @@ import type { PositionRecord, SignalData, SignalParticipant } from '../types';
 
 export const HomePage: React.FC = () => {
   const { user, profile, wallet, walletLoading, isAnyAdmin, memberships } = useAuth();
-  const { coins, getPrice, getTicker } = useMarketPrices();
+  const { coins, getTicker } = useMarketPrices();
   const navigate = useNavigate();
 
   const [positions, setPositions] = useState<PositionRecord[]>([]);
@@ -82,14 +82,7 @@ export const HomePage: React.FC = () => {
   const pulseCoins = coins.slice(0, 8);
   const joinedCount = Object.values(memberships).filter((m) => m.status === 'approved').length;
 
-  const openPnl = positions.reduce((sum, p) => {
-    if (p.status !== 'open') return sum;
-    const price = getPrice(p.coinId) || p.entryPrice;
-    const pct = p.side === 'buy' ? (price - p.entryPrice) / p.entryPrice : (p.entryPrice - price) / p.entryPrice;
-    return sum + p.sizeUsd * pct;
-  }, 0);
-
-  const totalEquity = (wallet?.mainBalance ?? 0) + (wallet?.tradeProfitBalance ?? 0) + openPnl;
+  const totalEquity = (wallet?.mainBalance ?? 0) + (wallet?.tradeProfitBalance ?? 0);
 
   return (
     <div className="max-w-7xl mx-auto p-4 lg:p-6 space-y-5">

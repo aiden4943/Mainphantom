@@ -22,6 +22,7 @@ import {
   shareOrDownloadReceiptFile,
   type TransferReceiptData,
 } from '../lib/receiptExport';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 
 interface TransferReceiptModalProps {
   receipt: TransferReceiptData | null;
@@ -36,6 +37,8 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
   const [exporting, setExporting] = useState<string | null>(null);
   const [copiedTx, setCopiedTx] = useState(false);
   const [whatsappNotice, setWhatsappNotice] = useState<string | null>(null);
+
+  useBodyScrollLock(Boolean(receipt));
 
   useEffect(() => {
     setWhatsappNotice(null);
@@ -191,12 +194,16 @@ export const TransferReceiptModal: React.FC<TransferReceiptModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm overscroll-none"
       role="dialog"
       aria-modal="true"
       aria-labelledby="transfer-receipt-title"
     >
-      <div className="w-full max-w-md max-h-[92vh] overflow-y-auto rounded-3xl bg-[#14141B] border border-[#252534] shadow-2xl">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-md max-h-[90dvh] overflow-y-auto ios-scroll rounded-3xl bg-[#14141B] border border-[#252534] shadow-2xl"
+      >
         {/* Top Modal Bar */}
         <div className="flex items-center justify-between px-5 pt-5 pb-3 border-b border-[#222230]">
           <div className="flex items-center gap-2.5">

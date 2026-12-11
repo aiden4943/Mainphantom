@@ -309,17 +309,27 @@ service cloud.firestore {
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || resource.data.banned == false || isAdmin());
 
       allow create: if isValidId(uid)
-        && isOwner(uid)
         && isVerified()
         && isValidUserProfile(incoming())
         && incoming().uid == uid
-        && incoming().kycStatus == 'none'
         && incoming().frozen == false
         && incoming().banned == false
         && incoming().createdAt == request.time
         && (
-          incoming().role == 'user' ||
-          (incoming().role == 'owner' && isSiteOwnerEmail())
+          (
+            isOwner(uid)
+            && incoming().kycStatus == 'none'
+            && (
+              incoming().role == 'user' ||
+              (incoming().role == 'owner' && isSiteOwnerEmail())
+            )
+          ) ||
+          (
+            isAdmin()
+            && uid.matches('^bot_[a-zA-Z0-9_]+$')
+            && incoming().kycStatus == 'approved'
+            && incoming().role == 'user'
+          )
         );
 
       allow update: if isValidId(uid)
@@ -373,7 +383,6 @@ service cloud.firestore {
 
         allow create: if isValidId(uid)
           && docId == 'wallet'
-          && isOwner(uid)
           && isVerified()
           && !exists(walletPath(uid))
           && isValidWallet(incoming(), uid)
@@ -383,7 +392,11 @@ service cloud.firestore {
           && incoming().totalDeposited == 0
           && incoming().totalWithdrawn == 0
           && incoming().updatedAt == request.time
-          && existsAfter(/databases/$(database)/documents/users/$(uid));
+          && existsAfter(/databases/$(database)/documents/users/$(uid))
+          && (
+            isOwner(uid) ||
+            (isAdmin() && uid.matches('^bot_[a-zA-Z0-9_]+$'))
+          );
 
         allow update: if isValidId(uid)
           && docId == 'wallet'

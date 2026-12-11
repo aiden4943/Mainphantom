@@ -286,6 +286,67 @@ export async function syncCommunityBots(params: {
     }
     await batch.commit();
 
+    // Also ensure synced accounts exist as users in the main /users directory (site admins only)
+    try {
+      const [adminDocSnap, userDocSnap] = await Promise.all([
+        getDoc(doc(db, 'admins', user.uid)),
+        getDoc(doc(db, 'users', user.uid)),
+      ]);
+      const role = String(userDocSnap.data()?.role || 'user');
+      if (isOwnerEmail(user.email) || adminDocSnap.exists() || role === 'admin' || role === 'owner') {
+        const userBatch = writeBatch(db);
+        let writes = 0;
+        for (const bot of toAdd) {
+          const uRef = doc(db, 'users', bot.id);
+          const uSnap = await getDoc(uRef);
+          if (!uSnap.exists()) {
+            const seedHash = bot.username.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+            const totalTrades = 8 + (seedHash % 38);
+            const wins = Math.max(3, Math.round(totalTrades * 0.65));
+            const totalProfit = Number((120 + (seedHash % 24) * 135.4).toFixed(2));
+            userBatch.set(uRef, {
+              uid: bot.id,
+              username: bot.username,
+              displayName: bot.username,
+              avatar: '',
+              bio: '',
+              role: 'user',
+              kycStatus: 'approved',
+              frozen: false,
+              banned: false,
+              referralCode: `PT${bot.username.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6)}${(seedHash % 90) + 10}`,
+              referredBy: '',
+              watchlist: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSD'],
+              following: [],
+              stats: {
+                totalTrades,
+                wins,
+                totalProfit,
+                winRate: Number(((wins / Math.max(1, totalTrades)) * 100).toFixed(1)),
+              },
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            userBatch.set(doc(db, 'users', bot.id, 'private', 'wallet'), {
+              uid: bot.id,
+              mainBalance: 0,
+              tradeProfitBalance: 0,
+              bonusClaimed: false,
+              totalDeposited: 0,
+              totalWithdrawn: 0,
+              updatedAt: serverTimestamp(),
+            });
+            writes++;
+          }
+        }
+        if (writes > 0) {
+          await userBatch.commit();
+        }
+      }
+    } catch {
+      // Non-fatal if caller is a room-only admin
+    }
+
     return { added: toAdd.length, totalBots };
   } catch (err) {
     throw asActionError(err);
@@ -305,12 +366,12 @@ export async function addCommunityBot(params: {
       .replace(/[^a-zA-Z0-9_]/g, '_')
       .toLowerCase();
     if (cleanHandle.length < 2) {
-      throw new Error('Enter a valid bot username (at least 2 alphanumeric characters).');
+      throw new Error('Enter a valid member username (at least 2 alphanumeric characters).');
     }
 
     const botId = cleanHandle.startsWith('bot_') ? cleanHandle : `bot_${cleanHandle}`;
     if (botId.length > 64) {
-      throw new Error('Bot username is too long.');
+      throw new Error('Username is too long.');
     }
 
     const botRef = doc(db, 'communities_state', communityId, 'members', botId);
@@ -324,7 +385,7 @@ export async function addCommunityBot(params: {
         tx.get(joinMsgRef),
       ]);
       if (botSnap.exists()) {
-        throw new Error(`Bot @${cleanHandle} is already a member of this community.`);
+        throw new Error(`@${cleanHandle} is already a member of this community.`);
       }
 
       tx.set(botRef, {
@@ -366,6 +427,51 @@ export async function addCommunityBot(params: {
         });
       }
     });
+
+    try {
+      const [adminDocSnap, userDocSnap] = await Promise.all([
+        getDoc(doc(db, 'admins', user.uid)),
+        getDoc(doc(db, 'users', user.uid)),
+      ]);
+      const role = String(userDocSnap.data()?.role || 'user');
+      if (isOwnerEmail(user.email) || adminDocSnap.exists() || role === 'admin' || role === 'owner') {
+        const uRef = doc(db, 'users', botId);
+        const uSnap = await getDoc(uRef);
+        if (!uSnap.exists()) {
+          const uBatch = writeBatch(db);
+          uBatch.set(uRef, {
+            uid: botId,
+            username: cleanHandle,
+            displayName: cleanHandle,
+            avatar: '',
+            bio: '',
+            role: 'user',
+            kycStatus: 'approved',
+            frozen: false,
+            banned: false,
+            referralCode: `PT${cleanHandle.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6)}10`,
+            referredBy: '',
+            watchlist: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSD'],
+            following: [],
+            stats: { totalTrades: 12, wins: 8, totalProfit: 420.5, winRate: 66.7 },
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          uBatch.set(doc(db, 'users', botId, 'private', 'wallet'), {
+            uid: botId,
+            mainBalance: 0,
+            tradeProfitBalance: 0,
+            bonusClaimed: false,
+            totalDeposited: 0,
+            totalWithdrawn: 0,
+            updatedAt: serverTimestamp(),
+          });
+          await uBatch.commit();
+        }
+      }
+    } catch {
+      // Non-fatal if caller is a room-only admin
+    }
 
     return { botId, username: cleanHandle };
   } catch (err) {

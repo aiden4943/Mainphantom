@@ -15,13 +15,27 @@
     --color-negative: #EF4444;
   }
 
-  html,
+  html {
+    background-color: var(--bg-canvas);
+    color: #F4F4F8;
+    overflow-x: clip;
+    overscroll-behavior: none;
+  }
+
   body {
     font-family: var(--font-sans);
     background-color: var(--bg-canvas);
     color: #F4F4F8;
-    overflow-x: hidden;
+    overflow-x: clip;
+    overscroll-behavior-y: none;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  html.ios-viewport-lock,
+  body.ios-viewport-lock {
+    overflow: hidden !important;
+    height: 100% !important;
+    overscroll-behavior: none !important;
   }
 
   /* Enforce >=16px font size on mobile inputs to prevent iOS Safari auto-zoom */
@@ -30,6 +44,12 @@
   select {
     font-size: 16px;
   }
+}
+
+.ios-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
 }
 
 .font-mono-tabular {

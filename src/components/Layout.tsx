@@ -30,6 +30,7 @@ import { UserAvatar } from './Avatar';
 import { OfflineBanner, PWAInstallButton } from './PWAInstallButton';
 import { SkeletonBox } from './Skeleton';
 import { useToast } from './Toast';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 
 interface NavLinkItem {
   to: string;
@@ -163,6 +164,8 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
   // Full-screen room view hides bottom nav & global top bar on mobile so WhatsApp-style layout shines
   const isChatRoom = /^\/communities\/[^/]+$/.test(location.pathname);
 
+  useBodyScrollLock(sidebarOpen);
+
   const isRouteActive = (to: string): boolean => {
     const [pathPart, queryPart] = to.split('?');
     if (queryPart) {
@@ -230,7 +233,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
         </div>
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
+      <nav className="flex-1 min-h-0 overflow-y-auto ios-scroll px-3 py-3 space-y-0.5">
         {SIDEBAR_ITEMS.filter((item) => !item.adminOnly || isAnyAdmin).map((item) => {
           const Icon = item.icon;
           const active = isRouteActive(item.to);
@@ -275,7 +278,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
   );
 
   return (
-    <div className="min-h-dvh bg-[#0B0B0F] text-[#F4F4F8] flex">
+    <div className={`${isChatRoom ? 'h-dvh overflow-hidden' : 'min-h-dvh'} bg-[#0B0B0F] text-[#F4F4F8] flex`}>
       {/* Desktop Persistent Sidebar */}
       <aside className="hidden lg:block w-[260px] shrink-0 border-r border-[#23232F] sticky top-0 h-dvh">
         {renderSidebarBody()}
@@ -283,7 +286,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
 
       {/* Mobile / Tablet Slide-over Sidebar */}
       {sidebarOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className="fixed inset-0 z-50 lg:hidden flex overscroll-none">
           <div
             className="fixed inset-0 bg-black/70 backdrop-blur-sm"
             onClick={() => setSidebarOpen(false)}
@@ -295,7 +298,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
       )}
 
       {/* Main Column */}
-      <div className="flex-1 min-w-0 flex flex-col min-h-dvh">
+      <div className={`flex-1 min-w-0 flex flex-col ${isChatRoom ? 'h-dvh overflow-hidden' : 'min-h-dvh'}`}>
         <OfflineBanner />
 
         {bootstrapError && (
@@ -379,7 +382,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
         </header>
 
         {/* Main Viewport */}
-        <main className={`flex-1 min-w-0 ${isChatRoom ? '' : 'pb-24 lg:pb-8'}`}>
+        <main className={`flex-1 min-w-0 ${isChatRoom ? 'min-h-0 flex flex-col overflow-hidden' : 'pb-24 lg:pb-8'}`}>
           {children}
         </main>
 

@@ -123,6 +123,14 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({ users, current
     <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
       {/* User Directory */}
       <div className="lg:col-span-2 rounded-3xl bg-[#14141B] border border-[#23232F] p-4 space-y-3">
+        <div className="flex items-center justify-between px-1">
+          <span className="text-xs font-semibold text-zinc-400">
+            Users ({filtered.length})
+          </span>
+          {search.trim() && (
+            <span className="text-[11px] text-zinc-500">Filtered from {users.length}</span>
+          )}
+        </div>
         <div className="relative">
           <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input

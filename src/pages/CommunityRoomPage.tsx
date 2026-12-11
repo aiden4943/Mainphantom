@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
-  Bot,
   CandlestickChart,
   Edit3,
   FileText,
@@ -63,6 +62,7 @@ import {
   syncCommunityBots,
   triggerAiBotReply,
 } from '../lib/actions/communityActions';
+import { BOT_PERSONAS } from '../lib/botContent';
 import { findCatalogCommunity } from '../lib/communityCatalog';
 import { getCommunityCounts } from '../lib/communityCounts';
 import { db } from '../lib/firebase';
@@ -70,6 +70,7 @@ import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { formatClockTime, formatDateTime, formatPrice, formatUsd, toMillis } from '../lib/format';
 import { compressImageFile } from '../lib/imageCompress';
 import { computeRequiredBalanceUsd } from '../lib/signalScenario';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type {
   CommunityMember,
   CommunityMessage,
@@ -143,7 +144,6 @@ export const CommunityRoomPage: React.FC = () => {
 
   const [showMembersModal, setShowMembersModal] = useState(false);
   const [membersSearch, setMembersSearch] = useState('');
-  const [membersFilter, setMembersFilter] = useState<'all' | 'humans' | 'bots'>('all');
   const [newBotUsername, setNewBotUsername] = useState('');
   const [newBotStyle, setNewBotStyle] = useState<'veteran' | 'cautious' | 'hype' | 'newbie' | 'skeptic'>('veteran');
 
@@ -174,10 +174,57 @@ export const CommunityRoomPage: React.FC = () => {
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [unseenCount, setUnseenCount] = useState(0);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false
+  );
+  const [mobileViewportStyle, setMobileViewportStyle] = useState<{ height: number; top: number } | null>(null);
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const ensuredRef = useRef<string | null>(null);
+
+  const anyRoomModalOpen =
+    showRulesModal ||
+    showMembersModal ||
+    showSignalModal ||
+    showWelcomeModal ||
+    Boolean(showMemberActionModal) ||
+    Boolean(lightboxImage);
+
+  useBodyScrollLock(isMobileViewport || anyRoomModalOpen);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncViewport = () => {
+      const mobile = window.innerWidth < 1024;
+      setIsMobileViewport(mobile);
+      if (mobile && window.visualViewport) {
+        const vv = window.visualViewport;
+        setMobileViewportStyle({
+          height: Math.max(240, Math.round(vv.height)),
+          top: Math.max(0, Math.round(vv.offsetTop)),
+        });
+        if (window.scrollY !== 0) {
+          window.scrollTo(0, 0);
+        }
+      } else if (mobile) {
+        setMobileViewportStyle({ height: window.innerHeight, top: 0 });
+      } else {
+        setMobileViewportStyle(null);
+      }
+    };
+
+    syncViewport();
+    window.addEventListener('resize', syncViewport);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', syncViewport);
+    vv?.addEventListener('scroll', syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('scroll', syncViewport);
+    };
+  }, []);
 
   const roomName = roomState?.name || catalogItem?.name || communityId;
   const roomCoin = roomState?.coin || catalogItem?.coin || 'BTC';
@@ -731,12 +778,36 @@ export const CommunityRoomPage: React.FC = () => {
       });
   }, [roomState?.rulesList, roomState?.rules]);
 
+  const persistedMemberIds = useMemo(
+    () => new Set(membersList.map((m) => m.uid)),
+    [membersList]
+  );
+
   const allRoomMembers = useMemo(() => {
     const entries = [...membersList];
+    const hasSyncedRoster = entries.some((m) => m.isBot);
+    if (!hasSyncedRoster) {
+      const seenHandles = new Set(entries.map((m) => m.username.toLowerCase()));
+      for (const persona of BOT_PERSONAS.slice(0, 16)) {
+        if (seenHandles.has(persona.username.toLowerCase())) continue;
+        seenHandles.add(persona.username.toLowerCase());
+        entries.push({
+          uid: persona.id,
+          username: persona.username,
+          displayName: persona.username,
+          avatar: '',
+          role: 'member',
+          status: 'approved',
+          isBot: true,
+          botStyle: persona.style,
+          joinedAt: null,
+          updatedAt: null,
+        });
+      }
+    }
     entries.sort((a, b) => {
       if (a.role === 'admin' && b.role !== 'admin') return -1;
       if (a.role !== 'admin' && b.role === 'admin') return 1;
-      if (Boolean(a.isBot) !== Boolean(b.isBot)) return a.isBot ? 1 : -1;
       return a.username.localeCompare(b.username);
     });
     return entries;
@@ -744,33 +815,29 @@ export const CommunityRoomPage: React.FC = () => {
 
   const filteredRoomMembers = useMemo(() => {
     const q = membersSearch.trim().toLowerCase().replace(/^@/, '');
-    return allRoomMembers.filter((m) => {
-      if (membersFilter === 'humans' && m.isBot) return false;
-      if (membersFilter === 'bots' && !m.isBot) return false;
-      if (!q) return true;
-      return (
+    if (!q) return allRoomMembers;
+    return allRoomMembers.filter(
+      (m) =>
         m.username.toLowerCase().includes(q) ||
         String(m.displayName || '').toLowerCase().includes(q)
-      );
-    });
-  }, [allRoomMembers, membersSearch, membersFilter]);
+    );
+  }, [allRoomMembers, membersSearch]);
 
   const mentionCandidates = useMemo(() => {
     const match = draft.match(/(?:^|\s)@(\w*)$/);
     const q = (match?.[1] || '').toLowerCase();
     const byHandle = new Map<
       string,
-      { username: string; displayName: string; isBot: boolean; isAdmin: boolean }
+      { username: string; displayName: string; isAdmin: boolean }
     >();
 
-    for (const m of membersList) {
+    for (const m of allRoomMembers) {
       if (!m.username) continue;
       const key = m.username.toLowerCase();
       if (!byHandle.has(key)) {
         byHandle.set(key, {
           username: m.username,
           displayName: m.displayName || m.username,
-          isBot: Boolean(m.isBot),
           isAdmin: m.role === 'admin',
         });
       }
@@ -783,7 +850,6 @@ export const CommunityRoomPage: React.FC = () => {
         byHandle.set(key, {
           username: msg.authorUsername,
           displayName: msg.authorUsername,
-          isBot: Boolean(msg.isBot),
           isAdmin: Boolean(msg.isAdmin),
         });
       }
@@ -801,11 +867,10 @@ export const CommunityRoomPage: React.FC = () => {
         const bPrefix = q && b.username.toLowerCase().startsWith(q) ? 0 : 1;
         if (aPrefix !== bPrefix) return aPrefix - bPrefix;
         if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
-        if (a.isBot !== b.isBot) return a.isBot ? 1 : -1;
         return a.username.localeCompare(b.username);
       })
       .slice(0, 12);
-  }, [membersList, visibleMessages, draft]);
+  }, [allRoomMembers, visibleMessages, draft]);
 
   const welcomeSuggestions = useMemo(() => {
     const q = welcomeSearch.trim().toLowerCase().replace(/^@/, '');
@@ -879,7 +944,14 @@ export const CommunityRoomPage: React.FC = () => {
   }
 
   return (
-    <div className="h-dvh lg:h-[calc(100dvh-3.5rem)] bg-[#0B0B0F] flex flex-col overflow-hidden">
+    <div
+      style={
+        mobileViewportStyle
+          ? { height: `${mobileViewportStyle.height}px`, top: `${mobileViewportStyle.top}px` }
+          : undefined
+      }
+      className="fixed inset-x-0 top-0 h-dvh lg:static lg:h-full lg:flex-1 bg-[#0B0B0F] flex flex-col overflow-hidden overscroll-none z-20"
+    >
       {/* Pinned WhatsApp-style Header (never truncates member count) */}
       <header className="shrink-0 bg-[#111118] border-b border-[#23232F] px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2 pt-safe">
         <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -1071,7 +1143,7 @@ export const CommunityRoomPage: React.FC = () => {
             onClick={() =>
               void runAdminAction(
                 () => adminToggleLock(communityId, !isLocked),
-                !isLocked ? 'Group locked & scheduled bots cancelled' : 'Group opened'
+                !isLocked ? 'Group locked' : 'Group opened'
               )
             }
             className={`min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1 ${
@@ -1166,11 +1238,11 @@ export const CommunityRoomPage: React.FC = () => {
       )}
 
       {/* Scrolling Messages List */}
-      <div className="relative flex-1 min-h-0">
+      <div className="relative flex-1 min-h-0 overflow-hidden">
         <div
           ref={listRef}
           onScroll={handleScroll}
-          className="h-full overflow-y-auto px-2.5 sm:px-5 py-3.5 sm:py-4 space-y-3.5 sm:space-y-4"
+          className="h-full overflow-y-auto ios-scroll px-2.5 sm:px-5 py-3.5 sm:py-4 space-y-3.5 sm:space-y-4"
         >
           {hasMoreHistory && (
             <div className="flex justify-center pb-2">
@@ -1218,12 +1290,6 @@ export const CommunityRoomPage: React.FC = () => {
                   <span className="font-semibold text-[#AB9FF2]">@{msg.authorUsername}</span>
                   {msg.isAdmin && (
                     <span className="text-[11px] font-bold text-[#22C55E]">· Admin</span>
-                  )}
-                  {msg.isBot && (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-[#AB9FF2]/15 text-[#AB9FF2] text-[10px] font-semibold">
-                      <Bot className="w-2.5 h-2.5" />
-                      <span>Bot</span>
-                    </span>
                   )}
                   <span className="font-mono-tabular text-[11px] text-zinc-500">
                     {formatClockTime(msg.isBot && msg.visibleAt ? msg.visibleAt : msg.createdAt)}
@@ -1389,9 +1455,9 @@ export const CommunityRoomPage: React.FC = () => {
         ) : (
           <div className="space-y-2 relative">
             {showMentions && mentionCandidates.length > 0 && (
-              <div className="absolute bottom-full left-0 right-0 mb-2 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-2 max-h-56 overflow-y-auto space-y-1 shadow-2xl z-30">
+              <div className="absolute bottom-full left-0 right-0 mb-2 rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-2 max-h-56 overflow-y-auto ios-scroll space-y-1 shadow-2xl z-30">
                 <div className="text-[10px] uppercase tracking-wider text-zinc-500 px-2 pb-1">
-                  Mention member or bot
+                  Mention member
                 </div>
                 {mentionCandidates.map((cand, idx) => (
                   <button
@@ -1416,12 +1482,6 @@ export const CommunityRoomPage: React.FC = () => {
                       {cand.isAdmin && (
                         <span className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#4ADE80] text-[10px] font-bold">
                           Admin
-                        </span>
-                      )}
-                      {cand.isBot && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#AB9FF2]/15 text-[#AB9FF2] text-[10px] font-bold inline-flex items-center gap-0.5">
-                          <Bot className="w-2.5 h-2.5" />
-                          <span>Bot</span>
                         </span>
                       )}
                     </div>
@@ -1500,7 +1560,7 @@ export const CommunityRoomPage: React.FC = () => {
                     }
                   }
                 }}
-                placeholder="Message community or @tag member/bot..."
+                placeholder="Message community or @tag member..."
                 maxLength={1000}
                 className="flex-1 min-w-0 min-h-[44px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#AB9FF2]"
               />
@@ -1519,8 +1579,15 @@ export const CommunityRoomPage: React.FC = () => {
 
       {/* Rules Modal (Structured + Editable for Authorized Admins) */}
       {showRulesModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-3xl bg-[#14141B] border border-[#23232F] p-6 space-y-4 max-h-[85dvh] flex flex-col">
+        <div
+          onClick={() => setShowRulesModal(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 pb-safe space-y-4 max-h-[85dvh] flex flex-col overflow-hidden"
+          >
+            <div className="w-10 h-1 rounded-full bg-zinc-700 mx-auto -mt-1 sm:hidden shrink-0" />
             <div className="flex items-center justify-between shrink-0">
               <div>
                 <h3 className="text-lg font-bold">{roomName} Rules</h3>
@@ -1551,7 +1618,7 @@ export const CommunityRoomPage: React.FC = () => {
             </div>
 
             {!editingRules ? (
-              <div className="overflow-y-auto space-y-2.5 flex-1 pr-0.5">
+              <div className="overflow-y-auto ios-scroll space-y-2.5 flex-1 min-h-0 pr-0.5">
                 {structuredRules.map((rule, idx) => (
                   <div
                     key={rule.id || idx}
@@ -1567,7 +1634,7 @@ export const CommunityRoomPage: React.FC = () => {
                 ))}
               </div>
             ) : (
-              <div className="overflow-y-auto space-y-3 flex-1 pr-0.5">
+              <div className="overflow-y-auto ios-scroll space-y-3 flex-1 min-h-0 pr-0.5">
                 {rulesDraft.map((rule, idx) => (
                   <div
                     key={rule.id}
@@ -1685,15 +1752,22 @@ export const CommunityRoomPage: React.FC = () => {
         </div>
       )}
 
-      {/* Members & Bots Modal (Visible to approved members; moderation controls for admins) */}
+      {/* Community Members Modal (Visible to approved members; moderation controls for admins) */}
       {showMembersModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-3xl bg-[#14141B] border border-[#23232F] p-6 space-y-4 max-h-[86dvh] flex flex-col">
+        <div
+          onClick={() => setShowMembersModal(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 pb-safe space-y-4 max-h-[86dvh] flex flex-col overflow-hidden"
+          >
+            <div className="w-10 h-1 rounded-full bg-zinc-700 mx-auto -mt-1 sm:hidden shrink-0" />
             <div className="flex items-center justify-between shrink-0">
               <div>
                 <h3 className="text-lg font-bold">Community Members</h3>
                 <p className="text-xs text-zinc-400 font-mono-tabular">
-                  {counts.onlineCount} chatting · {counts.membersCount} total ({allRoomMembers.filter((m) => !m.isBot).length} traders, {allRoomMembers.filter((m) => m.isBot).length} bots)
+                  {counts.onlineCount} chatting · {counts.membersCount} members
                 </p>
               </div>
               <button type="button" onClick={() => setShowMembersModal(false)} className="p-2 text-zinc-400">
@@ -1701,48 +1775,32 @@ export const CommunityRoomPage: React.FC = () => {
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="shrink-0">
               <input
                 type="search"
                 value={membersSearch}
                 onChange={(e) => setMembersSearch(e.target.value)}
-                placeholder="Search members or bots by @username..."
-                className="flex-1 min-w-[180px] min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#AB9FF2]"
+                placeholder="Search members by @username..."
+                className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#AB9FF2]"
               />
-              <div className="flex items-center gap-1">
-                {(['all', 'humans', 'bots'] as const).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setMembersFilter(f)}
-                    className={`min-h-[36px] px-2.5 rounded-xl text-xs font-semibold capitalize ${
-                      membersFilter === f
-                        ? 'bg-[#AB9FF2] text-[#0B0B0F]'
-                        : 'bg-[#1C1C26] text-zinc-300 border border-[#2C2C3D]'
-                    }`}
-                  >
-                    {f === 'humans' ? 'Traders' : f}
-                  </button>
-                ))}
-              </div>
             </div>
 
             {isRoomAdmin && (
               <div className="shrink-0 rounded-2xl bg-[#1C1C26]/70 border border-[#2C2C3D] p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-zinc-300">Bot Member Controls</span>
+                  <span className="text-xs font-semibold text-zinc-300">Member Roster Controls</span>
                   <button
                     type="button"
                     disabled={adminBusy}
                     onClick={() =>
                       void runAdminAction(
                         () => syncCommunityBots({ communityId, count: 12 }),
-                        'Synced community bots into roster'
+                        'Synced desk members into roster'
                       )
                     }
                     className="px-2.5 py-1 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-[11px] font-bold"
                   >
-                    Sync Default Bots
+                    Sync Desk Members
                   </button>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1750,7 +1808,7 @@ export const CommunityRoomPage: React.FC = () => {
                     type="text"
                     value={newBotUsername}
                     onChange={(e) => setNewBotUsername(e.target.value)}
-                    placeholder="New bot @username"
+                    placeholder="New member @username"
                     className="flex-1 min-w-[140px] min-h-[36px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs text-white"
                   />
                   <select
@@ -1782,18 +1840,18 @@ export const CommunityRoomPage: React.FC = () => {
                           });
                           setNewBotUsername('');
                         },
-                        `Added bot @${handle.replace(/^@/, '')}`
+                        `Added @${handle.replace(/^@/, '')}`
                       );
                     }}
                     className="min-h-[36px] px-3 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
                   >
-                    Add Bot
+                    Add Member
                   </button>
                 </div>
               </div>
             )}
 
-            <div className="overflow-y-auto space-y-2 flex-1 pr-0.5">
+            <div className="overflow-y-auto ios-scroll space-y-2 flex-1 min-h-0 pr-0.5">
               {filteredRoomMembers.map((m) => (
                 <div
                   key={m.uid}
@@ -1804,12 +1862,6 @@ export const CommunityRoomPage: React.FC = () => {
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <span className="text-sm font-semibold text-white truncate">@{m.username}</span>
-                        {m.isBot && (
-                          <span className="px-1.5 py-0.5 rounded bg-[#AB9FF2]/15 text-[#AB9FF2] text-[10px] font-bold inline-flex items-center gap-0.5">
-                            <Bot className="w-2.5 h-2.5" />
-                            <span>Bot</span>
-                          </span>
-                        )}
                         {m.role === 'admin' && (
                           <span className="px-1.5 py-0.5 rounded bg-[#22C55E]/15 text-[#4ADE80] text-[10px] font-bold">
                             Community Admin
@@ -1817,13 +1869,13 @@ export const CommunityRoomPage: React.FC = () => {
                         )}
                       </div>
                       <div className="text-[11px] text-zinc-400">
-                        {m.status === 'muted' ? 'Muted' : m.isBot ? `Bot (${m.botStyle || 'active'})` : 'Member'}
+                        {m.status === 'muted' ? 'Muted' : 'Member'}
                         {m.joinedAt ? ` · Joined ${formatDateTime(m.joinedAt)}` : ''}
                       </div>
                     </div>
                   </div>
 
-                  {isRoomAdmin && m.uid !== user?.uid && (
+                  {isRoomAdmin && m.uid !== user?.uid && persistedMemberIds.has(m.uid) && (
                     <div className="flex items-center gap-1 shrink-0">
                       {m.isBot ? (
                         <button
@@ -1832,12 +1884,12 @@ export const CommunityRoomPage: React.FC = () => {
                           onClick={() =>
                             void runAdminAction(
                               () => removeCommunityBot({ communityId, botId: m.uid }),
-                              `Removed bot @${m.username}`
+                              `Removed @${m.username}`
                             )
                           }
                           className="px-2.5 py-1 rounded-lg bg-red-500/15 text-red-300 text-xs font-semibold shrink-0"
                         >
-                          Remove Bot
+                          Remove
                         </button>
                       ) : (
                         <>
@@ -1918,8 +1970,12 @@ export const CommunityRoomPage: React.FC = () => {
 
       {/* Welcome User Autocomplete & Custom Username Modal */}
       {showWelcomeModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
+        <div
+          onClick={() => setShowWelcomeModal(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
           <form
+            onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
               e.preventDefault();
               const clean = welcomeSearch.trim().replace(/^@/, '');
@@ -1938,7 +1994,7 @@ export const CommunityRoomPage: React.FC = () => {
               setShowWelcomeModal(false);
               setWelcomeSearch('');
             }}
-            className="w-full max-w-md rounded-3xl bg-[#14141B] border border-[#23232F] p-6 space-y-4"
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 pb-safe space-y-4 max-h-[85dvh] flex flex-col overflow-hidden"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold">Welcome Member</h3>
@@ -1962,7 +2018,7 @@ export const CommunityRoomPage: React.FC = () => {
                 Welcome @{welcomeSearch.trim().replace(/^@/, '')}
               </button>
             )}
-            <div className="space-y-1.5 max-h-48 overflow-y-auto">
+            <div className="space-y-1.5 max-h-48 overflow-y-auto ios-scroll min-h-0">
               {welcomeSuggestions.map((m) => (
                 <button
                   key={m.uid}
@@ -2000,11 +2056,15 @@ export const CommunityRoomPage: React.FC = () => {
 
       {/* Drop Signal Modal */}
       {showSignalModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+        <div
+          onClick={() => setShowSignalModal(false)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
           <form
             noValidate
+            onClick={(e) => e.stopPropagation()}
             onSubmit={handleDropSignal}
-            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3.5 max-h-[90dvh] overflow-y-auto"
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 pb-safe space-y-3.5 max-h-[90dvh] overflow-y-auto ios-scroll"
           >
             <div className="flex items-center justify-between">
               <div>
@@ -2378,8 +2438,14 @@ export const CommunityRoomPage: React.FC = () => {
 
       {/* Kick / Mute Modal */}
       {showMemberActionModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-3xl bg-[#14141B] border border-[#23232F] p-6 space-y-4">
+        <div
+          onClick={() => setShowMemberActionModal(null)}
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 pb-safe space-y-4 max-h-[85dvh] flex flex-col overflow-hidden"
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold capitalize">{showMemberActionModal} Member</h3>
               <button type="button" onClick={() => setShowMemberActionModal(null)} className="p-2 text-zinc-400">
@@ -2393,7 +2459,7 @@ export const CommunityRoomPage: React.FC = () => {
               placeholder="Search @username..."
               className="w-full min-h-[44px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 text-white"
             />
-            <div className="space-y-1.5 max-h-48 overflow-y-auto">
+            <div className="space-y-1.5 max-h-48 overflow-y-auto ios-scroll min-h-0">
               {membersList
                 .filter(
                   (m) =>

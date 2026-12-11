@@ -9,24 +9,76 @@ import { ToastProvider } from './components/Toast';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { MarketProvider } from './hooks/useMarketPrices';
 
-const HomePage = lazy(() => import('./pages/HomePage').then((m) => ({ default: m.HomePage })));
-const MarketsPage = lazy(() => import('./pages/MarketsPage').then((m) => ({ default: m.MarketsPage })));
-const TradePage = lazy(() => import('./pages/TradePage').then((m) => ({ default: m.TradePage })));
-const PositionsPage = lazy(() => import('./pages/PositionsPage').then((m) => ({ default: m.PositionsPage })));
-const WalletPage = lazy(() => import('./pages/WalletPage').then((m) => ({ default: m.WalletPage })));
-const TransactionsPage = lazy(() => import('./pages/TransactionsPage').then((m) => ({ default: m.TransactionsPage })));
-const CommunitiesPage = lazy(() => import('./pages/CommunitiesPage').then((m) => ({ default: m.CommunitiesPage })));
-const CommunityRoomPage = lazy(() => import('./pages/CommunityRoomPage').then((m) => ({ default: m.CommunityRoomPage })));
-const SignalsPage = lazy(() => import('./pages/SignalsPage').then((m) => ({ default: m.SignalsPage })));
-const HowItWorksPage = lazy(() => import('./pages/HowItWorksPage').then((m) => ({ default: m.HowItWorksPage })));
-const KycPage = lazy(() => import('./pages/KycPage').then((m) => ({ default: m.KycPage })));
-const NotificationsPage = lazy(() => import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
-const LeaderboardPage = lazy(() => import('./pages/LeaderboardPage').then((m) => ({ default: m.LeaderboardPage })));
-const ReferralsPage = lazy(() => import('./pages/ReferralsPage').then((m) => ({ default: m.ReferralsPage })));
-const ProfilePage = lazy(() => import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage })));
-const SupportPage = lazy(() => import('./pages/SupportPage').then((m) => ({ default: m.SupportPage })));
-const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
-const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })));
+import { HomePage } from './pages/HomePage';
+
+function isChunkLoadError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('Loading chunk') ||
+    msg.includes('Unable to preload CSS')
+  );
+}
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    const delays = [200, 600];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        const mod = await factory();
+        if (typeof window !== 'undefined') {
+          try {
+            window.sessionStorage.removeItem('pt_chunk_reload_at');
+          } catch {
+            // ignore storage access error
+          }
+        }
+        return mod;
+      } catch (err) {
+        lastError = err;
+        if (attempt < delays.length && isChunkLoadError(err)) {
+          await new Promise((r) => window.setTimeout(r, delays[attempt]));
+          continue;
+        }
+      }
+    }
+    if (typeof window !== 'undefined' && isChunkLoadError(lastError)) {
+      try {
+        const prev = Number(window.sessionStorage.getItem('pt_chunk_reload_at') || 0);
+        if (!prev || Date.now() - prev > 15_000) {
+          window.sessionStorage.setItem('pt_chunk_reload_at', String(Date.now()));
+          window.location.reload();
+          return new Promise<{ default: T }>(() => {});
+        }
+      } catch {
+        // ignore storage access error
+      }
+    }
+    throw lastError;
+  });
+}
+
+const MarketsPage = lazyWithRetry(() => import('./pages/MarketsPage').then((m) => ({ default: m.MarketsPage })));
+const TradePage = lazyWithRetry(() => import('./pages/TradePage').then((m) => ({ default: m.TradePage })));
+const PositionsPage = lazyWithRetry(() => import('./pages/PositionsPage').then((m) => ({ default: m.PositionsPage })));
+const WalletPage = lazyWithRetry(() => import('./pages/WalletPage').then((m) => ({ default: m.WalletPage })));
+const TransactionsPage = lazyWithRetry(() => import('./pages/TransactionsPage').then((m) => ({ default: m.TransactionsPage })));
+const CommunitiesPage = lazyWithRetry(() => import('./pages/CommunitiesPage').then((m) => ({ default: m.CommunitiesPage })));
+const CommunityRoomPage = lazyWithRetry(() => import('./pages/CommunityRoomPage').then((m) => ({ default: m.CommunityRoomPage })));
+const SignalsPage = lazyWithRetry(() => import('./pages/SignalsPage').then((m) => ({ default: m.SignalsPage })));
+const HowItWorksPage = lazyWithRetry(() => import('./pages/HowItWorksPage').then((m) => ({ default: m.HowItWorksPage })));
+const KycPage = lazyWithRetry(() => import('./pages/KycPage').then((m) => ({ default: m.KycPage })));
+const NotificationsPage = lazyWithRetry(() => import('./pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })));
+const LeaderboardPage = lazyWithRetry(() => import('./pages/LeaderboardPage').then((m) => ({ default: m.LeaderboardPage })));
+const ReferralsPage = lazyWithRetry(() => import('./pages/ReferralsPage').then((m) => ({ default: m.ReferralsPage })));
+const ProfilePage = lazyWithRetry(() => import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage })));
+const SupportPage = lazyWithRetry(() => import('./pages/SupportPage').then((m) => ({ default: m.SupportPage })));
+const SettingsPage = lazyWithRetry(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const AdminPage = lazyWithRetry(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })));
 
 const PageLoader: React.FC = () => (
   <div className="max-w-7xl mx-auto p-4 lg:p-6 space-y-4">
