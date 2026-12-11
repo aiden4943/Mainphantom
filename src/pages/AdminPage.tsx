@@ -140,7 +140,7 @@ interface SupportMsg {
 }
 
 export const AdminPage: React.FC = () => {
-  const { user, isSiteAdmin, isAnyAdmin, memberships, settings } = useAuth();
+  const { user, profileLoading, isSiteAdmin, isAnyAdmin, memberships, settings } = useAuth();
   const { coins, getPrice } = useMarketPrices();
   const { showToast } = useToast();
 
@@ -153,7 +153,14 @@ export const AdminPage: React.FC = () => {
   );
 
   const [tab, setTab] = useState<AdminTab>(isSiteAdmin ? 'overview' : 'communities');
+  const didUserSwitchTabRef = useRef(false);
   const [liveRooms, setLiveRooms] = useState<Record<string, CommunityState>>({});
+
+  useEffect(() => {
+    if (!profileLoading && isSiteAdmin && !didUserSwitchTabRef.current) {
+      setTab('overview');
+    }
+  }, [profileLoading, isSiteAdmin]);
 
   // Site-admin live states
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -967,7 +974,10 @@ export const AdminPage: React.FC = () => {
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
+              onClick={() => {
+                didUserSwitchTabRef.current = true;
+                setTab(item.id);
+              }}
               className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
                 active
                   ? 'bg-[#AB9FF2] text-[#0B0B0F]'
@@ -1025,6 +1035,53 @@ export const AdminPage: React.FC = () => {
               <div className="text-2xl font-bold font-mono-tabular mt-1">
                 {tickets.filter((t) => t.status === 'open').length}
               </div>
+            </div>
+          </div>
+
+          {/* Quick Admin Actions */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 font-bold text-sm text-white">
+                  <DollarSign className="w-4 h-4 text-[#22C55E]" />
+                  <span>Manage User Balance</span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Search any user by username, email, or ID and credit USD directly to Main Balance.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  didUserSwitchTabRef.current = true;
+                  setTab('balance');
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold shrink-0"
+              >
+                Open
+              </button>
+            </div>
+
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 font-bold text-sm text-white">
+                  <Bell className="w-4 h-4 text-[#AB9FF2]" />
+                  <span>Send Notification</span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Deliver direct notifications to a specific user&apos;s inbox labeled From: Admin.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  didUserSwitchTabRef.current = true;
+                  setTab('notify');
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold shrink-0"
+              >
+                Open
+              </button>
             </div>
           </div>
 
@@ -1104,46 +1161,6 @@ export const AdminPage: React.FC = () => {
                   ))
                 )}
               </div>
-            </div>
-          </div>
-          {/* Quick Admin Actions */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-center gap-2 font-bold text-sm text-white">
-                  <DollarSign className="w-4 h-4 text-[#22C55E]" />
-                  <span>Manage User Balance</span>
-                </div>
-                <p className="text-xs text-zinc-400">
-                  Search any user by username, email, or ID and credit USD directly to Main Balance.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTab('balance')}
-                className="min-h-[40px] px-4 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold shrink-0"
-              >
-                Open
-              </button>
-            </div>
-
-            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-center gap-2 font-bold text-sm text-white">
-                  <Bell className="w-4 h-4 text-[#AB9FF2]" />
-                  <span>Send Notification</span>
-                </div>
-                <p className="text-xs text-zinc-400">
-                  Deliver direct notifications to a specific user&apos;s inbox labeled From: Admin.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTab('notify')}
-                className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold shrink-0"
-              >
-                Open
-              </button>
             </div>
           </div>
         </div>

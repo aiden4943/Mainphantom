@@ -597,34 +597,57 @@ export async function sendAdminUserNotification(params: {
     const notifRef = doc(db, 'notifications', notifId);
     let targetUsername = 'Trader';
 
-    await runTransaction(db, async (tx) => {
-      const [uSnap, existingNotifSnap] = await Promise.all([
-        tx.get(targetUserRef),
-        tx.get(notifRef),
-      ]);
-      if (existingNotifSnap.exists()) {
-        throw new Error('Duplicate notification prevented: this message was already sent.');
-      }
-      if (!uSnap.exists()) {
-        throw new Error('Selected recipient user was not found.');
-      }
-      targetUsername = String(uSnap.data().username || 'Trader');
+    const writeDirectNotificationTx = async (includeExtendedFields: boolean) => {
+      await runTransaction(db, async (tx) => {
+        const [uSnap, existingNotifSnap] = await Promise.all([
+          tx.get(targetUserRef),
+          tx.get(notifRef),
+        ]);
+        if (existingNotifSnap.exists()) {
+          throw new Error('Duplicate notification prevented: this message was already sent.');
+        }
+        if (!uSnap.exists()) {
+          throw new Error('Selected recipient user was not found.');
+        }
+        targetUsername = String(uSnap.data().username || 'Trader');
 
-      tx.set(notifRef, {
-        uid: targetUid,
-        title,
-        message,
-        type: 'admin_direct',
-        fromLabel: 'Admin',
-        senderRole: 'admin',
-        senderUsername: adminUsername,
-        adminUid: user.uid,
-        opRef: notifId,
-        read: false,
-        link: '/notifications',
-        createdAt: serverTimestamp(),
+        tx.set(notifRef, {
+          uid: targetUid,
+          title,
+          message,
+          type: 'admin_direct',
+          ...(includeExtendedFields
+            ? {
+                fromLabel: 'Admin',
+                senderRole: 'admin',
+                senderUsername: adminUsername,
+                adminUid: user.uid,
+              }
+            : {}),
+          opRef: notifId,
+          read: false,
+          link: '/notifications',
+          createdAt: serverTimestamp(),
+        });
       });
-    });
+    };
+
+    try {
+      await writeDirectNotificationTx(true);
+    } catch (txErr) {
+      const code = (txErr as { code?: string })?.code || '';
+      const msg = txErr instanceof Error ? txErr.message.toLowerCase() : String(txErr || '').toLowerCase();
+      const isPermDenied =
+        code === 'permission-denied' ||
+        msg.includes('permission-denied') ||
+        msg.includes('missing or insufficient permissions');
+      if (!isPermDenied) {
+        throw txErr;
+      }
+      // Fallback for projects where updated firestore.rules has not been published yet:
+      // still guarded by verifySiteAdminAccess() + Firestore isAdmin() rules, and type='admin_direct' renders From: Admin.
+      await writeDirectNotificationTx(false);
+    }
 
     await Promise.all([
       pushAuditLog({
