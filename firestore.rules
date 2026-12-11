@@ -960,12 +960,15 @@ service cloud.firestore {
         && isVerified()
         && (!('rules' in incoming()) || (incoming().rules is string && incoming().rules.size() <= 4000))
         && (!('rulesList' in incoming()) || (incoming().rulesList is list && incoming().rulesList.size() <= 50))
+        && (!('screenshotProfitMin' in incoming()) || incoming().screenshotProfitMin == null || (incoming().screenshotProfitMin is number && incoming().screenshotProfitMin >= 1 && incoming().screenshotProfitMin <= 10000000))
+        && (!('screenshotProfitMax' in incoming()) || incoming().screenshotProfitMax == null || (incoming().screenshotProfitMax is number && incoming().screenshotProfitMax >= 1 && incoming().screenshotProfitMax <= 10000000))
+        && (!('screenshotProfitMin' in incoming()) || !('screenshotProfitMax' in incoming()) || incoming().screenshotProfitMin == null || incoming().screenshotProfitMax == null || incoming().screenshotProfitMin <= incoming().screenshotProfitMax)
         && (
           isAdmin() ||
           (
             isRoomAdmin(communityId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'locked', 'pinnedMessage', 'rules', 'rulesList', 'botCount', 'memberBase', 'pendingJoinCount', 'updatedAt'
+              'locked', 'pinnedMessage', 'rules', 'rulesList', 'botCount', 'memberBase', 'pendingJoinCount', 'screenshotProfitMin', 'screenshotProfitMax', 'updatedAt'
             ])
           ) ||
           (

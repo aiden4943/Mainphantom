@@ -40,6 +40,7 @@ import {
   removeCommunityBot,
   reviewCommunityJoinRequest,
   saveCommunityRules,
+  saveCommunityScreenshotProfitRange,
   syncCommunityBots,
 } from '../../lib/actions/communityActions';
 import { COMMUNITY_CATEGORIES, COMMUNITY_CATALOG } from '../../lib/communityCatalog';
@@ -118,6 +119,8 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
   const [busy, setBusy] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [welcomeTarget, setWelcomeTarget] = useState('');
+  const [profitMinInput, setProfitMinInput] = useState('');
+  const [profitMaxInput, setProfitMaxInput] = useState('');
 
   // Drop signal state
   const [sigPair, setSigPair] = useState('BTC/USDT');
@@ -241,6 +244,21 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
         })
     );
   }, [selectedRoomId, selectedRoomState?.rulesList, selectedRoomState?.rules]);
+
+  useEffect(() => {
+    const minVal = selectedRoomState?.screenshotProfitMin;
+    const maxVal = selectedRoomState?.screenshotProfitMax;
+    setProfitMinInput(
+      typeof minVal === 'number' && Number.isFinite(minVal) ? String(minVal) : ''
+    );
+    setProfitMaxInput(
+      typeof maxVal === 'number' && Number.isFinite(maxVal) ? String(maxVal) : ''
+    );
+  }, [
+    selectedRoomId,
+    selectedRoomState?.screenshotProfitMin,
+    selectedRoomState?.screenshotProfitMax,
+  ]);
 
   const filteredRooms = useMemo(() => {
     const q = roomSearch.trim().toLowerCase();
@@ -387,6 +405,66 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
       showToast(`Triggered ${botAction.replace('_', ' ')} in ${selectedRoomMeta.name}.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Action failed.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveProfitRange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRoomMeta) return;
+    const minNum = Number(profitMinInput);
+    const maxNum = Number(profitMaxInput);
+    if (
+      profitMinInput.trim() === '' ||
+      profitMaxInput.trim() === '' ||
+      !Number.isFinite(minNum) ||
+      !Number.isFinite(maxNum) ||
+      minNum < 1 ||
+      maxNum > 10_000_000
+    ) {
+      showToast('Enter valid Min and Max profit amounts between $1 and $10,000,000.', 'error');
+      return;
+    }
+    if (minNum > maxNum) {
+      showToast('Min profit cannot be greater than Max profit.', 'error');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      await ensureRoom();
+      const saved = await saveCommunityScreenshotProfitRange({
+        communityId: selectedRoomMeta.id,
+        minProfitUsd: minNum,
+        maxProfitUsd: maxNum,
+      });
+      showToast(
+        `PnL card profit limit for ${selectedRoomMeta.name} set to ${formatUsd(saved.screenshotProfitMin ?? minNum)} – ${formatUsd(saved.screenshotProfitMax ?? maxNum)}.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save PnL profit limit.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetProfitRange = async () => {
+    if (!selectedRoomMeta) return;
+    setBusy(true);
+    try {
+      await ensureRoom();
+      await saveCommunityScreenshotProfitRange({
+        communityId: selectedRoomMeta.id,
+        minProfitUsd: null,
+        maxProfitUsd: null,
+      });
+      setProfitMinInput('');
+      setProfitMaxInput('');
+      showToast(`PnL card profit limit for ${selectedRoomMeta.name} reset to default.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to reset PnL profit limit.', 'error');
     } finally {
       setBusy(false);
     }
@@ -890,6 +968,76 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                 <span>{confirmClear ? 'Tap again to confirm clear' : 'Clear Chat'}</span>
               </button>
             </div>
+
+            <form
+              noValidate
+              onSubmit={(e) => void handleSaveProfitRange(e)}
+              className="mt-2 pt-3 border-t border-[#23232F] space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-semibold text-white">
+                    Auto-Generated PnL Card Profit Limit ({selectedRoomMeta.coin})
+                  </h4>
+                  <p className="text-[11px] text-zinc-400">
+                    Random digits between Min and Max USD will appear on auto-generated PnL cards in {selectedRoomMeta.name}. Each group has its own range.
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono-tabular px-2.5 py-1 rounded-lg bg-[#1C1C26] border border-[#2C2C3D] text-[#AB9FF2]">
+                  {typeof selectedRoomState?.screenshotProfitMin === 'number' &&
+                  typeof selectedRoomState?.screenshotProfitMax === 'number'
+                    ? `Active: ${formatUsd(selectedRoomState.screenshotProfitMin)} – ${formatUsd(selectedRoomState.screenshotProfitMax)}`
+                    : 'Default: $10,400 – $34,899'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end">
+                <div>
+                  <label className="text-[10px] text-zinc-400 block mb-1">Min Profit ($)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min={1}
+                    max={10000000}
+                    value={profitMinInput}
+                    onChange={(e) => setProfitMinInput(e.target.value)}
+                    placeholder="e.g. 600"
+                    className="w-full min-h-[38px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] text-zinc-400 block mb-1">Max Profit ($)</label>
+                  <input
+                    type="number"
+                    step="any"
+                    min={1}
+                    max={10000000}
+                    value={profitMaxInput}
+                    onChange={(e) => setProfitMaxInput(e.target.value)}
+                    placeholder="e.g. 1000"
+                    className="w-full min-h-[38px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold disabled:opacity-40"
+                >
+                  Save Profit Limit
+                </button>
+                {typeof selectedRoomState?.screenshotProfitMin === 'number' &&
+                  typeof selectedRoomState?.screenshotProfitMax === 'number' && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleResetProfitRange()}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-zinc-300 hover:border-[#AB9FF2]/60 disabled:opacity-40"
+                    >
+                      Reset Default
+                    </button>
+                  )}
+              </div>
+            </form>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

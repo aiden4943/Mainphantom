@@ -307,6 +307,8 @@ export interface CommunityState {
   leaseUntil?: number;
   pinnedMessage?: { id: string; authorUsername: string; text: string } | null;
   pendingJoinCount?: number;
+  screenshotProfitMin?: number | null;
+  screenshotProfitMax?: number | null;
   custom?: boolean;
 }
 

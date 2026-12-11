@@ -169,7 +169,10 @@ export function buildCongratsReplyPool(coin: string): Array<{ persona: BotPerson
 }
 
 export function buildProfitScreenshotCaption(profitUsd: number, coin: string): string {
-  const formatted = profitUsd.toLocaleString('en-US');
+  const formatted = profitUsd.toLocaleString('en-US', {
+    minimumFractionDigits: Number.isInteger(profitUsd) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
   const templates = [
     `+$${formatted} closed cleanly on ${coin} 🔥`,
     `locked in +$${formatted} profit on that ${coin} move 🙌`,

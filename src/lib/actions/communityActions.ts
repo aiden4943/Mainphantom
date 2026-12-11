@@ -221,6 +221,54 @@ export async function saveCommunityRules(params: {
   }
 }
 
+export async function saveCommunityScreenshotProfitRange(params: {
+  communityId: string;
+  minProfitUsd: number | null;
+  maxProfitUsd: number | null;
+}): Promise<{ screenshotProfitMin: number | null; screenshotProfitMax: number | null }> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const userSnap = await getDoc(doc(db, 'users', user.uid));
+    const actorUsername = String(userSnap.data()?.username || 'Admin');
+
+    let minVal: number | null = null;
+    let maxVal: number | null = null;
+
+    if (params.minProfitUsd !== null || params.maxProfitUsd !== null) {
+      if (params.minProfitUsd === null || params.maxProfitUsd === null) {
+        throw new Error('Enter both Min and Max profit amounts.');
+      }
+      minVal = Number(safeNum(params.minProfitUsd, 1, 10_000_000, 'min profit ($)').toFixed(2));
+      maxVal = Number(safeNum(params.maxProfitUsd, 1, 10_000_000, 'max profit ($)').toFixed(2));
+      if (minVal > maxVal) {
+        throw new Error('Min profit cannot exceed Max profit.');
+      }
+    }
+
+    await updateDoc(doc(db, 'communities_state', communityId), {
+      screenshotProfitMin: minVal,
+      screenshotProfitMax: maxVal,
+      updatedAt: serverTimestamp(),
+    });
+
+    await pushAuditLog({
+      adminUid: user.uid,
+      adminUsername: actorUsername,
+      action: 'update_screenshot_profit_limit',
+      targetId: communityId,
+      details:
+        minVal !== null && maxVal !== null
+          ? `Set auto PnL profit limit for ${communityId} to $${minVal} - $${maxVal}`
+          : `Reset auto PnL profit limit for ${communityId} to default`,
+    });
+
+    return { screenshotProfitMin: minVal, screenshotProfitMax: maxVal };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export async function syncCommunityBots(params: {
   communityId: string;
   count?: number;
@@ -1237,6 +1285,30 @@ export async function adminBotAction(params: {
         // Fallback smoothly to generated profit cards
       }
 
+      const rawMinProfit = Number(room.screenshotProfitMin);
+      const rawMaxProfit = Number(room.screenshotProfitMax);
+      const hasCustomProfitRange =
+        room.screenshotProfitMin !== null &&
+        room.screenshotProfitMin !== undefined &&
+        room.screenshotProfitMax !== null &&
+        room.screenshotProfitMax !== undefined &&
+        Number.isFinite(rawMinProfit) &&
+        Number.isFinite(rawMaxProfit) &&
+        rawMinProfit >= 1 &&
+        rawMaxProfit >= rawMinProfit;
+
+      const pickRandomProfitUsd = (): number => {
+        if (!hasCustomProfitRange) {
+          return 10_400 + Math.floor(Math.random() * 24_500);
+        }
+        if (Number.isInteger(rawMinProfit) && Number.isInteger(rawMaxProfit)) {
+          return rawMinProfit + Math.floor(Math.random() * (rawMaxProfit - rawMinProfit + 1));
+        }
+        return Number(
+          (rawMinProfit + Math.random() * (rawMaxProfit - rawMinProfit)).toFixed(2)
+        );
+      };
+
       const totalToSchedule =
         params.botAction === 'drop_screenshot' ? Math.min(count, 20) : Math.min(count, 40);
       const chatterPool = pickNonRepeatingLines(
@@ -1259,7 +1331,11 @@ export async function adminBotAction(params: {
         const includeImage = params.botAction === 'drop_screenshot' || i % 3 === 0;
 
         if (includeImage) {
-          const profitUsd = 10_400 + Math.floor(Math.random() * 24_500);
+          const profitUsd = pickRandomProfitUsd();
+          const formattedProfit = profitUsd.toLocaleString('en-US', {
+            minimumFractionDigits: Number.isInteger(profitUsd) ? 0 : 2,
+            maximumFractionDigits: 2,
+          });
           const leverage = [20, 25, 30, 50][i % 4];
           const side = i % 5 === 0 ? 'SHORT' : 'LONG';
           const roiPct = (140 + Math.floor(Math.random() * 280)).toFixed(1);
@@ -1272,7 +1348,7 @@ export async function adminBotAction(params: {
             makeDefaultScreenshotDataUrl(
               `${coin} Signal Execution`,
               coin,
-              `+$${profitUsd.toLocaleString('en-US')}`,
+              `+$${formattedProfit}`,
               side,
               leverage,
               `+${roiPct}%`

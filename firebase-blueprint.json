@@ -308,6 +308,8 @@
         "rulesList": { "type": "array" },
         "pinnedMessage": { "type": "object" },
         "pendingJoinCount": { "type": "number" },
+        "screenshotProfitMin": { "type": ["number", "null"] },
+        "screenshotProfitMax": { "type": ["number", "null"] },
         "custom": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

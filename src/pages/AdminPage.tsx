@@ -21,6 +21,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   Users,
   Wallet,
@@ -41,6 +42,7 @@ import {
 } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import { AdminManageBalancePanel } from '../components/admin/AdminManageBalancePanel';
+import { AdminPnlLimitsPanel } from '../components/admin/AdminPnlLimitsPanel';
 import { AdminRoomsManager } from '../components/admin/AdminRoomsManager';
 import { AdminSendNotificationPanel } from '../components/admin/AdminSendNotificationPanel';
 import { AdminUsersPanel } from '../components/admin/AdminUsersPanel';
@@ -97,6 +99,7 @@ type AdminTab =
   | 'withdrawals'
   | 'communities'
   | 'signals'
+  | 'pnl_limits'
   | 'screenshots'
   | 'coins'
   | 'positions'
@@ -913,6 +916,7 @@ export const AdminPage: React.FC = () => {
           { id: 'withdrawals', label: 'Withdrawals', icon: Wallet, badge: pendingWithdrawals.length },
           { id: 'communities', label: 'Communities', icon: MessageSquare, badge: pendingRoomJoinTotal },
           { id: 'signals', label: 'Signals', icon: Radio, badge: activeSignalsCount },
+          { id: 'pnl_limits', label: 'PnL Limits', icon: SlidersHorizontal },
           { id: 'screenshots', label: 'Screenshots', icon: ImagePlus },
           { id: 'coins', label: 'Coins & Targets', icon: Coins },
           { id: 'positions', label: 'Positions & Trades', icon: Activity, badge: openPositions.length },
@@ -1039,7 +1043,7 @@ export const AdminPage: React.FC = () => {
           </div>
 
           {/* Quick Admin Actions */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2 font-bold text-sm text-white">
@@ -1079,6 +1083,28 @@ export const AdminPage: React.FC = () => {
                   setTab('notify');
                 }}
                 className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold shrink-0"
+              >
+                Open
+              </button>
+            </div>
+
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 font-bold text-sm text-white">
+                  <SlidersHorizontal className="w-4 h-4 text-[#38BDF8]" />
+                  <span>PnL Card Profit Limits</span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Set min and max profit digits shown on auto-generated PnL cards for each group.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  didUserSwitchTabRef.current = true;
+                  setTab('pnl_limits');
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-[#38BDF8] text-[#0B0B0F] text-xs font-bold shrink-0"
               >
                 Open
               </button>
@@ -1769,9 +1795,15 @@ export const AdminPage: React.FC = () => {
         </div>
       )}
 
+      {/* TAB: PNL LIMITS */}
+      {isSiteAdmin && tab === 'pnl_limits' && (
+        <AdminPnlLimitsPanel liveRooms={liveRooms} />
+      )}
+
       {/* TAB: SCREENSHOTS */}
       {isSiteAdmin && tab === 'screenshots' && (
         <div className="space-y-6">
+          <AdminPnlLimitsPanel liveRooms={liveRooms} />
           <form
             onSubmit={(e) => void handleSaveScreenshot(e)}
             className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
