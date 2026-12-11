@@ -39,6 +39,7 @@
         "totalWithdrawn": { "type": "number" },
         "lastOpType": { "type": "string", "maxLength": 40 },
         "lastOpRef": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "mainBalance", "tradeProfitBalance", "bonusClaimed"]

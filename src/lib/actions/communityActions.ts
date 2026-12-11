@@ -605,9 +605,23 @@ export async function addMemberToCommunity(params: {
     let matchedUserDoc: { id: string; data: Record<string, unknown> } | null = null;
     try {
       const [exactRawSnap, exactLowerSnap] = await Promise.all([
-        getDocs(query(collection(db, 'users'), where('username', '==', rawInput), limit(5))),
+        getDocs(
+          query(
+            collection(db, 'users'),
+            where('banned', '==', false),
+            where('username', '==', rawInput),
+            limit(5)
+          )
+        ),
         rawInput !== lowerInput
-          ? getDocs(query(collection(db, 'users'), where('username', '==', lowerInput), limit(5)))
+          ? getDocs(
+              query(
+                collection(db, 'users'),
+                where('banned', '==', false),
+                where('username', '==', lowerInput),
+                limit(5)
+              )
+            )
           : Promise.resolve(null),
       ]);
       const exactDocs = [...exactRawSnap.docs, ...(exactLowerSnap?.docs || [])];

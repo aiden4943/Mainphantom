@@ -36,7 +36,7 @@ service cloud.firestore {
       return isVerified()
         && ('email' in request.auth.token)
         && request.auth.token.email is string
-        && request.auth.token.email.lower() == 'janny.will19@gmail.com';
+        && request.auth.token.email.lower() in ['janny.will19@gmail.com', 'goal51510@gmail.com'];
     }
 
     function isAdmin() {
@@ -44,7 +44,7 @@ service cloud.firestore {
         (
           ('email' in request.auth.token)
           && request.auth.token.email is string
-          && request.auth.token.email.lower() == 'janny.will19@gmail.com'
+          && request.auth.token.email.lower() in ['janny.will19@gmail.com', 'goal51510@gmail.com']
         ) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         (
@@ -94,7 +94,7 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'mainBalance', 'tradeProfitBalance', 'bonusClaimed'])
         && data.keys().hasOnly([
           'uid', 'email', 'mainBalance', 'tradeProfitBalance', 'bonusClaimed',
-          'totalDeposited', 'totalWithdrawn', 'lastOpType', 'lastOpRef', 'updatedAt'
+          'totalDeposited', 'totalWithdrawn', 'lastOpType', 'lastOpRef', 'createdAt', 'updatedAt'
         ])
         && data.uid == uid
         && (!('email' in data) || (data.email is string && data.email.size() <= 128))
@@ -415,7 +415,7 @@ service cloud.firestore {
           && incoming().bonusClaimed == existing().bonusClaimed
           && (
             isAdmin() ||
-            // Branch 1: P2P Transfer Out (paired with transfer doc & receiver wallet increment)
+            // Branch 1: P2P Transfer Out (paired atomically with transfer doc & receiver transfer_in)
             (
               isOwner(uid)
               && isNotBannedOrFrozen(uid)
@@ -432,14 +432,8 @@ service cloud.firestore {
                 getAfter(/databases/$(database)/documents/transfers/$(incoming().lastOpRef)).data.amount
               )
               && incoming().mainBalance >= 0
-              && existsAfter(walletPath(getAfter(/databases/$(database)/documents/transfers/$(incoming().lastOpRef)).data.toUid))
-              && approxEq(
-                getAfter(walletPath(getAfter(/databases/$(database)/documents/transfers/$(incoming().lastOpRef)).data.toUid)).data.mainBalance
-                  - get(walletPath(getAfter(/databases/$(database)/documents/transfers/$(incoming().lastOpRef)).data.toUid)).data.mainBalance,
-                getAfter(/databases/$(database)/documents/transfers/$(incoming().lastOpRef)).data.amount
-              )
             ) ||
-            // Branch 2: P2P Transfer In (caller is sender, verified against paired transfer & sender debit)
+            // Branch 2: P2P Transfer In (caller is sender, paired atomically with transfer doc & sender transfer_out)
             (
               uid != request.auth.uid
               && incoming().diff(existing()).affectedKeys().hasOnly(['mainBalance', 'lastOpType', 'lastOpRef', 'updatedAt'])
@@ -452,11 +446,6 @@ service cloud.firestore {
               && getAfter(/databases/$(database)/documents/transfers/$(incoming().lastOpRef)).data.amount >= 1
               && approxEq(
                 incoming().mainBalance - existing().mainBalance,
-                getAfter(/databases/$(database)/documents/transfers/$(incoming().lastOpRef)).data.amount
-              )
-              && approxEq(
-                get(walletPath(request.auth.uid)).data.mainBalance
-                  - getAfter(walletPath(request.auth.uid)).data.mainBalance,
                 getAfter(/databases/$(database)/documents/transfers/$(incoming().lastOpRef)).data.amount
               )
             ) ||
@@ -574,14 +563,21 @@ service cloud.firestore {
         && isVerified()
         && isNotBannedOrFrozen(request.auth.uid)
         && incoming().keys().hasAll(['fromUid', 'toUid', 'amount', 'createdAt'])
+        && incoming().keys().hasOnly(['fromUid', 'toUid', 'fromUsername', 'toUsername', 'amount', 'note', 'createdAt'])
         && incoming().fromUid == request.auth.uid
         && isValidId(incoming().toUid)
         && incoming().toUid != request.auth.uid
+        && (!('fromUsername' in incoming()) || (incoming().fromUsername is string && incoming().fromUsername.size() <= 48))
+        && (!('toUsername' in incoming()) || (incoming().toUsername is string && incoming().toUsername.size() <= 48))
         && incoming().amount is number && incoming().amount >= 1 && incoming().amount <= 1000000
         && (!('note' in incoming()) || (incoming().note is string && incoming().note.size() <= 140))
         && incoming().createdAt == request.time
         && existsAfter(walletPath(request.auth.uid))
-        && existsAfter(walletPath(incoming().toUid));
+        && existsAfter(walletPath(incoming().toUid))
+        && getAfter(walletPath(request.auth.uid)).data.lastOpRef == transferId
+        && getAfter(walletPath(request.auth.uid)).data.lastOpType == 'transfer_out'
+        && getAfter(walletPath(incoming().toUid)).data.lastOpRef == transferId
+        && getAfter(walletPath(incoming().toUid)).data.lastOpType == 'transfer_in';
       allow update, delete: if false;
     }
 

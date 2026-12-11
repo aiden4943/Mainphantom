@@ -462,20 +462,71 @@ export async function lookupRecipient(
     if (!queryInput) {
       throw new Error('Enter a username or user ID.');
     }
+    const lowerInput = queryInput.toLowerCase();
 
-    let docSnap = await getDoc(doc(db, 'users', queryInput));
-    if (!docSnap.exists()) {
-      const q = await getDocs(
-        query(collection(db, 'users'), where('username', '==', queryInput.toLowerCase()), limit(1))
-      );
-      if (!q.empty) docSnap = q.docs[0];
+    let matchedDoc: { id: string; data: Record<string, unknown> } | null = null;
+
+    if (/^[a-zA-Z0-9_-]{1,128}$/.test(queryInput)) {
+      const byUidSnap = await getDoc(doc(db, 'users', queryInput));
+      if (byUidSnap.exists()) {
+        matchedDoc = { id: byUidSnap.id, data: byUidSnap.data() as Record<string, unknown> };
+      }
     }
-    if (!docSnap.exists()) {
+
+    if (!matchedDoc) {
+      try {
+        const [exactSnap, lowerSnap] = await Promise.all([
+          getDocs(
+            query(
+              collection(db, 'users'),
+              where('banned', '==', false),
+              where('username', '==', queryInput),
+              limit(5)
+            )
+          ),
+          queryInput !== lowerInput
+            ? getDocs(
+                query(
+                  collection(db, 'users'),
+                  where('banned', '==', false),
+                  where('username', '==', lowerInput),
+                  limit(5)
+                )
+              )
+            : Promise.resolve(null),
+        ]);
+        const candidates = [...exactSnap.docs, ...(lowerSnap?.docs || [])];
+        const preferred = candidates.find((d) => !d.id.startsWith('bot_')) || candidates[0];
+        if (preferred) {
+          matchedDoc = { id: preferred.id, data: preferred.data() as Record<string, unknown> };
+        }
+      } catch {
+        // Fall back to single-field query below if composite index is unavailable
+      }
+    }
+
+    if (!matchedDoc) {
+      const listSnap = await getDocs(
+        query(collection(db, 'users'), where('banned', '==', false), limit(500))
+      );
+      const matches = listSnap.docs.filter(
+        (d) => String(d.data().username || '').trim().toLowerCase() === lowerInput
+      );
+      const preferred = matches.find((d) => !d.id.startsWith('bot_')) || matches[0];
+      if (preferred) {
+        matchedDoc = { id: preferred.id, data: preferred.data() as Record<string, unknown> };
+      }
+    }
+
+    if (!matchedDoc) {
       throw new Error(`Trader "${queryInput}" not found.`);
     }
-    const d = docSnap.data();
+    const d = matchedDoc.data;
+    if (d.banned) {
+      throw new Error('This recipient account cannot receive transfers.');
+    }
     return {
-      uid: docSnap.id,
+      uid: matchedDoc.id,
       username: String(d.username || 'Trader'),
       displayName: String(d.displayName || d.username || 'Trader'),
       avatar: String(d.avatar || ''),

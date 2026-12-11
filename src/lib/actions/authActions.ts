@@ -77,7 +77,12 @@ export async function bootstrapUser(
     if (refCodeInput) {
       try {
         const refQuery = await getDocs(
-          query(collection(db, 'users'), where('referralCode', '==', refCodeInput), limit(1))
+          query(
+            collection(db, 'users'),
+            where('banned', '==', false),
+            where('referralCode', '==', refCodeInput),
+            limit(1)
+          )
         );
         if (!refQuery.empty && refQuery.docs[0].id !== firebaseUser.uid) {
           referrerUid = refQuery.docs[0].id;
