@@ -1,9 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
-  BarChart3,
   CheckCircle2,
-  ChevronUp,
   Clock,
   ExternalLink,
   Lock,
@@ -59,7 +57,6 @@ export const SignalCard: React.FC<SignalCardProps> = ({
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showConfirm, setShowConfirm] = useState(false);
-  const [showChart, setShowChart] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [leverage, setLeverage] = useState(Number(signal.leverage || 10));
   const [genuineFeed, setGenuineFeed] = useState<{
@@ -151,7 +148,6 @@ export const SignalCard: React.FC<SignalCardProps> = ({
     liveTicker.price > 0;
 
   const genuineCurrentPrice = useMemo(() => {
-    if (!showChart) return null;
     if (genuineFeed.checked && !genuineFeed.available) {
       return hasGenuineWsPrice ? liveTicker!.price : null;
     }
@@ -159,7 +155,7 @@ export const SignalCard: React.FC<SignalCardProps> = ({
       return liveTicker!.price;
     }
     return genuineFeed.price;
-  }, [showChart, genuineFeed, hasGenuineWsPrice, liveTicker, closed]);
+  }, [genuineFeed, hasGenuineWsPrice, liveTicker, closed]);
 
   const handleGenuineFeedUpdate = useCallback(
     (info: { price: number | null; available: boolean; provider: string | null }) => {
@@ -315,6 +311,138 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             </div>
           </div>
 
+          {/* Automatic Permanent Live Signal Chart (immediately below pair & direction) */}
+          <div className="rounded-2xl bg-[#0E0E14] border border-[#23232F] p-2.5 sm:p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono-tabular ${
+                    directionLabel === 'LONG'
+                      ? 'bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30'
+                      : 'bg-[#EF4444]/15 text-[#EF4444] border border-[#EF4444]/30'
+                  }`}
+                >
+                  {directionLabel} {signal.leverage}x
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                    tradeStatus === 'Active'
+                      ? 'bg-[#22C55E]/15 text-[#22C55E]'
+                      : tradeStatus === 'Cancelled'
+                        ? 'bg-[#EF4444]/15 text-[#EF4444]'
+                        : 'bg-zinc-800 text-zinc-300'
+                  }`}
+                >
+                  {tradeStatus}
+                </span>
+              </div>
+
+              <Link
+                to={`/trade?coin=${chartCoin.id}&signalId=${signal.id}`}
+                className="text-[11px] font-semibold text-[#AB9FF2] hover:underline inline-flex items-center gap-1"
+              >
+                <span>Open Terminal</span>
+                <ExternalLink className="w-3 h-3" />
+              </Link>
+            </div>
+
+            {/* Genuine Market Price & Live Unrealized / Final Result Bar */}
+            <div className="grid grid-cols-2 gap-2 rounded-xl bg-[#14141B] border border-[#23232F] px-2.5 py-2 text-[11px] font-mono-tabular">
+              <div className="min-w-0">
+                <span className="text-[10px] text-zinc-500 block">Live Market Price</span>
+                {genuineCurrentPrice && genuineCurrentPrice > 0 ? (
+                  <span className="text-white font-bold truncate block">
+                    ${formatPrice(genuineCurrentPrice, chartCoin.decimals)}
+                  </span>
+                ) : genuineFeed.checked ? (
+                  <span className="text-amber-400 font-semibold">Data unavailable</span>
+                ) : (
+                  <span className="text-zinc-400">Loading...</span>
+                )}
+              </div>
+
+              <div className="text-right min-w-0">
+                {tradeStatus === 'Active' ? (
+                  <>
+                    <span className="text-[10px] text-zinc-500 block">Live Unrealized P&amp;L</span>
+                    {liveUnrealizedPnl !== null ? (
+                      <span
+                        className={`font-bold truncate block ${
+                          liveUnrealizedPnl >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                        }`}
+                      >
+                        {formatSignedUsd(liveUnrealizedPnl)}
+                      </span>
+                    ) : (
+                      <span className="text-zinc-400">
+                        {genuineFeed.checked ? 'Unavailable' : 'Calculating...'}
+                      </span>
+                    )}
+                  </>
+                ) : tradeStatus === 'Completed' ? (
+                  <>
+                    <span className="text-[10px] text-zinc-500 block">Final Trade Result</span>
+                    {participant ? (
+                      <span
+                        className={`font-bold truncate block ${
+                          finalPnl >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                        }`}
+                      >
+                        {formatSignedUsd(finalPnl)}
+                      </span>
+                    ) : (
+                      <span className="text-zinc-300 font-semibold">
+                        Settled ({outcome === 'profit' ? '+' : '-'}
+                        {scenarioPct}%)
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <span className="text-[10px] text-zinc-500 block">Trade Status</span>
+                    <span className="text-[#EF4444] font-bold">Cancelled</span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <CandlestickChart
+              coin={chartCoin}
+              livePrice={hasGenuineWsPrice && !closed ? liveTicker!.price : genuineFeed.price}
+              height={compact ? 235 : 275}
+              genuineOnly
+              defaultTimeframe="1m"
+              autoRefreshMs={tradeStatus === 'Active' ? 5000 : 0}
+              signalLevels={signalLevels}
+              onGenuineFeedUpdate={handleGenuineFeedUpdate}
+            />
+
+            {tradeStatus !== 'Active' && (
+              <div
+                className={`rounded-xl px-2.5 py-1.5 text-[11px] font-mono-tabular flex items-center justify-between gap-2 border ${
+                  tradeStatus === 'Cancelled'
+                    ? 'bg-[#EF4444]/10 border-[#EF4444]/25 text-[#EF4444]'
+                    : participant
+                      ? finalPnl >= 0
+                        ? 'bg-[#22C55E]/10 border-[#22C55E]/25 text-[#22C55E]'
+                        : 'bg-[#EF4444]/10 border-[#EF4444]/25 text-[#EF4444]'
+                      : 'bg-[#14141B] border-[#23232F] text-zinc-300'
+                }`}
+              >
+                <span className="font-semibold">
+                  {tradeStatus === 'Cancelled' ? 'Signal Cancelled' : 'Trade Completed'}
+                </span>
+                <span className="font-bold">
+                  {tradeStatus === 'Cancelled'
+                    ? 'Cancelled'
+                    : participant
+                      ? `Final Result: ${formatSignedUsd(finalPnl)}`
+                      : `Outcome: ${outcome === 'profit' ? '+' : '-'}${scenarioPct}%`}
+                </span>
+              </div>
+            )}
+          </div>
+
           {/* Countdown bar */}
           <div className="h-1.5 w-full rounded-full bg-[#1C1C26] overflow-hidden">
             <div
@@ -411,19 +539,6 @@ export const SignalCard: React.FC<SignalCardProps> = ({
                   )}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowChart((v) => !v)}
-                aria-expanded={showChart}
-                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border shrink-0 inline-flex items-center gap-1 transition-colors ${
-                  showChart
-                    ? 'bg-[#AB9FF2] text-[#0B0B0F] border-[#AB9FF2]'
-                    : 'bg-[#14141B] text-white border-[#23232F] hover:border-[#AB9FF2]/50'
-                }`}
-              >
-                <BarChart3 className="w-3.5 h-3.5" />
-                <span>{showChart ? 'Hide' : 'Chart'}</span>
-              </button>
             </div>
           ) : closed ? (
             <div className="space-y-1.5">
@@ -433,28 +548,13 @@ export const SignalCard: React.FC<SignalCardProps> = ({
                 </span>
                 <span className="font-bold text-zinc-300">{tradeStatus}</span>
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled
-                  className="flex-1 min-h-[40px] rounded-xl bg-[#1C1C26] text-zinc-500 text-xs font-bold cursor-not-allowed"
-                >
-                  {cancelled ? 'Cancelled' : 'Closed'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowChart((v) => !v)}
-                  aria-expanded={showChart}
-                  className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
-                    showChart
-                      ? 'bg-[#AB9FF2] text-[#0B0B0F] border-[#AB9FF2]'
-                      : 'bg-[#1C1C26] border-[#23232F] hover:border-[#AB9FF2]/50 text-zinc-200'
-                  }`}
-                >
-                  <BarChart3 className="w-3.5 h-3.5" />
-                  <span>{showChart ? 'Hide' : 'Chart'}</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                disabled
+                className="w-full min-h-[40px] rounded-xl bg-[#1C1C26] text-zinc-500 text-xs font-bold cursor-not-allowed"
+              >
+                {cancelled ? 'Cancelled' : 'Closed'}
+              </button>
             </div>
           ) : (
             <div className="space-y-2">
@@ -476,145 +576,14 @@ export const SignalCard: React.FC<SignalCardProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={insufficientBalance}
-                  onClick={() => setShowConfirm(true)}
-                  className="flex-1 min-h-[42px] rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] disabled:bg-[#1C1C26] disabled:text-zinc-500 text-[#0B0B0F] text-xs font-bold transition-colors"
-                >
-                  {insufficientBalance ? 'Main Balance Too Low' : 'Trade this signal'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowChart((v) => !v)}
-                  aria-expanded={showChart}
-                  className={`min-h-[42px] px-3.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
-                    showChart
-                      ? 'bg-[#AB9FF2] text-[#0B0B0F] border-[#AB9FF2]'
-                      : 'bg-[#1C1C26] border-[#23232F] hover:border-[#AB9FF2]/50 text-zinc-200'
-                  }`}
-                >
-                  <BarChart3 className="w-3.5 h-3.5" />
-                  <span>{showChart ? 'Hide' : 'Chart'}</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Genuine Live Expandable Signal Chart */}
-          {showChart && (
-            <div className="rounded-2xl bg-[#0E0E14] border border-[#23232F] p-3 space-y-2.5 mt-1">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono-tabular ${
-                      directionLabel === 'LONG'
-                        ? 'bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30'
-                        : 'bg-[#EF4444]/15 text-[#EF4444] border border-[#EF4444]/30'
-                    }`}
-                  >
-                    {directionLabel} {signal.leverage}x
-                  </span>
-                  <span
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
-                      tradeStatus === 'Active'
-                        ? 'bg-[#22C55E]/15 text-[#22C55E]'
-                        : tradeStatus === 'Cancelled'
-                          ? 'bg-[#EF4444]/15 text-[#EF4444]'
-                          : 'bg-zinc-800 text-zinc-300'
-                    }`}
-                  >
-                    {tradeStatus}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <Link
-                    to={`/trade?coin=${chartCoin.id}&signalId=${signal.id}`}
-                    className="text-[11px] font-semibold text-[#AB9FF2] hover:underline inline-flex items-center gap-1"
-                  >
-                    <span>Terminal</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </Link>
-                  <button
-                    type="button"
-                    onClick={() => setShowChart(false)}
-                    aria-label="Collapse signal chart"
-                    className="p-1 rounded-lg bg-[#1C1C26] text-zinc-400 hover:text-white"
-                  >
-                    <ChevronUp className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Genuine Market Price & Live Unrealized / Final Result Bar */}
-              <div className="grid grid-cols-2 gap-2 rounded-xl bg-[#14141B] border border-[#23232F] px-2.5 py-2 text-[11px] font-mono-tabular">
-                <div className="min-w-0">
-                  <span className="text-[10px] text-zinc-500 block">Live Market Price</span>
-                  {genuineCurrentPrice && genuineCurrentPrice > 0 ? (
-                    <span className="text-white font-bold truncate block">
-                      ${formatPrice(genuineCurrentPrice, chartCoin.decimals)}
-                    </span>
-                  ) : genuineFeed.checked ? (
-                    <span className="text-amber-400 font-semibold">Data unavailable</span>
-                  ) : (
-                    <span className="text-zinc-400">Loading...</span>
-                  )}
-                </div>
-
-                <div className="text-right min-w-0">
-                  {tradeStatus === 'Active' ? (
-                    <>
-                      <span className="text-[10px] text-zinc-500 block">Live Unrealized P&amp;L</span>
-                      {liveUnrealizedPnl !== null ? (
-                        <span
-                          className={`font-bold truncate block ${
-                            liveUnrealizedPnl >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
-                          }`}
-                        >
-                          {formatSignedUsd(liveUnrealizedPnl)}
-                        </span>
-                      ) : (
-                        <span className="text-zinc-400">
-                          {genuineFeed.checked ? 'Unavailable' : 'Calculating...'}
-                        </span>
-                      )}
-                    </>
-                  ) : tradeStatus === 'Completed' ? (
-                    <>
-                      <span className="text-[10px] text-zinc-500 block">Final Trade Result</span>
-                      {participant ? (
-                        <span
-                          className={`font-bold truncate block ${
-                            finalPnl >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
-                          }`}
-                        >
-                          {formatSignedUsd(finalPnl)}
-                        </span>
-                      ) : (
-                        <span className="text-zinc-300 font-semibold">Settled</span>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <span className="text-[10px] text-zinc-500 block">Trade Status</span>
-                      <span className="text-[#EF4444] font-bold">Cancelled</span>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <CandlestickChart
-                coin={chartCoin}
-                livePrice={hasGenuineWsPrice && !closed ? liveTicker!.price : genuineFeed.price}
-                height={compact ? 220 : 270}
-                genuineOnly
-                defaultTimeframe="1m"
-                autoRefreshMs={tradeStatus === 'Active' ? 5000 : 0}
-                signalLevels={signalLevels}
-                onGenuineFeedUpdate={handleGenuineFeedUpdate}
-              />
+              <button
+                type="button"
+                disabled={insufficientBalance}
+                onClick={() => setShowConfirm(true)}
+                className="w-full min-h-[42px] rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] disabled:bg-[#1C1C26] disabled:text-zinc-500 text-[#0B0B0F] text-xs font-bold transition-colors"
+              >
+                {insufficientBalance ? 'Main Balance Too Low' : 'Trade this signal'}
+              </button>
             </div>
           )}
         </div>

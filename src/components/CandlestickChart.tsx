@@ -265,7 +265,9 @@ export const CandlestickChart: React.FC<{
     activeScenario?.entryPrice,
   ]);
 
-  // Load historical candles when coin or timeframe changes (and refresh periodically when autoRefreshMs > 0)
+  const loadCandlesRef = useRef<((isInitialLoad: boolean) => Promise<void>) | null>(null);
+
+  // Load historical candles when coin or timeframe changes
   useEffect(() => {
     let active = true;
     const startChartId = activeChartIdRef.current;
@@ -372,22 +374,27 @@ export const CandlestickChart: React.FC<{
       if (isInitialLoad) setLoading(false);
     };
 
+    loadCandlesRef.current = loadCandles;
     void loadCandles(true);
-
-    let pollId: ReturnType<typeof setInterval> | null = null;
-    if (genuineOnly && autoRefreshMs >= 3000) {
-      pollId = setInterval(() => {
-        void loadCandles(false);
-      }, autoRefreshMs);
-    }
 
     return () => {
       active = false;
-      if (pollId) clearInterval(pollId);
+      if (loadCandlesRef.current === loadCandles) {
+        loadCandlesRef.current = null;
+      }
     };
     // Intentionally omit livePrice from deps so history doesn't refetch on every tick
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [coin.id, coin.symbol, coin.category, timeframe, coin.customPrice, coin.priceTarget, genuineOnly, autoRefreshMs]);
+  }, [coin.id, coin.symbol, coin.category, timeframe, coin.customPrice, coin.priceTarget, genuineOnly]);
+
+  // Poll genuine market candles while active without triggering a loading reset when trade completes
+  useEffect(() => {
+    if (!genuineOnly || autoRefreshMs < 3000) return;
+    const pollId = setInterval(() => {
+      void loadCandlesRef.current?.(false);
+    }, autoRefreshMs);
+    return () => clearInterval(pollId);
+  }, [genuineOnly, autoRefreshMs]);
 
   // Toggle volume & MA without refetching candles
   useEffect(() => {

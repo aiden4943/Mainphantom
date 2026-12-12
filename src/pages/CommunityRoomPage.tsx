@@ -1684,7 +1684,7 @@ export const CommunityRoomPage: React.FC = () => {
                 )}
 
                 {msg.signalData && (
-                  <div className="mt-2 w-full max-w-[300px] sm:max-w-sm">
+                  <div className="mt-2 w-full max-w-full sm:max-w-md">
                     <SignalCard
                       signal={liveSignalsMap[msg.signalData.id] || msg.signalData}
                       participant={participantBySignal[msg.signalData.id] || null}
