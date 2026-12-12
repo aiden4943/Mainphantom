@@ -241,6 +241,12 @@ service cloud.firestore {
         : 100;
     }
 
+    function prevTotalTrades(data) {
+      return ('stats' in data && data.stats is map && 'totalTrades' in data.stats && data.stats.totalTrades is number)
+        ? data.stats.totalTrades
+        : 0;
+    }
+
     function isValidProfitSwapWalletUpdate(uid) {
       let swapAmt = existing().tradeProfitBalance - incoming().tradeProfitBalance;
       let expectedFee = (swapAmt * expectedSwapFeePct()) / 100.0;
@@ -378,7 +384,7 @@ service cloud.firestore {
                 incoming().kycStatus == existing().kycStatus
                 && incoming().diff(existing()).affectedKeys().hasOnly(['stats', 'updatedAt'])
                 && incoming().stats is map
-                && incoming().stats.totalTrades == existing().stats.totalTrades + 1
+                && incoming().stats.totalTrades == prevTotalTrades(existing()) + 1
                 && incoming().updatedAt == request.time
               )
             )
@@ -674,7 +680,8 @@ service cloud.firestore {
           ) ||
           (
             incoming().uid == request.auth.uid
-            && incoming().type in ['deposit', 'withdrawal', 'transfer_out', 'trade_open', 'trade_close', 'profit_transfer', 'bonus']
+            && !exists(/databases/$(database)/documents/transactions/$(txId))
+            && incoming().type in ['deposit', 'withdrawal', 'transfer_out', 'trade_open', 'trade_close', 'trade_cancel', 'profit_transfer', 'bonus']
           ) ||
           (
             incoming().type == 'transfer_in'
@@ -848,6 +855,7 @@ service cloud.firestore {
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow create: if isValidId(tradeId)
         && isVerified()
+        && !exists(/databases/$(database)/documents/trades/$(tradeId))
         && incoming().closedAt == request.time
         && (isAdmin() || incoming().uid == request.auth.uid);
       allow update, delete: if false;

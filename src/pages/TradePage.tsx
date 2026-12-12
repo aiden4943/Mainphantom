@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -21,7 +21,6 @@ import { openOrder } from '../lib/actions/tradeActions';
 import { db } from '../lib/firebase';
 import { formatCompactNumber, formatPrice, formatUsd } from '../lib/format';
 import {
-  computeScenarioDisplayPrice,
   formatCountdown,
   isSignalExpired,
   scenarioFromPosition,
@@ -59,6 +58,29 @@ export const TradePage: React.FC = () => {
   const [openScenarioPositions, setOpenScenarioPositions] = useState<PositionRecord[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [submitting, setSubmitting] = useState(false);
+  const [signalGenuineFeed, setSignalGenuineFeed] = useState<{
+    price: number | null;
+    available: boolean;
+    provider: string | null;
+    checked: boolean;
+  }>({
+    price: null,
+    available: false,
+    provider: null,
+    checked: false,
+  });
+
+  const handleSignalFeedUpdate = useCallback(
+    (info: { price: number | null; available: boolean; provider: string | null }) => {
+      setSignalGenuineFeed({
+        price: info.price,
+        available: info.available,
+        provider: info.provider,
+        checked: true,
+      });
+    },
+    []
+  );
 
   // Real-time listener on signal doc when signalId is provided
   useEffect(() => {
@@ -140,8 +162,22 @@ export const TradePage: React.FC = () => {
 
   const ticker = getTicker(selectedCoin.id);
   const marketFeedPrice = ticker?.price ?? selectedCoin.basePrice;
-  const livePrice = activeScenario
-    ? computeScenarioDisplayPrice(activeScenario, nowMs, selectedCoin.decimals)
+  const hasGenuineWsPrice =
+    selectedCoin.category === 'crypto' &&
+    !selectedCoin.customPrice &&
+    !selectedCoin.priceTarget &&
+    (ticker?.source === 'binance' || ticker?.source === 'okx') &&
+    typeof ticker?.price === 'number' &&
+    ticker.price > 0;
+  const signalDataUnavailable =
+    Boolean(activeSignal) &&
+    signalGenuineFeed.checked &&
+    !signalGenuineFeed.available &&
+    !hasGenuineWsPrice;
+  const livePrice = activeSignal
+    ? hasGenuineWsPrice
+      ? ticker!.price
+      : (signalGenuineFeed.price ?? marketFeedPrice)
     : marketFeedPrice;
 
   const chg = ticker?.change24h ?? selectedCoin.change24h;
@@ -250,7 +286,11 @@ export const TradePage: React.FC = () => {
           <div className="flex items-center gap-4 sm:gap-6 ml-auto">
             <div className="text-right sm:text-left">
               <div className="text-lg sm:text-2xl font-bold font-mono-tabular text-white">
-                ${formatPrice(livePrice, selectedCoin.decimals)}
+                {signalDataUnavailable ? (
+                  <span className="text-amber-400 text-base sm:text-lg">Data unavailable</span>
+                ) : (
+                  `$${formatPrice(livePrice, selectedCoin.decimals)}`
+                )}
               </div>
               {activeScenario ? (
                 <div className="text-[11px] font-mono-tabular text-[#AB9FF2] flex items-center justify-end sm:justify-start gap-1">
@@ -303,11 +343,10 @@ export const TradePage: React.FC = () => {
           <div className="shrink-0">
             <div className="text-[11px] text-zinc-500">Price Source</div>
             <div className="text-[#AB9FF2] font-medium flex items-center gap-1">
-              {activeScenario ? (
-                <>
-                  <Clock className="w-3 h-3" />
-                  <span>Timed Signal</span>
-                </>
+              {signalDataUnavailable ? (
+                <span className="text-amber-400">Unavailable</span>
+              ) : activeSignal ? (
+                <span>{signalGenuineFeed.provider || (hasGenuineWsPrice ? 'Binance / OKX' : 'Live Market')}</span>
               ) : (
                 <span>Live Market</span>
               )}
@@ -352,9 +391,27 @@ export const TradePage: React.FC = () => {
         <div className={`lg:col-span-6 xl:col-span-6 ${mobilePanel === 'chart' ? 'block' : 'hidden lg:block'}`}>
           <CandlestickChart
             coin={selectedCoin}
-            livePrice={livePrice}
+            livePrice={
+              activeSignal
+                ? hasGenuineWsPrice
+                  ? ticker!.price
+                  : signalGenuineFeed.price
+                : livePrice
+            }
             height={380}
             activeScenario={activeScenario}
+            genuineOnly={Boolean(activeSignal)}
+            autoRefreshMs={activeSignal && !isSignalExpired(activeSignal, nowMs) ? 5000 : 0}
+            signalLevels={
+              activeSignal
+                ? {
+                    entry: Number(activeSignal.entry || 0),
+                    takeProfit: Number(activeSignal.takeProfit || 0) || undefined,
+                    stopLoss: Number(activeSignal.stopLoss || 0) || undefined,
+                  }
+                : null
+            }
+            onGenuineFeedUpdate={activeSignal ? handleSignalFeedUpdate : undefined}
           />
         </div>
 
@@ -541,6 +598,20 @@ export const TradePage: React.FC = () => {
                 ) : (
                   <span className="font-mono-tabular text-white font-semibold">
                     {formatUsd(wallet?.mainBalance ?? 0)}
+                  </span>
+                )}
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-400">Trade Profit Balance</span>
+                {walletLoading ? (
+                  <SkeletonBox className="h-4 w-16" />
+                ) : (
+                  <span
+                    className={`font-mono-tabular font-semibold ${
+                      (wallet?.tradeProfitBalance ?? 0) >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                    }`}
+                  >
+                    {formatUsd(wallet?.tradeProfitBalance ?? 0)}
                   </span>
                 )}
               </div>

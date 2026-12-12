@@ -1688,6 +1688,7 @@ export const CommunityRoomPage: React.FC = () => {
                     <SignalCard
                       signal={liveSignalsMap[msg.signalData.id] || msg.signalData}
                       participant={participantBySignal[msg.signalData.id] || null}
+                      cancelled={Boolean(msg.cancelled)}
                       compact
                     />
                   </div>

@@ -168,6 +168,154 @@ export async function fetchHistoricalCandles(
   return generateAnchoredCandles(currentAnchorPrice || coin.basePrice, interval, 160, coin.id);
 }
 
+export interface GenuineMarketCandlesResult {
+  available: boolean;
+  candles: CandlePoint[];
+  currentPrice: number | null;
+  provider: string | null;
+  updatedAtMs: number;
+  error?: string;
+}
+
+export async function fetchGenuineMarketCandles(
+  coin: Pick<CoinConfig, 'id' | 'symbol' | 'category'>,
+  timeframe: string
+): Promise<GenuineMarketCandlesResult> {
+  const interval = timeframe === '1D' ? '1d' : timeframe;
+  const cleanId = String(coin.id || coin.symbol || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+
+  // Primary: server-side market-candles bridge (Binance, OKX, Coinbase, Yahoo Finance)
+  try {
+    const resp = await fetch(
+      `/api/market-candles?coinId=${encodeURIComponent(cleanId)}&pair=${encodeURIComponent(coin.symbol)}&timeframe=${encodeURIComponent(interval)}`,
+      { cache: 'no-store', signal: AbortSignal.timeout(6000) }
+    );
+    const json = (await resp.json().catch(() => null)) as
+      | {
+          ok?: boolean;
+          available?: boolean;
+          candles?: CandlePoint[];
+          currentPrice?: number | null;
+          provider?: string | null;
+          updatedAtMs?: number;
+          error?: string;
+        }
+      | null;
+    if (json && json.available && Array.isArray(json.candles) && json.candles.length > 0) {
+      return {
+        available: true,
+        candles: json.candles,
+        currentPrice:
+          typeof json.currentPrice === 'number' && json.currentPrice > 0
+            ? json.currentPrice
+            : json.candles[json.candles.length - 1].close,
+        provider: json.provider || 'Market Feed',
+        updatedAtMs: json.updatedAtMs || Date.now(),
+      };
+    }
+    if (json && json.available === false) {
+      // Only fall back to direct crypto REST if endpoint itself failed on crypto
+      if (coin.category !== 'crypto') {
+        return {
+          available: false,
+          candles: [],
+          currentPrice: null,
+          provider: null,
+          updatedAtMs: Date.now(),
+          error: json.error || `Live market data unavailable for ${coin.symbol}.`,
+        };
+      }
+    }
+  } catch {
+    // Fall through to direct crypto REST fallback if crypto
+  }
+
+  // Secondary direct exchange fallback for crypto pairs
+  if (coin.category === 'crypto' || cleanId.endsWith('USDT')) {
+    const binanceSym = cleanId.endsWith('USDT') ? cleanId : `${cleanId}USDT`;
+    try {
+      const resp = await fetch(
+        `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(binanceSym)}&interval=${interval}&limit=160`,
+        { signal: AbortSignal.timeout(4500) }
+      );
+      if (resp.ok) {
+        const rows = (await resp.json()) as unknown[];
+        if (Array.isArray(rows) && rows.length >= 2) {
+          const candles = rows.map((r) => {
+            const arr = r as [number, string, string, string, string, string];
+            return {
+              time: Math.floor(Number(arr[0]) / 1000),
+              open: Number(arr[1]),
+              high: Number(arr[2]),
+              low: Number(arr[3]),
+              close: Number(arr[4]),
+              volume: Number(arr[5]),
+            };
+          });
+          return {
+            available: true,
+            candles,
+            currentPrice: candles[candles.length - 1].close,
+            provider: 'Binance',
+            updatedAtMs: Date.now(),
+          };
+        }
+      }
+    } catch {
+      // Fall through to OKX
+    }
+
+    try {
+      const instId = binanceSym.replace(/USDT$/, '-USDT');
+      const barMap: Record<string, string> = {
+        '1m': '1m', '5m': '5m', '15m': '15m', '1h': '1H', '4h': '4H', '1d': '1D', '1D': '1D',
+      };
+      const bar = barMap[interval] || '15m';
+      const resp = await fetch(
+        `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(instId)}&bar=${bar}&limit=140`,
+        { signal: AbortSignal.timeout(4500) }
+      );
+      if (resp.ok) {
+        const json = (await resp.json()) as { data?: string[][] };
+        if (Array.isArray(json.data) && json.data.length >= 2) {
+          const candles = json.data
+            .slice()
+            .reverse()
+            .map((r) => ({
+              time: Math.floor(Number(r[0]) / 1000),
+              open: Number(r[1]),
+              high: Number(r[2]),
+              low: Number(r[3]),
+              close: Number(r[4]),
+              volume: Number(r[5]),
+            }));
+          return {
+            available: true,
+            candles,
+            currentPrice: candles[candles.length - 1].close,
+            provider: 'OKX',
+            updatedAtMs: Date.now(),
+          };
+        }
+      }
+    } catch {
+      // Unavailable
+    }
+  }
+
+  return {
+    available: false,
+    candles: [],
+    currentPrice: null,
+    provider: null,
+    updatedAtMs: Date.now(),
+    error: `Live market data is currently unavailable for ${coin.symbol}.`,
+  };
+}
+
 export async function fetchCryptoRestFallback(): Promise<Record<string, Partial<LiveTicker>>> {
   const out: Record<string, Partial<LiveTicker>> = {};
   try {

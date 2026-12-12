@@ -7,33 +7,71 @@ import {
   LineSeries,
   createChart,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import { fetchHistoricalCandles, timeframeToSeconds, type CandlePoint } from '../lib/markets';
+import {
+  fetchGenuineMarketCandles,
+  fetchHistoricalCandles,
+  timeframeToSeconds,
+  type CandlePoint,
+} from '../lib/markets';
 import type { ActiveScenarioConfig } from '../lib/signalScenario';
 import type { CoinConfig } from '../types';
 
 const TIMEFRAMES = ['1m', '5m', '15m', '1h', '4h', '1D'] as const;
 
+export interface SignalPriceLevels {
+  entry: number;
+  takeProfit?: number;
+  stopLoss?: number;
+}
+
 export const CandlestickChart: React.FC<{
   coin: CoinConfig;
-  livePrice: number;
+  livePrice: number | null;
   height?: number;
   activeScenario?: ActiveScenarioConfig | null;
-}> = ({ coin, livePrice, height = 340, activeScenario = null }) => {
+  genuineOnly?: boolean;
+  signalLevels?: SignalPriceLevels | null;
+  defaultTimeframe?: (typeof TIMEFRAMES)[number];
+  autoRefreshMs?: number;
+  onGenuineFeedUpdate?: (info: {
+    price: number | null;
+    available: boolean;
+    provider: string | null;
+    error?: string;
+  }) => void;
+}> = ({
+  coin,
+  livePrice,
+  height = 340,
+  activeScenario = null,
+  genuineOnly = false,
+  signalLevels = null,
+  defaultTimeframe = '15m',
+  autoRefreshMs = 0,
+  onGenuineFeedUpdate,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const maSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
   const candlesRef = useRef<CandlePoint[]>([]);
   const activeChartIdRef = useRef(0);
+  const feedCbRef = useRef(onGenuineFeedUpdate);
+  feedCbRef.current = onGenuineFeedUpdate;
 
-  const [timeframe, setTimeframe] = useState<string>('15m');
+  const [timeframe, setTimeframe] = useState<string>(defaultTimeframe);
   const [showVolume, setShowVolume] = useState(true);
-  const [showMA, setShowMA] = useState(true);
+  const [showMA, setShowMA] = useState(!genuineOnly);
   const [loading, setLoading] = useState(true);
+  const [dataUnavailableReason, setDataUnavailableReason] = useState<string | null>(null);
+  const [feedProvider, setFeedProvider] = useState<string | null>(null);
+  const [latestClosePrice, setLatestClosePrice] = useState<number | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{ o: number; h: number; l: number; c: number } | null>(null);
 
   useEffect(() => {
@@ -64,7 +102,7 @@ export const CandlestickChart: React.FC<{
       },
       rightPriceScale: {
         borderColor: '#23232F',
-        scaleMargins: { top: 0.12, bottom: 0.2 },
+        scaleMargins: { top: 0.14, bottom: 0.2 },
       },
       timeScale: {
         borderColor: '#23232F',
@@ -121,6 +159,7 @@ export const CandlestickChart: React.FC<{
     candleSeriesRef.current = candleSeries;
     volumeSeriesRef.current = volumeSeries;
     maSeriesRef.current = maSeries;
+    priceLinesRef.current = [];
 
     const handleResize = () => {
       if (disposed || chartRef.current !== chart || !containerRef.current) return;
@@ -144,6 +183,7 @@ export const CandlestickChart: React.FC<{
       candleSeriesRef.current = null;
       volumeSeriesRef.current = null;
       maSeriesRef.current = null;
+      priceLinesRef.current = [];
       try {
         chart.remove();
       } catch {
@@ -152,12 +192,86 @@ export const CandlestickChart: React.FC<{
     };
   }, [coin.id, coin.decimals, height, timeframe]);
 
-  // Load historical candles when coin or timeframe changes
+  // Apply/refresh price lines (Entry / TP / SL) without creating duplicates
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    if (!series) return;
+
+    for (const line of priceLinesRef.current) {
+      try {
+        series.removePriceLine(line);
+      } catch {
+        // ignore already removed
+      }
+    }
+    priceLinesRef.current = [];
+
+    const levels: SignalPriceLevels | null =
+      signalLevels ||
+      (activeScenario && activeScenario.entryPrice > 0
+        ? { entry: activeScenario.entryPrice }
+        : null);
+
+    if (!levels) return;
+
+    try {
+      if (levels.entry > 0) {
+        priceLinesRef.current.push(
+          series.createPriceLine({
+            price: levels.entry,
+            color: '#AB9FF2',
+            lineWidth: 2,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: 'Entry',
+          })
+        );
+      }
+      if (levels.takeProfit && levels.takeProfit > 0) {
+        priceLinesRef.current.push(
+          series.createPriceLine({
+            price: levels.takeProfit,
+            color: '#22C55E',
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: 'TP',
+          })
+        );
+      }
+      if (levels.stopLoss && levels.stopLoss > 0) {
+        priceLinesRef.current.push(
+          series.createPriceLine({
+            price: levels.stopLoss,
+            color: '#EF4444',
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: 'SL',
+          })
+        );
+      }
+    } catch {
+      // ignore if series disposed
+    }
+  }, [
+    coin.id,
+    timeframe,
+    height,
+    signalLevels?.entry,
+    signalLevels?.takeProfit,
+    signalLevels?.stopLoss,
+    activeScenario?.signalId,
+    activeScenario?.entryPrice,
+  ]);
+
+  // Load historical candles when coin or timeframe changes (and refresh periodically when autoRefreshMs > 0)
   useEffect(() => {
     let active = true;
     const startChartId = activeChartIdRef.current;
     setLoading(true);
-    void fetchHistoricalCandles(coin, timeframe, livePrice || coin.basePrice).then((bars) => {
+
+    const applyBarsToChart = (bars: CandlePoint[], fitContent: boolean) => {
       if (
         !active ||
         startChartId !== activeChartIdRef.current ||
@@ -202,29 +316,78 @@ export const CandlestickChart: React.FC<{
           maSeriesRef.current.setData([]);
         }
 
-        if (activeScenario && activeScenario.entryPrice > 0) {
-          candleSeriesRef.current.createPriceLine({
-            price: activeScenario.entryPrice,
-            color: '#AB9FF2',
-            lineWidth: 1,
-            lineStyle: 2,
-            axisLabelVisible: true,
-            title: 'Scenario Entry',
-          });
+        if (fitContent) {
+          chartRef.current.timeScale().fitContent();
         }
-
-        chartRef.current.timeScale().fitContent();
       } catch {
         // ignore if chart disposed concurrently
       }
-      if (active) setLoading(false);
-    });
+    };
+
+    const loadCandles = async (isInitialLoad: boolean) => {
+      if (genuineOnly) {
+        const res = await fetchGenuineMarketCandles(coin, timeframe);
+        if (!active || startChartId !== activeChartIdRef.current) return;
+        if (!res.available || res.candles.length === 0) {
+          candlesRef.current = [];
+          setDataUnavailableReason(res.error || `Live market data unavailable for ${coin.symbol}.`);
+          setFeedProvider(null);
+          setLatestClosePrice(null);
+          try {
+            candleSeriesRef.current?.setData([]);
+            volumeSeriesRef.current?.setData([]);
+            maSeriesRef.current?.setData([]);
+          } catch {
+            // ignore
+          }
+          feedCbRef.current?.({
+            price: null,
+            available: false,
+            provider: null,
+            error: res.error,
+          });
+          if (isInitialLoad) setLoading(false);
+          return;
+        }
+
+        setDataUnavailableReason(null);
+        setFeedProvider(res.provider);
+        const latest = res.currentPrice ?? res.candles[res.candles.length - 1].close;
+        setLatestClosePrice(latest);
+        applyBarsToChart(res.candles, isInitialLoad);
+        feedCbRef.current?.({
+          price: latest,
+          available: true,
+          provider: res.provider,
+        });
+        if (isInitialLoad) setLoading(false);
+        return;
+      }
+
+      const bars = await fetchHistoricalCandles(coin, timeframe, livePrice || coin.basePrice);
+      if (!active || startChartId !== activeChartIdRef.current) return;
+      setDataUnavailableReason(null);
+      setLatestClosePrice(bars.length > 0 ? bars[bars.length - 1].close : null);
+      applyBarsToChart(bars, isInitialLoad);
+      if (isInitialLoad) setLoading(false);
+    };
+
+    void loadCandles(true);
+
+    let pollId: ReturnType<typeof setInterval> | null = null;
+    if (genuineOnly && autoRefreshMs >= 3000) {
+      pollId = setInterval(() => {
+        void loadCandles(false);
+      }, autoRefreshMs);
+    }
+
     return () => {
       active = false;
+      if (pollId) clearInterval(pollId);
     };
     // Intentionally omit livePrice from deps so history doesn't refetch on every tick
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [coin.id, timeframe, coin.customPrice, coin.priceTarget, activeScenario?.signalId]);
+  }, [coin.id, coin.symbol, coin.category, timeframe, coin.customPrice, coin.priceTarget, genuineOnly, autoRefreshMs]);
 
   // Toggle volume & MA without refetching candles
   useEffect(() => {
@@ -257,9 +420,18 @@ export const CandlestickChart: React.FC<{
     }
   }, [showVolume, showMA]);
 
-  // Update active live candle on every price tick so chart matches order ticket price
+  // Update active live candle on genuine price ticks
   useEffect(() => {
-    if (!chartRef.current || !candleSeriesRef.current || !livePrice || candlesRef.current.length === 0) return;
+    if (
+      !chartRef.current ||
+      !candleSeriesRef.current ||
+      !livePrice ||
+      livePrice <= 0 ||
+      candlesRef.current.length === 0 ||
+      dataUnavailableReason
+    ) {
+      return;
+    }
     const step = timeframeToSeconds(timeframe === '1D' ? '1d' : timeframe);
     const bucket = Math.floor(Date.now() / 1000 / step) * step;
     const bars = candlesRef.current;
@@ -273,7 +445,7 @@ export const CandlestickChart: React.FC<{
           high: Math.max(last.close, livePrice),
           low: Math.min(last.close, livePrice),
           close: livePrice,
-          volume: 100,
+          volume: 0,
         };
         bars.push(nextBar);
         candleSeriesRef.current.update({
@@ -295,13 +467,16 @@ export const CandlestickChart: React.FC<{
           close: last.close,
         });
       }
+      setLatestClosePrice(livePrice);
     } catch {
       // ignore if series disposed during unmount
     }
-  }, [livePrice, timeframe]);
+  }, [livePrice, timeframe, dataUnavailableReason]);
 
   const latestBar = candlesRef.current[candlesRef.current.length - 1];
-  const displayBar = hoverInfo || (latestBar ? { o: latestBar.open, h: latestBar.high, l: latestBar.low, c: livePrice || latestBar.close } : null);
+  const displayClose = livePrice && livePrice > 0 ? livePrice : latestClosePrice ?? latestBar?.close;
+  const displayBar =
+    !dataUnavailableReason && (hoverInfo || (latestBar && displayClose ? { o: latestBar.open, h: latestBar.high, l: latestBar.low, c: displayClose } : null));
 
   return (
     <div className="rounded-2xl bg-[#0E0E14] border border-[#23232F] overflow-hidden">
@@ -312,7 +487,7 @@ export const CandlestickChart: React.FC<{
               key={tf}
               type="button"
               onClick={() => setTimeframe(tf)}
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`px-2 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
                 timeframe === tf
                   ? 'bg-[#AB9FF2] text-[#0B0B0F] font-semibold'
                   : 'text-zinc-400 hover:text-white hover:bg-[#1C1C26]'
@@ -324,15 +499,15 @@ export const CandlestickChart: React.FC<{
         </div>
 
         <div className="flex items-center gap-1.5">
-          {activeScenario && (
-            <span className="px-2 py-0.5 rounded-lg bg-[#AB9FF2]/15 border border-[#AB9FF2]/30 text-[10px] font-semibold text-[#AB9FF2] whitespace-nowrap">
-              Live signal
+          {genuineOnly && feedProvider && !dataUnavailableReason && (
+            <span className="px-2 py-0.5 rounded-lg bg-[#22C55E]/15 border border-[#22C55E]/30 text-[10px] font-semibold text-[#22C55E] whitespace-nowrap">
+              {feedProvider} Live
             </span>
           )}
           <button
             type="button"
             onClick={() => setShowMA((v) => !v)}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
               showMA ? 'bg-[#AB9FF2]/20 text-[#AB9FF2] border border-[#AB9FF2]/40' : 'text-zinc-400 bg-[#1C1C26]'
             }`}
           >
@@ -341,7 +516,7 @@ export const CandlestickChart: React.FC<{
           <button
             type="button"
             onClick={() => setShowVolume((v) => !v)}
-            className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
               showVolume ? 'bg-[#22C55E]/20 text-[#22C55E] border border-[#22C55E]/40' : 'text-zinc-400 bg-[#1C1C26]'
             }`}
           >
@@ -362,8 +537,16 @@ export const CandlestickChart: React.FC<{
       <div className="relative w-full" style={{ height }}>
         <div ref={containerRef} className="w-full h-full" />
         {loading && (
-          <div className="absolute inset-0 flex items-center justify-center bg-[#0E0E14]/80">
+          <div className="absolute inset-0 flex items-center justify-center bg-[#0E0E14]/85">
             <div className="h-6 w-6 rounded-full border-2 border-[#AB9FF2] border-t-transparent animate-spin" />
+          </div>
+        )}
+        {!loading && dataUnavailableReason && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center px-4 text-center bg-[#0E0E14]/95 space-y-1.5">
+            <div className="text-xs font-semibold text-amber-300">Live Market Data Unavailable</div>
+            <div className="text-[11px] text-zinc-400 max-w-xs leading-relaxed">
+              {dataUnavailableReason}
+            </div>
           </div>
         )}
       </div>

@@ -23,9 +23,11 @@ export const SignalAutoSettler: React.FC = () => {
     if (!authReady || !user) return;
 
     let timerId: number | null = null;
+    let disposed = false;
+    let hasOpenExpiredRef = false;
 
     const triggerSync = async () => {
-      if (syncingRef.current) return;
+      if (syncingRef.current || disposed) return;
       syncingRef.current = true;
       try {
         const pricesMap: Record<string, number> = {};
@@ -42,9 +44,15 @@ export const SignalAutoSettler: React.FC = () => {
           );
         }
       } catch {
-        // Non-fatal retry on next tick/update
+        // Retry if any expired position still remains open
       } finally {
         syncingRef.current = false;
+        if (!disposed && hasOpenExpiredRef && timerId === null) {
+          timerId = window.setTimeout(() => {
+            timerId = null;
+            void triggerSync();
+          }, 4000);
+        }
       }
     };
 
@@ -76,17 +84,20 @@ export const SignalAutoSettler: React.FC = () => {
         }
       }
 
+      hasOpenExpiredRef = hasExpired;
       if (hasExpired) {
         void triggerSync();
       } else if (Number.isFinite(earliestUpcomingMs)) {
         const waitMs = Math.max(400, earliestUpcomingMs - now + 350);
         timerId = window.setTimeout(() => {
+          timerId = null;
           void triggerSync();
         }, Math.min(waitMs, 2_147_000_000));
       }
     });
 
     return () => {
+      disposed = true;
       if (timerId !== null) window.clearTimeout(timerId);
       unsub();
     };

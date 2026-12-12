@@ -888,15 +888,26 @@ export async function forceClosePosition(params: {
     const exitPrice = safeNum(params.exitPrice, 0.000001, 10000000, 'exit price');
     const adminUsername = await getAdminUsername(user.uid);
     const posRef = doc(db, 'positions', posId);
+    const tradeRef = doc(db, 'trades', `tr_${posId}`);
+    const txRef = doc(db, 'transactions', `tc_${posId}`);
 
     let targetUid = '';
     let symbol = '';
     let pnl = 0;
 
     await runTransaction(db, async (tx) => {
-      const pSnap = await tx.get(posRef);
-      if (!pSnap.exists() || pSnap.data().status !== 'open') {
-        throw new Error('Open position not found.');
+      const [pSnap, existingTradeSnap, existingTxSnap] = await Promise.all([
+        tx.get(posRef),
+        tx.get(tradeRef),
+        tx.get(txRef),
+      ]);
+      if (
+        !pSnap.exists() ||
+        pSnap.data().status !== 'open' ||
+        existingTradeSnap.exists() ||
+        existingTxSnap.exists()
+      ) {
+        throw new Error('Open position not found or already settled.');
       }
       const p = pSnap.data();
       targetUid = String(p.uid);
@@ -906,18 +917,26 @@ export async function forceClosePosition(params: {
       const margin = Number(p.marginUsed);
       const pct = p.side === 'buy' ? (exitPrice - entry) / entry : (entry - exitPrice) / entry;
       pnl = Number(Math.max(-margin, sizeUsd * pct).toFixed(2));
+      const payoutToProfit = Number(Math.max(0, margin + pnl).toFixed(2));
 
       const uRef = doc(db, 'users', targetUid);
       const wRef = doc(db, 'users', targetUid, 'private', 'wallet');
-      const [uSnap, wSnap] = await Promise.all([tx.get(uRef), tx.get(wRef)]);
+      const sigId = String(p.signalId || '');
+      const partRef = sigId ? doc(db, 'signals', sigId, 'participants', targetUid) : null;
+      const [uSnap, wSnap, partSnap] = await Promise.all([
+        tx.get(uRef),
+        tx.get(wRef),
+        partRef ? tx.get(partRef) : Promise.resolve(null),
+      ]);
 
       if (wSnap.exists()) {
-        const payoutToProfit = Number(Math.max(0, margin + pnl).toFixed(2));
         tx.update(wRef, {
           mainBalance: Number(Math.max(0, Number(wSnap.data().mainBalance || 0)).toFixed(2)),
           tradeProfitBalance: Number(
             Math.max(0, Number(wSnap.data().tradeProfitBalance || 0) + payoutToProfit).toFixed(2)
           ),
+          lastOpType: 'trade_close',
+          lastOpRef: posId,
           updatedAt: serverTimestamp(),
         });
       }
@@ -934,14 +953,17 @@ export async function forceClosePosition(params: {
         });
       }
       tx.update(posRef, {
-        status: 'closed',
+        status: payoutToProfit <= 0 && pnl < 0 ? 'liquidated' : 'closed',
         closePrice: exitPrice,
         realizedPnl: pnl,
         lastSettledPnl: pnl,
         closedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      tx.set(doc(collection(db, 'trades')), {
+      if (partRef && partSnap && partSnap.exists() && !partSnap.data().settled) {
+        tx.update(partRef, { settled: true, pnl });
+      }
+      tx.set(tradeRef, {
         uid: targetUid,
         username: p.username,
         coinId: p.coinId,
@@ -952,11 +974,22 @@ export async function forceClosePosition(params: {
         entryPrice: entry,
         exitPrice,
         pnl,
-        fee: p.fee,
+        fee: p.fee || 0,
         closeReason: 'admin_force',
-        signalId: p.signalId || '',
+        signalId: sigId,
         openedAt: p.openedAt,
         closedAt: serverTimestamp(),
+      });
+      tx.set(txRef, {
+        uid: targetUid,
+        username: String(uSnap.data()?.username || p.username || 'Trader'),
+        type: 'trade_close',
+        amount: payoutToProfit,
+        balanceType: 'profit',
+        status: 'completed',
+        note: `${symbol} Admin settled P&L: ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)} ($${payoutToProfit.toFixed(2)} to Trade Profit Balance)`,
+        counterpartyUsername: '',
+        createdAt: serverTimestamp(),
       });
     });
 
@@ -964,7 +997,7 @@ export async function forceClosePosition(params: {
       createNotification({
         uid: targetUid,
         title: 'Position Settled by Admin',
-        message: `Your ${symbol} position was closed at $${exitPrice} (${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}).`,
+        message: `Your ${symbol} position was closed at $${exitPrice} (${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}; payout moved to Trade Profit Balance).`,
         type: 'trade_close',
         link: '/positions',
       }),

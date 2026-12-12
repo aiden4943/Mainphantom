@@ -59,6 +59,28 @@ async function fetchBinanceCandlesSince(symbolId: string, sinceMs: number): Prom
   }
 }
 
+async function closeSignalDocIfExpired(sigId: string): Promise<void> {
+  if (!sigId) return;
+  try {
+    const sigRef = doc(db, 'signals', sigId);
+    const snap = await getDoc(sigRef);
+    if (!snap.exists()) return;
+    const data = snap.data();
+    if (data.status !== 'active') return;
+    const exp =
+      (data.expiresAt as { toMillis?: () => number } | undefined)?.toMillis?.() ||
+      Number(data.expiresAtMs || 0);
+    if (exp > 0 && Date.now() < exp) return;
+    await updateDoc(sigRef, {
+      status: 'closed',
+      active: false,
+      closedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal: server clock / permissions / concurrent close
+  }
+}
+
 function computePnl(side: string, entryPrice: number, exitPrice: number, sizeUsd: number): number {
   if (entryPrice <= 0) return 0;
   const pct = side === 'buy' ? (exitPrice - entryPrice) / entryPrice : (entryPrice - exitPrice) / entryPrice;
@@ -480,12 +502,19 @@ export async function closePosition(params: {
     const preData = preSnap.data();
 
     if (preData.status === 'pending_limit') {
+      const cancelTxRef = doc(db, 'transactions', `tc_${posId}`);
       await runTransaction(db, async (tx) => {
-        const [pSnap, wSnap] = await Promise.all([tx.get(posRef), tx.get(walletRef)]);
-        if (!pSnap.exists() || pSnap.data().status !== 'pending_limit') {
+        const [pSnap, uSnap, wSnap, txSnap] = await Promise.all([
+          tx.get(posRef),
+          tx.get(userRef),
+          tx.get(walletRef),
+          tx.get(cancelTxRef),
+        ]);
+        if (!pSnap.exists() || pSnap.data().status !== 'pending_limit' || txSnap.exists()) {
           throw new Error('Order was already updated.');
         }
         const p = pSnap.data();
+        const u = uSnap.data() || {};
         const refund = Number((Number(p.marginUsed) + Number(p.fee)).toFixed(2));
         const mainBal = Number(wSnap.data()?.mainBalance || 0);
         tx.update(walletRef, {
@@ -501,6 +530,17 @@ export async function closePosition(params: {
           lastSettledPnl: 0,
           closedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
+        });
+        tx.set(cancelTxRef, {
+          uid: user.uid,
+          username: String(u.username || p.username || 'Trader'),
+          type: 'trade_close',
+          amount: refund,
+          balanceType: 'main',
+          status: 'completed',
+          note: `${String(p.symbol)} Limit order cancelled ($${refund.toFixed(2)} refunded to Main Balance)`,
+          counterpartyUsername: '',
+          createdAt: serverTimestamp(),
         });
       });
       return { cancelled: true };
@@ -526,19 +566,21 @@ export async function closePosition(params: {
       });
       const sigId = String(preData.signalId || '');
       const partRef = sigId ? doc(db, 'signals', sigId, 'participants', user.uid) : null;
-      const sigRef = sigId ? doc(db, 'signals', sigId) : null;
+      const tradeRef = doc(db, 'trades', `tr_${posId}`);
+      const txRef = doc(db, 'transactions', `tc_${posId}`);
       let settledPnl = 0;
       let actorUsername = 'Trader';
 
       await runTransaction(db, async (tx) => {
-        const [pSnap, uSnap, wSnap, partSnap, sigSnap] = await Promise.all([
+        const [pSnap, uSnap, wSnap, partSnap, tradeSnap, txSnap] = await Promise.all([
           tx.get(posRef),
           tx.get(userRef),
           tx.get(walletRef),
           partRef ? tx.get(partRef) : Promise.resolve(null),
-          sigRef ? tx.get(sigRef) : Promise.resolve(null),
+          tx.get(tradeRef),
+          tx.get(txRef),
         ]);
-        if (!pSnap.exists() || pSnap.data().status !== 'open') {
+        if (!pSnap.exists() || pSnap.data().status !== 'open' || tradeSnap.exists() || txSnap.exists()) {
           throw new Error('This position was already settled.');
         }
         const p = pSnap.data();
@@ -588,10 +630,7 @@ export async function closePosition(params: {
         if (partRef && partSnap && partSnap.exists() && !partSnap.data().settled) {
           tx.update(partRef, { settled: true, pnl: settledPnl });
         }
-        if (sigRef && sigSnap && sigSnap.exists() && sigSnap.data().status === 'active') {
-          tx.update(sigRef, { status: 'closed', active: false, closedAt: serverTimestamp() });
-        }
-        tx.set(doc(collection(db, 'trades')), {
+        tx.set(tradeRef, {
           uid: user.uid,
           username: actorUsername,
           coinId: p.coinId,
@@ -609,7 +648,7 @@ export async function closePosition(params: {
           openedAt: p.openedAt,
           closedAt: serverTimestamp(),
         });
-        tx.set(doc(collection(db, 'transactions')), {
+        tx.set(txRef, {
           uid: user.uid,
           username: actorUsername,
           type: 'trade_close',
@@ -624,6 +663,7 @@ export async function closePosition(params: {
         });
       });
 
+      await closeSignalDocIfExpired(sigId);
       return { pnl: settledPnl, closePrice: targetExit, reason: 'scenario_expiry' };
     }
 
@@ -644,13 +684,25 @@ export async function closePosition(params: {
 
     const isFullClose = partialPct >= 99.9 || trigger.reason !== 'manual';
     const fraction = isFullClose ? 1 : partialPct / 100;
+    const partialNonce = isFullClose ? '' : `_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const tradeRef = doc(db, 'trades', `tr_${posId}${partialNonce}`);
+    const txRef = doc(db, 'transactions', `tc_${posId}${partialNonce}`);
+    const sigId = String(preData.signalId || '');
+    const partRef = isFullClose && sigId ? doc(db, 'signals', sigId, 'participants', user.uid) : null;
 
     let settledPnl = 0;
     let actorUsername = 'Trader';
 
     await runTransaction(db, async (tx) => {
-      const [pSnap, uSnap, wSnap] = await Promise.all([tx.get(posRef), tx.get(userRef), tx.get(walletRef)]);
-      if (!pSnap.exists() || pSnap.data().status !== 'open') {
+      const [pSnap, uSnap, wSnap, tradeSnap, txSnap, partSnap] = await Promise.all([
+        tx.get(posRef),
+        tx.get(userRef),
+        tx.get(walletRef),
+        tx.get(tradeRef),
+        tx.get(txRef),
+        partRef ? tx.get(partRef) : Promise.resolve(null),
+      ]);
+      if (!pSnap.exists() || pSnap.data().status !== 'open' || tradeSnap.exists() || txSnap.exists()) {
         throw new Error('This position was already settled.');
       }
       const p = pSnap.data();
@@ -704,6 +756,9 @@ export async function closePosition(params: {
           closedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        if (partRef && partSnap && partSnap.exists() && !partSnap.data().settled) {
+          tx.update(partRef, { settled: true, pnl: settledPnl });
+        }
       } else {
         tx.update(posRef, {
           sizeUsd: Number((fullSizeUsd - closedSizeUsd).toFixed(2)),
@@ -714,7 +769,7 @@ export async function closePosition(params: {
         });
       }
 
-      tx.set(doc(collection(db, 'trades')), {
+      tx.set(tradeRef, {
         uid: user.uid,
         username: actorUsername,
         coinId: p.coinId,
@@ -732,7 +787,7 @@ export async function closePosition(params: {
         closedAt: serverTimestamp(),
       });
 
-      tx.set(doc(collection(db, 'transactions')), {
+      tx.set(txRef, {
         uid: user.uid,
         username: actorUsername,
         type: 'trade_close',
@@ -833,17 +888,28 @@ export async function syncPositions(pricesMap: Record<string, number>): Promise<
         });
         const sigId = String(p.signalId || '');
         const partRef = sigId ? doc(db, 'signals', sigId, 'participants', user.uid) : null;
-        const sigRef = sigId ? doc(db, 'signals', sigId) : null;
+        const tradeRef = doc(db, 'trades', `tr_${docSnap.id}`);
+        const txRef = doc(db, 'transactions', `tc_${docSnap.id}`);
+        let didSettle = false;
 
         await runTransaction(db, async (tx) => {
-          const [freshPos, freshUser, freshWallet, partSnap, sigSnap] = await Promise.all([
+          didSettle = false;
+          const [freshPos, freshUser, freshWallet, partSnap, tradeSnap, txSnap] = await Promise.all([
             tx.get(docSnap.ref),
             tx.get(userRef),
             tx.get(walletRef),
             partRef ? tx.get(partRef) : Promise.resolve(null),
-            sigRef ? tx.get(sigRef) : Promise.resolve(null),
+            tx.get(tradeRef),
+            tx.get(txRef),
           ]);
-          if (!freshPos.exists() || freshPos.data().status !== 'open') return;
+          if (
+            !freshPos.exists() ||
+            freshPos.data().status !== 'open' ||
+            tradeSnap.exists() ||
+            txSnap.exists()
+          ) {
+            return;
+          }
           const fp = freshPos.data();
           const fu = freshUser.data() || {};
           const fw = freshWallet.data() || {};
@@ -890,10 +956,7 @@ export async function syncPositions(pricesMap: Record<string, number>): Promise<
           if (partRef && partSnap && partSnap.exists() && !partSnap.data().settled) {
             tx.update(partRef, { settled: true, pnl });
           }
-          if (sigRef && sigSnap && sigSnap.exists() && sigSnap.data().status === 'active') {
-            tx.update(sigRef, { status: 'closed', active: false, closedAt: serverTimestamp() });
-          }
-          tx.set(doc(collection(db, 'trades')), {
+          tx.set(tradeRef, {
             uid: user.uid,
             username: fu.username || 'Trader',
             coinId: fp.coinId,
@@ -911,7 +974,7 @@ export async function syncPositions(pricesMap: Record<string, number>): Promise<
             openedAt: fp.openedAt,
             closedAt: serverTimestamp(),
           });
-          tx.set(doc(collection(db, 'transactions')), {
+          tx.set(txRef, {
             uid: user.uid,
             username: fu.username || 'Trader',
             type: 'trade_close',
@@ -935,8 +998,13 @@ export async function syncPositions(pricesMap: Record<string, number>): Promise<
             link: '/positions',
             createdAt: serverTimestamp(),
           });
+          didSettle = true;
         });
-        settledIds.push(docSnap.id);
+
+        await closeSignalDocIfExpired(sigId);
+        if (didSettle) {
+          settledIds.push(docSnap.id);
+        }
         continue;
       }
 
@@ -953,13 +1021,30 @@ export async function syncPositions(pricesMap: Record<string, number>): Promise<
         });
 
         if (trigger.reason !== 'manual') {
+          const sigId = String(p.signalId || '');
+          const partRef = sigId ? doc(db, 'signals', sigId, 'participants', user.uid) : null;
+          const tradeRef = doc(db, 'trades', `tr_${docSnap.id}`);
+          const txRef = doc(db, 'transactions', `tc_${docSnap.id}`);
+          let didSettle = false;
+
           await runTransaction(db, async (tx) => {
-            const [freshPos, freshUser, freshWallet] = await Promise.all([
+            didSettle = false;
+            const [freshPos, freshUser, freshWallet, partSnap, tradeSnap, txSnap] = await Promise.all([
               tx.get(docSnap.ref),
               tx.get(userRef),
               tx.get(walletRef),
+              partRef ? tx.get(partRef) : Promise.resolve(null),
+              tx.get(tradeRef),
+              tx.get(txRef),
             ]);
-            if (!freshPos.exists() || freshPos.data().status !== 'open') return;
+            if (
+              !freshPos.exists() ||
+              freshPos.data().status !== 'open' ||
+              tradeSnap.exists() ||
+              txSnap.exists()
+            ) {
+              return;
+            }
             const fp = freshPos.data();
             const fu = freshUser.data() || {};
             const fw = freshWallet.data() || {};
@@ -995,7 +1080,10 @@ export async function syncPositions(pricesMap: Record<string, number>): Promise<
               closedAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
             });
-            tx.set(doc(collection(db, 'trades')), {
+            if (partRef && partSnap && partSnap.exists() && !partSnap.data().settled) {
+              tx.update(partRef, { settled: true, pnl });
+            }
+            tx.set(tradeRef, {
               uid: user.uid,
               username: fu.username || 'Trader',
               coinId: fp.coinId,
@@ -1008,9 +1096,20 @@ export async function syncPositions(pricesMap: Record<string, number>): Promise<
               pnl,
               fee: fp.fee,
               closeReason: trigger.reason,
-              signalId: fp.signalId || '',
+              signalId: sigId,
               openedAt: fp.openedAt,
               closedAt: serverTimestamp(),
+            });
+            tx.set(txRef, {
+              uid: user.uid,
+              username: fu.username || 'Trader',
+              type: 'trade_close',
+              amount: payoutToProfit,
+              balanceType: 'profit',
+              status: 'completed',
+              note: `${String(fp.symbol)} ${trigger.reason.toUpperCase()} P&L: ${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)} ($${payoutToProfit.toFixed(2)} to Trade Profit Balance)`,
+              counterpartyUsername: '',
+              createdAt: serverTimestamp(),
             });
             tx.set(doc(collection(db, 'notifications')), {
               uid: user.uid,
@@ -1026,8 +1125,11 @@ export async function syncPositions(pricesMap: Record<string, number>): Promise<
               link: '/positions',
               createdAt: serverTimestamp(),
             });
+            didSettle = true;
           });
-          settledIds.push(docSnap.id);
+          if (didSettle) {
+            settledIds.push(docSnap.id);
+          }
         }
       }
     }
