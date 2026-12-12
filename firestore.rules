@@ -660,9 +660,10 @@ service cloud.firestore {
           (
             isAdmin() &&
             (
-              incoming().type != 'admin_credit' ||
+              (incoming().type != 'admin_credit' && incoming().type != 'admin_profit_adjust') ||
               (
-                !exists(/databases/$(database)/documents/transactions/$(txId))
+                incoming().type == 'admin_credit'
+                && !exists(/databases/$(database)/documents/transactions/$(txId))
                 && isValidId(incoming().uid)
                 && incoming().balanceType == 'main'
                 && incoming().status == 'completed'
@@ -675,6 +676,28 @@ service cloud.firestore {
                 && isValidId(incoming().opRef)
                 && getAfter(walletPath(incoming().uid)).data.lastOpRef == txId
                 && approxEq(getAfter(walletPath(incoming().uid)).data.mainBalance, incoming().newBalance)
+              ) ||
+              (
+                incoming().type == 'admin_profit_adjust'
+                && !exists(/databases/$(database)/documents/transactions/$(txId))
+                && isValidId(incoming().uid)
+                && incoming().balanceType == 'profit'
+                && incoming().status == 'completed'
+                && incoming().mode in ['add', 'subtract', 'set']
+                && incoming().previousBalance is number && incoming().previousBalance >= 0
+                && incoming().newBalance is number && incoming().newBalance >= 0 && incoming().newBalance <= 100000000
+                && incoming().delta is number
+                && approxEq(incoming().newBalance, incoming().previousBalance + incoming().delta)
+                && incoming().amount is number
+                && approxEq(incoming().amount, incoming().delta)
+                && incoming().adminUid == request.auth.uid
+                && 'opRef' in incoming()
+                && isValidId(incoming().opRef)
+                && incoming().opRef == txId
+                && getAfter(walletPath(incoming().uid)).data.lastOpRef == txId
+                && getAfter(walletPath(incoming().uid)).data.lastOpType == 'admin_profit_adjust'
+                && approxEq(getAfter(walletPath(incoming().uid)).data.tradeProfitBalance, incoming().newBalance)
+                && approxEq(getAfter(walletPath(incoming().uid)).data.mainBalance, get(walletPath(incoming().uid)).data.mainBalance)
               )
             )
           ) ||

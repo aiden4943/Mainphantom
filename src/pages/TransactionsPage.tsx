@@ -10,6 +10,7 @@ import type { TransactionRecord } from '../types';
 const TYPE_FILTERS = [
   'all',
   'admin_credit',
+  'admin_profit_adjust',
   'deposit',
   'withdrawal',
   'transfer_in',
@@ -24,6 +25,8 @@ const TYPE_FILTERS = [
 
 function formatTxTypeLabel(type: string): string {
   if (type === 'admin_credit') return 'Admin Credit';
+  if (type === 'admin_profit_adjust') return 'Profit Adjust';
+  if (type === 'admin_adjust') return 'Admin Adjust';
   return type.replace('_', ' ');
 }
 
@@ -113,11 +116,16 @@ export const TransactionsPage: React.FC = () => {
                         Admin Credit
                       </span>
                     )}
+                    {tx.type === 'admin_profit_adjust' && (
+                      <span className="px-2 py-0.5 rounded-lg bg-[#AB9FF2]/15 text-[#AB9FF2] text-[10px] font-bold uppercase">
+                        Profit Adjust
+                      </span>
+                    )}
                   </div>
                   <div className="text-xs text-zinc-400">
                     {formatTxTypeLabel(tx.type)} · {tx.balanceType} balance · {formatDateTime(tx.createdAt)}
                   </div>
-                  {tx.type === 'admin_credit' && (
+                  {(tx.type === 'admin_credit' || tx.type === 'admin_profit_adjust') && (
                     <div className="text-[11px] font-mono-tabular text-zinc-500 flex flex-wrap gap-x-3 gap-y-0.5">
                       {typeof tx.previousBalance === 'number' && typeof tx.newBalance === 'number' && (
                         <span>
@@ -132,7 +140,7 @@ export const TransactionsPage: React.FC = () => {
                 <div className="text-right shrink-0">
                   <div
                     className={`text-sm font-bold font-mono-tabular ${
-                      tx.type === 'trade_close'
+                      tx.type === 'trade_close' || tx.type === 'admin_profit_adjust'
                         ? tx.amount >= 0
                           ? 'text-[#22C55E]'
                           : 'text-[#EF4444]'
@@ -141,7 +149,9 @@ export const TransactionsPage: React.FC = () => {
                           : 'text-white'
                     }`}
                   >
-                    {tx.type === 'trade_close' || tx.type === 'admin_credit'
+                    {tx.type === 'trade_close' ||
+                    tx.type === 'admin_credit' ||
+                    tx.type === 'admin_profit_adjust'
                       ? formatSignedUsd(tx.amount)
                       : formatUsd(tx.amount)}
                   </div>

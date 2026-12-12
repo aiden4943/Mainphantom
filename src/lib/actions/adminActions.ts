@@ -559,6 +559,189 @@ export async function adminCreditUserBalance(params: {
   }
 }
 
+export type AdminProfitAdjustMode = 'add' | 'subtract' | 'set';
+
+export interface AdminProfitAdjustResult {
+  txId: string;
+  targetUid: string;
+  targetUsername: string;
+  mode: AdminProfitAdjustMode;
+  requestedAmount: number;
+  delta: number;
+  previousBalance: number;
+  newBalance: number;
+  mainBalance: number;
+  adminUid: string;
+  adminUsername: string;
+  reason: string;
+}
+
+export async function adminAdjustTradeProfitBalance(params: {
+  targetUid: string;
+  mode: AdminProfitAdjustMode;
+  amount: number;
+  reason?: string;
+  requestId: string;
+}): Promise<AdminProfitAdjustResult> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+    const targetUid = sanitizeId(params.targetUid, 'user');
+    const mode: AdminProfitAdjustMode =
+      params.mode === 'subtract' ? 'subtract' : params.mode === 'set' ? 'set' : 'add';
+
+    const requestedAmount =
+      mode === 'set'
+        ? Number(safeNum(params.amount, 0, 100000000, 'target Trade Profit Balance').toFixed(2))
+        : Number(safeNum(params.amount, 0.01, 10000000, 'adjustment amount').toFixed(2));
+
+    if (mode !== 'set' && requestedAmount <= 0) {
+      throw new Error('Adjustment amount must be greater than $0.00.');
+    }
+
+    const reason = sanitizeText(params.reason, 200, '');
+    const reqId = sanitizeId(params.requestId, 'submission reference');
+    const txDocId = sanitizeId(`tp_${reqId}`, 'transaction reference');
+
+    const targetUserRef = doc(db, 'users', targetUid);
+    const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
+    const txRef = doc(db, 'transactions', txDocId);
+
+    let targetUsername = 'Trader';
+    let previousBalance = 0;
+    let newBalance = 0;
+    let delta = 0;
+    let mainBalance = 0;
+
+    await runTransaction(db, async (tx) => {
+      const [uSnap, wSnap, existingTxSnap] = await Promise.all([
+        tx.get(targetUserRef),
+        tx.get(walletRef),
+        tx.get(txRef),
+      ]);
+
+      if (existingTxSnap.exists()) {
+        throw new Error(
+          'Duplicate adjustment prevented: this submission reference was already processed.'
+        );
+      }
+      if (!uSnap.exists() || !wSnap.exists()) {
+        throw new Error('Selected user account or wallet was not found.');
+      }
+
+      const walletData = wSnap.data();
+      targetUsername = String(uSnap.data().username || 'Trader');
+      previousBalance = Number(Number(walletData.tradeProfitBalance || 0).toFixed(2));
+      mainBalance = Number(Number(walletData.mainBalance || 0).toFixed(2));
+
+      if (mode === 'add') {
+        newBalance = Number((previousBalance + requestedAmount).toFixed(2));
+      } else if (mode === 'subtract') {
+        if (requestedAmount > previousBalance) {
+          throw new Error(
+            `Cannot subtract $${requestedAmount.toFixed(2)} — current Trade Profit Balance is $${previousBalance.toFixed(2)}.`
+          );
+        }
+        newBalance = Number((previousBalance - requestedAmount).toFixed(2));
+      } else {
+        newBalance = requestedAmount;
+        if (newBalance === previousBalance) {
+          throw new Error(
+            `Trade Profit Balance is already $${previousBalance.toFixed(2)}. Enter a different amount.`
+          );
+        }
+      }
+
+      if (newBalance < 0 || newBalance > 100000000) {
+        throw new Error('Resulting Trade Profit Balance must stay between $0.00 and $100,000,000.00.');
+      }
+
+      delta = Number((newBalance - previousBalance).toFixed(2));
+      const modeVerb =
+        mode === 'add'
+          ? `Added +$${requestedAmount.toFixed(2)}`
+          : mode === 'subtract'
+            ? `Subtracted -$${requestedAmount.toFixed(2)}`
+            : `Set exact balance to $${newBalance.toFixed(2)}`;
+
+      // Update ONLY tradeProfitBalance — never modify mainBalance
+      tx.update(walletRef, {
+        tradeProfitBalance: newBalance,
+        lastOpType: 'admin_profit_adjust',
+        lastOpRef: txDocId,
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(txRef, {
+        uid: targetUid,
+        username: targetUsername,
+        type: 'admin_profit_adjust',
+        amount: delta,
+        delta,
+        requestedAmount,
+        mode,
+        previousBalance,
+        newBalance,
+        balanceType: 'profit',
+        status: 'completed',
+        note: reason
+          ? `Admin Trade Profit Balance (${modeVerb}) — ${reason}`
+          : `Admin Trade Profit Balance (${modeVerb})`,
+        reason,
+        counterpartyUsername: adminUsername,
+        adminUid: user.uid,
+        adminUsername,
+        opRef: txDocId,
+        createdAt: serverTimestamp(),
+      });
+    });
+
+    const signedDeltaText =
+      delta >= 0 ? `+$${delta.toFixed(2)}` : `-$${Math.abs(delta).toFixed(2)}`;
+
+    await Promise.all([
+      createNotification({
+        uid: targetUid,
+        title: 'Trade Profit Balance Updated',
+        message: `Your Trade Profit Balance was adjusted (${signedDeltaText}) from $${previousBalance.toFixed(2)} to $${newBalance.toFixed(2)}${reason ? `. Reason: ${reason}` : '.'}`,
+        type: 'admin_profit_adjust',
+        opRef: txDocId,
+        link: '/wallet',
+      }),
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: `admin_profit_${mode}`,
+        targetId: targetUid,
+        details: `${mode.toUpperCase()} Trade Profit Balance for @${targetUsername}: $${previousBalance.toFixed(2)} -> $${newBalance.toFixed(2)} (${signedDeltaText}, ref: ${txDocId})${reason ? ` — ${reason}` : ''}`,
+      }),
+      pushAdminFeed({
+        category: 'admin',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} adjusted @${targetUsername}'s Trade Profit Balance (${signedDeltaText} → $${newBalance.toFixed(2)}, ${txDocId})`,
+      }),
+    ]);
+
+    return {
+      txId: txDocId,
+      targetUid,
+      targetUsername,
+      mode,
+      requestedAmount,
+      delta,
+      previousBalance,
+      newBalance,
+      mainBalance,
+      adminUid: user.uid,
+      adminUsername,
+      reason,
+    };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export interface AdminDirectNotificationResult {
   notifId: string;
   targetUid: string;

@@ -127,6 +127,9 @@ export interface TransactionRecord {
   username: string;
   type: string;
   amount: number;
+  delta?: number;
+  requestedAmount?: number;
+  mode?: 'add' | 'subtract' | 'set' | string;
   previousBalance?: number;
   newBalance?: number;
   fee?: number;

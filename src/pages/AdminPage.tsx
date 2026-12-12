@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  TrendingUp,
   Users,
   Wallet,
   X,
@@ -42,6 +43,7 @@ import {
 } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
 import { AdminManageBalancePanel } from '../components/admin/AdminManageBalancePanel';
+import { AdminManageProfitBalancePanel } from '../components/admin/AdminManageProfitBalancePanel';
 import { AdminPnlLimitsPanel } from '../components/admin/AdminPnlLimitsPanel';
 import { AdminRoomsManager } from '../components/admin/AdminRoomsManager';
 import { AdminSendNotificationPanel } from '../components/admin/AdminSendNotificationPanel';
@@ -94,6 +96,7 @@ type AdminTab =
   | 'overview'
   | 'users'
   | 'balance'
+  | 'profit_balance'
   | 'notify'
   | 'deposits'
   | 'withdrawals'
@@ -910,7 +913,8 @@ export const AdminPage: React.FC = () => {
       ? [
           { id: 'overview', label: 'Overview', icon: LayoutDashboard },
           { id: 'users', label: 'Users', icon: Users, badge: users.length },
-          { id: 'balance', label: 'Manage Balance', icon: DollarSign },
+          { id: 'balance', label: 'Manage Main Balance', icon: DollarSign },
+          { id: 'profit_balance', label: 'Manage Trade Profit Balance', icon: TrendingUp },
           { id: 'notify', label: 'Send Notification', icon: Bell },
           { id: 'deposits', label: 'Deposits', icon: Wallet, badge: pendingDeposits.length },
           { id: 'withdrawals', label: 'Withdrawals', icon: Wallet, badge: pendingWithdrawals.length },
@@ -1043,12 +1047,12 @@ export const AdminPage: React.FC = () => {
           </div>
 
           {/* Quick Admin Actions */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2 font-bold text-sm text-white">
                   <DollarSign className="w-4 h-4 text-[#22C55E]" />
-                  <span>Manage User Balance</span>
+                  <span>Manage Main Balance</span>
                 </div>
                 <p className="text-xs text-zinc-400">
                   Search any user by username, email, or ID and credit USD directly to Main Balance.
@@ -1059,6 +1063,28 @@ export const AdminPage: React.FC = () => {
                 onClick={() => {
                   didUserSwitchTabRef.current = true;
                   setTab('balance');
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold shrink-0"
+              >
+                Open
+              </button>
+            </div>
+
+            <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 flex items-center justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 font-bold text-sm text-white">
+                  <TrendingUp className="w-4 h-4 text-[#22C55E]" />
+                  <span>Manage Trade Profit Balance</span>
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Add, subtract, or set any user&apos;s Trade Profit Balance with full audit tracking.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  didUserSwitchTabRef.current = true;
+                  setTab('profit_balance');
                 }}
                 className="min-h-[40px] px-4 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold shrink-0"
               >
@@ -1201,9 +1227,19 @@ export const AdminPage: React.FC = () => {
         />
       )}
 
-      {/* TAB: MANAGE USER BALANCE */}
+      {/* TAB: MANAGE MAIN BALANCE */}
       {isSiteAdmin && tab === 'balance' && user && (
         <AdminManageBalancePanel
+          users={allSearchableUsers}
+          walletsByUid={walletsByUid}
+          onWalletUpdated={handleWalletUpdated}
+          onUserDiscovered={handleUserDiscovered}
+        />
+      )}
+
+      {/* TAB: MANAGE TRADE PROFIT BALANCE */}
+      {isSiteAdmin && tab === 'profit_balance' && user && (
+        <AdminManageProfitBalancePanel
           users={allSearchableUsers}
           walletsByUid={walletsByUid}
           onWalletUpdated={handleWalletUpdated}

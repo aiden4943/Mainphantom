@@ -137,7 +137,7 @@ export const AdminManageBalancePanel: React.FC<AdminManageBalancePanelProps> = (
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <Wallet className="w-5 h-5 text-[#AB9FF2]" />
-            <h2 className="text-lg font-bold tracking-tight text-white">Manage User Balance</h2>
+            <h2 className="text-lg font-bold tracking-tight text-white">Manage Main Balance</h2>
           </div>
           <p className="text-xs text-zinc-400">
             Manually add USD funds directly to a user&apos;s Main Balance. Every adjustment is logged in transaction history as Admin Credit.
