@@ -16,7 +16,7 @@ import {
 } from 'firebase/firestore';
 import { BOT_PERSONAS, makeDefaultScreenshotDataUrl } from '../botContent';
 import { callApi } from '../apiClient';
-import { db } from '../firebase';
+import { auth, db } from '../firebase';
 import type {
   DepositCryptoCoin,
   DepositTxVerification,
@@ -2209,6 +2209,19 @@ export async function adminAssignUserDepositAddress(params: {
 
     return { wallet: updatedWallet, targetUsername };
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err || '');
+    if (
+      rawMsg.toLowerCase().includes('permission-denied') ||
+      rawMsg.toLowerCase().includes('missing or insufficient permissions')
+    ) {
+      const current = auth.currentUser;
+      if (current && !current.emailVerified) {
+        throw new Error('Your admin account email must be verified in Firebase Auth to write wallet addresses.');
+      }
+      throw new Error(
+        'Permission denied by Firestore rules. Please publish the latest firestore.rules in Firebase Console so wallet deposit address fields are allowed.'
+      );
+    }
     throw asActionError(err);
   }
 }
@@ -2349,6 +2362,19 @@ export async function adminBulkAssignDepositAddresses(params: {
 
     return { updatedCount: normalized.length, wallets };
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err || '');
+    if (
+      rawMsg.toLowerCase().includes('permission-denied') ||
+      rawMsg.toLowerCase().includes('missing or insufficient permissions')
+    ) {
+      const current = auth.currentUser;
+      if (current && !current.emailVerified) {
+        throw new Error('Your admin account email must be verified in Firebase Auth to write wallet addresses.');
+      }
+      throw new Error(
+        'Permission denied by Firestore rules. Please publish the latest firestore.rules in Firebase Console so wallet deposit address fields are allowed.'
+      );
+    }
     throw asActionError(err);
   }
 }

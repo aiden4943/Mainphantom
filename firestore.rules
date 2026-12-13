@@ -433,8 +433,12 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && existsAfter(/databases/$(database)/documents/users/$(uid))
           && (
-            isOwner(uid) ||
-            (isAdmin() && uid.matches('^bot_[a-zA-Z0-9_]+$'))
+            isAdmin() ||
+            (
+              isOwner(uid)
+              && (!('btcDepositAddress' in incoming()) || incoming().btcDepositAddress == '')
+              && (!('solDepositAddress' in incoming()) || incoming().solDepositAddress == '')
+            )
           );
 
         allow update: if isValidId(uid)
