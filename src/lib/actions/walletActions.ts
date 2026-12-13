@@ -70,8 +70,13 @@ export async function requestDeposit(params: {
   try {
     const user = requireAuthUser();
     const userRef = doc(db, 'users', user.uid);
+    const walletRef = doc(db, 'users', user.uid, 'private', 'wallet');
     const settingsRef = doc(db, 'settings', 'platform');
-    const [userSnap, settingsSnap] = await Promise.all([getDoc(userRef), getDoc(settingsRef)]);
+    const [userSnap, walletSnap, settingsSnap] = await Promise.all([
+      getDoc(userRef),
+      getDoc(walletRef),
+      getDoc(settingsRef),
+    ]);
     if (!userSnap.exists()) throw new Error('Account profile not initialized yet.');
     const userData = userSnap.data();
     if (userData.banned || userData.frozen) {
@@ -91,14 +96,17 @@ export async function requestDeposit(params: {
       throw new Error(`Active deposit method changed to ${activeCoin}. Please refresh your quote.`);
     }
 
-    const receivingAddress = (
+    const walletData = walletSnap.exists() ? walletSnap.data() : null;
+    const receivingAddress = String(
       activeCoin === 'SOL'
-        ? settings.solDepositAddress || settings.depositAddress
-        : settings.btcDepositAddress || settings.depositAddress
+        ? walletData?.solDepositAddress || ''
+        : walletData?.btcDepositAddress || ''
     ).trim();
 
     if (!receivingAddress) {
-      throw new Error(`Receiving ${activeCoin} wallet address has not been configured by an administrator yet.`);
+      throw new Error(
+        `Your personal ${activeCoin} deposit address has not been assigned by an administrator yet. Please contact support.`
+      );
     }
 
     const amount = safeNum(params.amount, Number(settings.minDeposit), Number(settings.maxDeposit), 'deposit amount');

@@ -1,9 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Ban, CheckCircle2, DollarSign, Edit3, Lock, Search, Shield, Trash2, Unlock } from 'lucide-react';
+import { Ban, CheckCircle2, DollarSign, Edit3, KeyRound, Lock, Search, Shield, Trash2, Unlock } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
 import { UserAvatar } from '../Avatar';
 import { useToast } from '../Toast';
-import { adjustBalance, adminUpdateUsername, updateUserStatus } from '../../lib/actions/adminActions';
+import {
+  adjustBalance,
+  adminAssignUserDepositAddress,
+  adminUpdateUsername,
+  updateUserStatus,
+} from '../../lib/actions/adminActions';
 import { db } from '../../lib/firebase';
 import { formatUsd } from '../../lib/format';
 import type { UserProfile, UserWallet } from '../../types';
@@ -12,12 +17,14 @@ interface AdminUsersPanelProps {
   users: UserProfile[];
   currentAdminUid: string;
   walletsByUid?: Record<string, UserWallet | null>;
+  onWalletUpdated?: (uid: string, wallet: UserWallet | null) => void;
 }
 
 export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
   users,
   currentAdminUid,
   walletsByUid = {},
+  onWalletUpdated,
 }) => {
   const { showToast } = useToast();
   const [search, setSearch] = useState('');
@@ -30,6 +37,8 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
   const [balAmount, setBalAmount] = useState('');
   const [balReason, setBalReason] = useState('');
   const [usernameDraft, setUsernameDraft] = useState('');
+  const [btcAddrDraft, setBtcAddrDraft] = useState('');
+  const [solAddrDraft, setSolAddrDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
 
@@ -41,6 +50,11 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
   useEffect(() => {
     setUsernameDraft(selectedUser?.username || '');
   }, [selectedUser?.uid, selectedUser?.username]);
+
+  useEffect(() => {
+    setBtcAddrDraft(String(wallet?.btcDepositAddress || ''));
+    setSolAddrDraft(String(wallet?.solDepositAddress || ''));
+  }, [wallet?.uid, wallet?.btcDepositAddress, wallet?.solDepositAddress]);
 
   const filtered = useMemo(() => {
     const raw = search.trim().toLowerCase();
@@ -117,6 +131,44 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
       showToast(`Username updated to @${res.newUsername}.`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to update username.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveDepositAddresses = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedUser) return;
+    if (selectedUser.uid.startsWith('bot_')) {
+      showToast('Simulated bot accounts do not use deposit addresses.', 'error');
+      return;
+    }
+    const nextBtc = btcAddrDraft.trim();
+    const nextSol = solAddrDraft.trim();
+    for (const [otherUid, otherWallet] of Object.entries(walletsByUid)) {
+      if (otherUid === selectedUser.uid || !otherWallet) continue;
+      if (nextBtc && String(otherWallet.btcDepositAddress || '').trim().toLowerCase() === nextBtc.toLowerCase()) {
+        showToast('That BTC address is already assigned to another user.', 'error');
+        return;
+      }
+      if (nextSol && String(otherWallet.solDepositAddress || '').trim() === nextSol) {
+        showToast('That SOL address is already assigned to another user.', 'error');
+        return;
+      }
+    }
+    setBusy(true);
+    try {
+      const res = await adminAssignUserDepositAddress({
+        targetUid: selectedUser.uid,
+        btcDepositAddress: nextBtc,
+        solDepositAddress: nextSol,
+        notifyUser: true,
+      });
+      setWallet(res.wallet);
+      onWalletUpdated?.(selectedUser.uid, res.wallet);
+      showToast(`Updated deposit addresses for @${res.targetUsername}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update deposit addresses.', 'error');
     } finally {
       setBusy(false);
     }
@@ -313,6 +365,55 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
                     Save Username
                   </button>
                 </div>
+              </form>
+            )}
+
+            {/* Personal Deposit Addresses */}
+            {!selectedUser.uid.startsWith('bot_') && (
+              <form
+                onSubmit={(e) => void handleSaveDepositAddresses(e)}
+                className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-semibold">
+                    <KeyRound className="w-4 h-4 text-[#AB9FF2]" />
+                    <span>Personal Deposit Addresses</span>
+                  </div>
+                  <span className="text-[11px] text-zinc-400">Unique per user</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-zinc-400">BTC Address</span>
+                    <input
+                      type="text"
+                      value={btcAddrDraft}
+                      onChange={(e) => setBtcAddrDraft(e.target.value)}
+                      placeholder="bc1q..."
+                      className="w-full min-h-[40px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-zinc-400">SOL Address</span>
+                    <input
+                      type="text"
+                      value={solAddrDraft}
+                      onChange={(e) => setSolAddrDraft(e.target.value)}
+                      placeholder="So1..."
+                      className="w-full min-h-[40px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                    />
+                  </label>
+                </div>
+                <button
+                  type="submit"
+                  disabled={
+                    busy ||
+                    (btcAddrDraft.trim() === String(wallet?.btcDepositAddress || '').trim() &&
+                      solAddrDraft.trim() === String(wallet?.solDepositAddress || '').trim())
+                  }
+                  className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs disabled:opacity-40"
+                >
+                  Save Deposit Addresses
+                </button>
               </form>
             )}
 

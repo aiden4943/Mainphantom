@@ -104,8 +104,8 @@ export const WalletPage: React.FC = () => {
   );
   const activeReceivingAddress = String(
     activeDepositCoin === 'SOL'
-      ? settings.solDepositAddress || settings.depositAddress || ''
-      : settings.btcDepositAddress || settings.depositAddress || ''
+      ? wallet?.solDepositAddress || ''
+      : wallet?.btcDepositAddress || ''
   ).trim();
   const adminSolRate =
     typeof settings.solUsdRate === 'number' && Number.isFinite(settings.solUsdRate) && settings.solUsdRate > 0
@@ -708,19 +708,24 @@ export const WalletPage: React.FC = () => {
               </div>
             )}
 
-            {/* Receiving Address Box */}
+            {/* Personal Assigned Receiving Address Box */}
             <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="text-zinc-400">
-                  Official Receiving Address:{' '}
-                  <strong className="text-white">
-                    {activeDepositCoin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)'}
-                  </strong>
+                  Your Personal {activeDepositCoin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)'} Deposit Address
+                  {profile?.username ? (
+                    <>
+                      {' '}
+                      · <strong className="text-white">@{profile.username}</strong>
+                    </>
+                  ) : null}
                 </span>
                 <span className="text-[11px] text-amber-300">Send {activeDepositCoin} only on mainnet</span>
               </div>
 
-              {activeReceivingAddress ? (
+              {walletLoading ? (
+                <SkeletonBox className="h-6 w-64" />
+              ) : activeReceivingAddress ? (
                 <div className="flex items-center justify-between gap-2">
                   <code className="text-xs sm:text-sm font-mono-tabular text-[#AB9FF2] break-all">
                     {activeReceivingAddress}
@@ -744,8 +749,8 @@ export const WalletPage: React.FC = () => {
                   </button>
                 </div>
               ) : (
-                <div className="text-xs text-red-300">
-                  No receiving {activeDepositCoin} wallet address is configured yet. Contact an administrator before sending funds.
+                <div className="text-xs text-amber-300">
+                  Your personal {activeDepositCoin} deposit address has not been assigned yet. Contact support or check back once an administrator assigns your wallet address.
                 </div>
               )}
 

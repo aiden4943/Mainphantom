@@ -98,7 +98,8 @@ service cloud.firestore {
       return data.keys().hasAll(['uid', 'mainBalance', 'tradeProfitBalance', 'bonusClaimed'])
         && data.keys().hasOnly([
           'uid', 'email', 'mainBalance', 'tradeProfitBalance', 'bonusClaimed',
-          'totalDeposited', 'totalWithdrawn', 'lastOpType', 'lastOpRef', 'createdAt', 'updatedAt'
+          'totalDeposited', 'totalWithdrawn', 'btcDepositAddress', 'solDepositAddress',
+          'lastOpType', 'lastOpRef', 'createdAt', 'updatedAt'
         ])
         && data.uid == uid
         && (!('email' in data) || (data.email is string && data.email.size() <= 128))
@@ -106,7 +107,9 @@ service cloud.firestore {
         && data.tradeProfitBalance is number
         && data.bonusClaimed is bool
         && (!('totalDeposited' in data) || (data.totalDeposited is number && data.totalDeposited >= 0))
-        && (!('totalWithdrawn' in data) || (data.totalWithdrawn is number && data.totalWithdrawn >= 0));
+        && (!('totalWithdrawn' in data) || (data.totalWithdrawn is number && data.totalWithdrawn >= 0))
+        && (!('btcDepositAddress' in data) || (data.btcDepositAddress is string && data.btcDepositAddress.size() <= 128))
+        && (!('solDepositAddress' in data) || (data.solDepositAddress is string && data.solDepositAddress.size() <= 128));
     }
 
     function isValidNotification(data) {

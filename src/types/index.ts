@@ -43,6 +43,8 @@ export interface UserWallet {
   bonusClaimed: boolean;
   totalDeposited: number;
   totalWithdrawn: number;
+  btcDepositAddress?: string;
+  solDepositAddress?: string;
   lastOpType?: string;
   lastOpRef?: string;
   updatedAt?: unknown;

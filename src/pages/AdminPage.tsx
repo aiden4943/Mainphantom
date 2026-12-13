@@ -12,6 +12,7 @@ import {
   ExternalLink,
   HelpCircle,
   ImagePlus,
+  KeyRound,
   LayoutDashboard,
   Megaphone,
   MessageSquare,
@@ -42,6 +43,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { Link } from 'react-router-dom';
+import { AdminDepositAddressesPanel } from '../components/admin/AdminDepositAddressesPanel';
 import { AdminManageBalancePanel } from '../components/admin/AdminManageBalancePanel';
 import { AdminManageProfitBalancePanel } from '../components/admin/AdminManageProfitBalancePanel';
 import { AdminPnlLimitsPanel } from '../components/admin/AdminPnlLimitsPanel';
@@ -99,6 +101,7 @@ type AdminTab =
   | 'profit_balance'
   | 'notify'
   | 'deposits'
+  | 'deposit_addresses'
   | 'withdrawals'
   | 'communities'
   | 'signals'
@@ -341,7 +344,7 @@ export const AdminPage: React.FC = () => {
     };
   }, [user, isSiteAdmin]);
 
-  // Load private wallets (for email & balance search) for human accounts on site-admin access
+  // Load private wallets (for email, balance search & deposit address assignment) for all human accounts
   useEffect(() => {
     if (!user || !isSiteAdmin) return;
     const missing = users.filter(
@@ -351,25 +354,30 @@ export const AdminPage: React.FC = () => {
     missing.forEach((u) => loadedWalletsRef.current.add(u.uid));
 
     let cancelled = false;
-    void Promise.all(
-      missing.slice(0, 100).map(async (u) => {
-        try {
-          const snap = await getDoc(doc(db, 'users', u.uid, 'private', 'wallet'));
-          return [u.uid, snap.exists() ? (snap.data() as UserWallet) : null] as const;
-        } catch {
-          return [u.uid, null] as const;
-        }
-      })
-    ).then((entries) => {
-      if (cancelled) return;
-      setWalletsByUid((prev) => {
-        const next = { ...prev };
-        for (const [uid, walletData] of entries) {
-          next[uid] = walletData;
-        }
-        return next;
-      });
-    });
+    void (async () => {
+      for (let i = 0; i < missing.length; i += 50) {
+        if (cancelled) return;
+        const chunk = missing.slice(i, i + 50);
+        const entries = await Promise.all(
+          chunk.map(async (u) => {
+            try {
+              const snap = await getDoc(doc(db, 'users', u.uid, 'private', 'wallet'));
+              return [u.uid, snap.exists() ? (snap.data() as UserWallet) : null] as const;
+            } catch {
+              return [u.uid, null] as const;
+            }
+          })
+        );
+        if (cancelled) return;
+        setWalletsByUid((prev) => {
+          const next = { ...prev };
+          for (const [uid, walletData] of entries) {
+            next[uid] = walletData;
+          }
+          return next;
+        });
+      }
+    })();
 
     return () => {
       cancelled = true;
@@ -389,6 +397,26 @@ export const AdminPage: React.FC = () => {
     loadedWalletsRef.current.add(uid);
     setWalletsByUid((prev) => ({ ...prev, [uid]: walletData }));
   }, []);
+
+  const handleBulkWalletsUpdated = useCallback((updatedMap: Record<string, UserWallet>) => {
+    for (const uid of Object.keys(updatedMap)) {
+      loadedWalletsRef.current.add(uid);
+    }
+    setWalletsByUid((prev) => ({ ...prev, ...updatedMap }));
+  }, []);
+
+  const unassignedAddressCount = useMemo(() => {
+    const activeCoin = settings.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
+    let missing = 0;
+    for (const u of users) {
+      if (u.uid.startsWith('bot_')) continue;
+      const w = walletsByUid[u.uid];
+      if (!w) continue;
+      const addr = activeCoin === 'SOL' ? w.solDepositAddress : w.btcDepositAddress;
+      if (!String(addr || '').trim()) missing += 1;
+    }
+    return missing;
+  }, [users, walletsByUid, settings.depositCryptoCoin]);
 
   const handleUserDiscovered = useCallback((u: UserProfile, walletData: UserWallet | null) => {
     setDiscoveredUsers((prev) => ({ ...prev, [u.uid]: u }));
@@ -928,6 +956,7 @@ export const AdminPage: React.FC = () => {
           { id: 'profit_balance', label: 'Manage Trade Profit Balance', icon: TrendingUp },
           { id: 'notify', label: 'Send Notification', icon: Bell },
           { id: 'deposits', label: 'Deposits', icon: Wallet, badge: pendingDeposits.length },
+          { id: 'deposit_addresses', label: 'User Wallets', icon: KeyRound, badge: unassignedAddressCount },
           { id: 'withdrawals', label: 'Withdrawals', icon: Wallet, badge: pendingWithdrawals.length },
           { id: 'communities', label: 'Communities', icon: MessageSquare, badge: pendingRoomJoinTotal },
           { id: 'signals', label: 'Signals', icon: Radio, badge: activeSignalsCount },
@@ -1235,6 +1264,7 @@ export const AdminPage: React.FC = () => {
           users={allSearchableUsers}
           currentAdminUid={user.uid}
           walletsByUid={walletsByUid}
+          onWalletUpdated={handleWalletUpdated}
         />
       )}
 
@@ -1288,13 +1318,13 @@ export const AdminPage: React.FC = () => {
                   {settings.depositCryptoActive ? 'Active' : 'Paused'}
                 </span>
               </div>
-              <div className="text-xs font-mono-tabular text-zinc-400 break-all">
-                Wallet:{' '}
-                <span className="text-zinc-200">
-                  {(settings.depositCryptoCoin === 'SOL'
-                    ? settings.solDepositAddress || settings.depositAddress
-                    : settings.btcDepositAddress || settings.depositAddress) || 'Not configured'}
-                </span>
+              <div className="text-xs text-zinc-400">
+                Each user deposits to their own assigned {settings.depositCryptoCoin} address.{' '}
+                {unassignedAddressCount > 0 && (
+                  <span className="text-amber-300 font-semibold">
+                    {unassignedAddressCount} trader(s) still missing a {settings.depositCryptoCoin} address.
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1340,10 +1370,18 @@ export const AdminPage: React.FC = () => {
               )}
               <button
                 type="button"
-                onClick={() => setTab('settings')}
-                className="min-h-[38px] px-3.5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold"
+                onClick={() => setTab('deposit_addresses')}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold flex items-center gap-1.5"
               >
-                Configure in Settings
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>Assign User Addresses</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('settings')}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-white text-xs font-semibold"
+              >
+                Deposit Settings
               </button>
             </div>
           </div>
@@ -1612,6 +1650,17 @@ export const AdminPage: React.FC = () => {
             })
           )}
         </div>
+      )}
+
+      {/* TAB: USER DEPOSIT WALLETS */}
+      {isSiteAdmin && tab === 'deposit_addresses' && (
+        <AdminDepositAddressesPanel
+          users={allSearchableUsers}
+          walletsByUid={walletsByUid}
+          activeCoin={settings.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC'}
+          onWalletUpdated={handleWalletUpdated}
+          onBulkWalletsUpdated={handleBulkWalletsUpdated}
+        />
       )}
 
       {/* TAB: WITHDRAWALS */}
@@ -2611,41 +2660,18 @@ export const AdminPage: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs text-zinc-400">BTC Receiving Address</label>
-                  <input
-                    type="text"
-                    value={settingsDraft.btcDepositAddress}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setSettingsDraft((p) => ({
-                        ...p,
-                        btcDepositAddress: val,
-                        ...(p.depositCryptoCoin === 'BTC' ? { depositAddress: val } : {}),
-                      }));
-                    }}
-                    placeholder="bc1q..."
-                    className="w-full min-h-[40px] mt-1 rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white"
-                  />
+              <div className="rounded-xl bg-[#14141B] border border-[#2C2C3D] p-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-zinc-400">
+                  Per-user BTC &amp; SOL deposit addresses are assigned individually in the{' '}
+                  <strong className="text-white">User Wallets</strong> tab (never shared globally).
                 </div>
-                <div>
-                  <label className="text-xs text-zinc-400">SOL Receiving Address</label>
-                  <input
-                    type="text"
-                    value={settingsDraft.solDepositAddress}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setSettingsDraft((p) => ({
-                        ...p,
-                        solDepositAddress: val,
-                        ...(p.depositCryptoCoin === 'SOL' ? { depositAddress: val } : {}),
-                      }));
-                    }}
-                    placeholder="So1..."
-                    className="w-full min-h-[40px] mt-1 rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white"
-                  />
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('deposit_addresses')}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold whitespace-nowrap"
+                >
+                  Manage User Wallets
+                </button>
               </div>
 
               {/* Manual SOL / USD Deposit Price right inside Crypto Deposit Configuration */}

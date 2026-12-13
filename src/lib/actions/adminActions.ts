@@ -1933,3 +1933,360 @@ export async function seedDefaults(): Promise<void> {
     throw asActionError(err);
   }
 }
+
+export function validateCryptoDepositAddress(
+  coin: DepositCryptoCoin,
+  rawAddress: string
+): string {
+  const trimmed = rawAddress.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 128) {
+    throw new Error(`${coin} deposit address is too long (max 128 characters).`);
+  }
+  if (coin === 'BTC') {
+    if (/^bc1[a-z0-9]{25,87}$/i.test(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+    if (/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(trimmed)) {
+      return trimmed;
+    }
+    throw new Error(
+      `Invalid Bitcoin (BTC) address "${trimmed.slice(0, 18)}...". Use a valid bc1, 1, or 3 address.`
+    );
+  }
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
+    throw new Error(
+      `Invalid Solana (SOL) address "${trimmed.slice(0, 18)}...". Use a valid Base58 Solana public key.`
+    );
+  }
+  return trimmed;
+}
+
+const ALLOWED_WALLET_KEYS = new Set([
+  'uid',
+  'email',
+  'mainBalance',
+  'tradeProfitBalance',
+  'bonusClaimed',
+  'totalDeposited',
+  'totalWithdrawn',
+  'btcDepositAddress',
+  'solDepositAddress',
+  'lastOpType',
+  'lastOpRef',
+  'createdAt',
+  'updatedAt',
+]);
+
+function buildCleanWalletUpdate(
+  targetUid: string,
+  existingData: Record<string, unknown> | undefined,
+  patch: { btcDepositAddress?: string; solDepositAddress?: string }
+): { mode: 'set' | 'update'; payload: Record<string, unknown>; result: UserWallet } {
+  const baseMain = Number(Number(existingData?.mainBalance ?? 0).toFixed(2));
+  const baseProfit = Number(Number(existingData?.tradeProfitBalance ?? 0).toFixed(2));
+  const baseDeposited = Math.max(0, Number(Number(existingData?.totalDeposited ?? 0).toFixed(2)));
+  const baseWithdrawn = Math.max(0, Number(Number(existingData?.totalWithdrawn ?? 0).toFixed(2)));
+  const nextBtc =
+    patch.btcDepositAddress !== undefined
+      ? patch.btcDepositAddress
+      : typeof existingData?.btcDepositAddress === 'string'
+        ? existingData.btcDepositAddress
+        : '';
+  const nextSol =
+    patch.solDepositAddress !== undefined
+      ? patch.solDepositAddress
+      : typeof existingData?.solDepositAddress === 'string'
+        ? existingData.solDepositAddress
+        : '';
+
+  const needsRepair =
+    !existingData ||
+    existingData.uid !== targetUid ||
+    typeof existingData.mainBalance !== 'number' ||
+    typeof existingData.tradeProfitBalance !== 'number' ||
+    typeof existingData.bonusClaimed !== 'boolean' ||
+    Object.keys(existingData).some((k) => !ALLOWED_WALLET_KEYS.has(k));
+
+  const cleanFull: Record<string, unknown> = {
+    uid: targetUid,
+    email: typeof existingData?.email === 'string' ? existingData.email.slice(0, 128) : '',
+    mainBalance: Number.isFinite(baseMain) ? baseMain : 0,
+    tradeProfitBalance: Number.isFinite(baseProfit) ? baseProfit : 0,
+    bonusClaimed: typeof existingData?.bonusClaimed === 'boolean' ? existingData.bonusClaimed : false,
+    totalDeposited: Number.isFinite(baseDeposited) ? baseDeposited : 0,
+    totalWithdrawn: Number.isFinite(baseWithdrawn) ? baseWithdrawn : 0,
+    btcDepositAddress: nextBtc,
+    solDepositAddress: nextSol,
+    ...(typeof existingData?.lastOpType === 'string' ? { lastOpType: existingData.lastOpType } : {}),
+    ...(typeof existingData?.lastOpRef === 'string' ? { lastOpRef: existingData.lastOpRef } : {}),
+    ...(existingData?.createdAt ? { createdAt: existingData.createdAt } : {}),
+    updatedAt: serverTimestamp(),
+  };
+
+  const resultWallet: UserWallet = {
+    uid: targetUid,
+    email: String(cleanFull.email || ''),
+    mainBalance: Number(cleanFull.mainBalance || 0),
+    tradeProfitBalance: Number(cleanFull.tradeProfitBalance || 0),
+    bonusClaimed: Boolean(cleanFull.bonusClaimed),
+    totalDeposited: Number(cleanFull.totalDeposited || 0),
+    totalWithdrawn: Number(cleanFull.totalWithdrawn || 0),
+    btcDepositAddress: nextBtc,
+    solDepositAddress: nextSol,
+    updatedAt: Date.now(),
+  };
+
+  if (needsRepair) {
+    return { mode: 'set', payload: cleanFull, result: resultWallet };
+  }
+
+  const updateFields: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.btcDepositAddress !== undefined) {
+    updateFields.btcDepositAddress = nextBtc;
+  }
+  if (patch.solDepositAddress !== undefined) {
+    updateFields.solDepositAddress = nextSol;
+  }
+
+  return { mode: 'update', payload: updateFields, result: resultWallet };
+}
+
+export async function adminAssignUserDepositAddress(params: {
+  targetUid: string;
+  btcDepositAddress?: string;
+  solDepositAddress?: string;
+  notifyUser?: boolean;
+}): Promise<{ wallet: UserWallet; targetUsername: string }> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+    const targetUid = sanitizeId(params.targetUid, 'target user');
+    if (targetUid.startsWith('bot_')) {
+      throw new Error('Cannot assign deposit addresses to simulated bot accounts.');
+    }
+
+    const patch: { btcDepositAddress?: string; solDepositAddress?: string } = {};
+    if (params.btcDepositAddress !== undefined) {
+      patch.btcDepositAddress = validateCryptoDepositAddress('BTC', params.btcDepositAddress);
+    }
+    if (params.solDepositAddress !== undefined) {
+      patch.solDepositAddress = validateCryptoDepositAddress('SOL', params.solDepositAddress);
+    }
+    if (patch.btcDepositAddress === undefined && patch.solDepositAddress === undefined) {
+      throw new Error('Provide a BTC or SOL deposit address to save.');
+    }
+
+    const userRef = doc(db, 'users', targetUid);
+    const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
+    let targetUsername = 'Trader';
+    let updatedWallet: UserWallet | null = null;
+    let changedCoins: string[] = [];
+
+    await runTransaction(db, async (tx) => {
+      const [uSnap, wSnap] = await Promise.all([tx.get(userRef), tx.get(walletRef)]);
+      if (!uSnap.exists()) {
+        throw new Error('Target user account not found.');
+      }
+      const uData = uSnap.data();
+      targetUsername = String(uData.username || 'Trader');
+      const existingWallet = wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : undefined;
+
+      const prevBtc = typeof existingWallet?.btcDepositAddress === 'string' ? existingWallet.btcDepositAddress : '';
+      const prevSol = typeof existingWallet?.solDepositAddress === 'string' ? existingWallet.solDepositAddress : '';
+      if (patch.btcDepositAddress !== undefined && patch.btcDepositAddress !== prevBtc) {
+        changedCoins.push(patch.btcDepositAddress ? 'BTC' : 'BTC (cleared)');
+      }
+      if (patch.solDepositAddress !== undefined && patch.solDepositAddress !== prevSol) {
+        changedCoins.push(patch.solDepositAddress ? 'SOL' : 'SOL (cleared)');
+      }
+
+      const built = buildCleanWalletUpdate(targetUid, existingWallet, patch);
+      if (built.mode === 'set') {
+        tx.set(walletRef, built.payload);
+      } else {
+        tx.update(walletRef, built.payload);
+      }
+      updatedWallet = built.result;
+    });
+
+    if (!updatedWallet) {
+      throw new Error('Unable to save deposit addresses.');
+    }
+
+    const assignedNoticeCoins = [
+      patch.btcDepositAddress ? 'BTC' : null,
+      patch.solDepositAddress ? 'SOL' : null,
+    ].filter(Boolean);
+
+    const postTasks: Promise<unknown>[] = [
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'assign_deposit_address',
+        targetId: targetUid,
+        details: `Updated deposit addresses for @${targetUsername} (${changedCoins.length > 0 ? changedCoins.join(', ') : 'saved'})`,
+      }),
+    ];
+
+    if (params.notifyUser !== false && assignedNoticeCoins.length > 0) {
+      postTasks.push(
+        createNotification({
+          uid: targetUid,
+          title: 'Deposit Wallet Address Assigned',
+          message: `Your personal ${assignedNoticeCoins.join(' & ')} deposit wallet address has been assigned. Open Wallet → Deposit to view and copy it.`,
+          type: 'deposit_address_assigned',
+          link: '/wallet?tab=deposit',
+        })
+      );
+    }
+
+    await Promise.all(postTasks);
+
+    return { wallet: updatedWallet, targetUsername };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function adminBulkAssignDepositAddresses(params: {
+  assignments: Array<{
+    targetUid: string;
+    btcDepositAddress?: string;
+    solDepositAddress?: string;
+  }>;
+  notifyUsers?: boolean;
+}): Promise<{ updatedCount: number; wallets: Record<string, UserWallet> }> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+
+    if (!Array.isArray(params.assignments) || params.assignments.length === 0) {
+      throw new Error('Provide at least one user address assignment.');
+    }
+    if (params.assignments.length > 200) {
+      throw new Error('You can assign up to 200 users per batch.');
+    }
+
+    const normalized: Array<{
+      targetUid: string;
+      btcDepositAddress?: string;
+      solDepositAddress?: string;
+    }> = [];
+    const seenBtc = new Map<string, string>();
+    const seenSol = new Map<string, string>();
+
+    for (const item of params.assignments) {
+      const targetUid = sanitizeId(item.targetUid, 'target user');
+      if (targetUid.startsWith('bot_')) {
+        throw new Error('Cannot assign deposit addresses to simulated bot accounts.');
+      }
+      const btcAddr =
+        item.btcDepositAddress !== undefined
+          ? validateCryptoDepositAddress('BTC', item.btcDepositAddress)
+          : undefined;
+      const solAddr =
+        item.solDepositAddress !== undefined
+          ? validateCryptoDepositAddress('SOL', item.solDepositAddress)
+          : undefined;
+
+      if (btcAddr) {
+        const key = btcAddr.toLowerCase();
+        const prevOwner = seenBtc.get(key);
+        if (prevOwner && prevOwner !== targetUid) {
+          throw new Error(`Duplicate BTC address "${btcAddr.slice(0, 14)}..." found in batch.`);
+        }
+        seenBtc.set(key, targetUid);
+      }
+      if (solAddr) {
+        const prevOwner = seenSol.get(solAddr);
+        if (prevOwner && prevOwner !== targetUid) {
+          throw new Error(`Duplicate SOL address "${solAddr.slice(0, 14)}..." found in batch.`);
+        }
+        seenSol.set(solAddr, targetUid);
+      }
+
+      if (btcAddr !== undefined || solAddr !== undefined) {
+        normalized.push({
+          targetUid,
+          ...(btcAddr !== undefined ? { btcDepositAddress: btcAddr } : {}),
+          ...(solAddr !== undefined ? { solDepositAddress: solAddr } : {}),
+        });
+      }
+    }
+
+    if (normalized.length === 0) {
+      throw new Error('No address changes to apply.');
+    }
+
+    const wallets: Record<string, UserWallet> = {};
+    const notifyTargets: Array<{ uid: string; coins: string[] }> = [];
+
+    // Process in small batches using Promise.all on getDoc + writeBatch
+    for (let i = 0; i < normalized.length; i += 50) {
+      const slice = normalized.slice(i, i + 50);
+      const snaps = await Promise.all(
+        slice.map((entry) => getDoc(doc(db, 'users', entry.targetUid, 'private', 'wallet')))
+      );
+      const batch = writeBatch(db);
+      for (let idx = 0; idx < slice.length; idx++) {
+        const entry = slice[idx];
+        const wSnap = snaps[idx];
+        const wRef = doc(db, 'users', entry.targetUid, 'private', 'wallet');
+        const existingData = wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : undefined;
+        const built = buildCleanWalletUpdate(entry.targetUid, existingData, {
+          btcDepositAddress: entry.btcDepositAddress,
+          solDepositAddress: entry.solDepositAddress,
+        });
+        if (built.mode === 'set') {
+          batch.set(wRef, built.payload);
+        } else {
+          batch.update(wRef, built.payload);
+        }
+        wallets[entry.targetUid] = built.result;
+
+        const coins = [
+          entry.btcDepositAddress ? 'BTC' : null,
+          entry.solDepositAddress ? 'SOL' : null,
+        ].filter((c): c is string => Boolean(c));
+        if (coins.length > 0) {
+          notifyTargets.push({ uid: entry.targetUid, coins });
+        }
+      }
+      await batch.commit();
+    }
+
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'bulk_assign_deposit_addresses',
+        targetId: 'users',
+        details: `Assigned personal deposit addresses to ${normalized.length} user(s)`,
+      }),
+      pushAdminFeed({
+        category: 'admin',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} assigned personal deposit addresses to ${normalized.length} user(s)`,
+      }),
+      ...(params.notifyUsers !== false
+        ? notifyTargets.slice(0, 50).map((t) =>
+            createNotification({
+              uid: t.uid,
+              title: 'Deposit Wallet Address Assigned',
+              message: `Your personal ${t.coins.join(' & ')} deposit wallet address is ready in Wallet → Deposit.`,
+              type: 'deposit_address_assigned',
+              link: '/wallet?tab=deposit',
+            })
+          )
+        : []),
+    ]);
+
+    return { updatedCount: normalized.length, wallets };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}

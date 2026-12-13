@@ -37,6 +37,8 @@
         "bonusClaimed": { "type": "boolean" },
         "totalDeposited": { "type": "number" },
         "totalWithdrawn": { "type": "number" },
+        "btcDepositAddress": { "type": "string", "maxLength": 128 },
+        "solDepositAddress": { "type": "string", "maxLength": 128 },
         "lastOpType": { "type": "string", "maxLength": 40 },
         "lastOpRef": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
