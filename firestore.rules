@@ -58,6 +58,10 @@ service cloud.firestore {
       return (a - b) <= 0.02 && (b - a) <= 0.02;
     }
 
+    function swapApproxEq(a, b) {
+      return (a - b) <= 0.01 && (b - a) <= 0.01;
+    }
+
     function isNotBannedOrFrozen(uid) {
       return exists(/databases/$(database)/documents/users/$(uid))
         && get(/databases/$(database)/documents/users/$(uid)).data.get('banned', false) == false
@@ -79,7 +83,7 @@ service cloud.firestore {
         ])
         && isValidId(data.uid)
         && data.username is string && data.username.size() >= 2 && data.username.size() <= 32
-        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 64))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 64))
         && (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 120000))
         && (!('bio' in data) || (data.bio is string && data.bio.size() <= 240))
         && data.role in ['user', 'community_admin', 'admin', 'owner']
@@ -135,7 +139,7 @@ service cloud.firestore {
         ])
         && isValidId(data.authorId)
         && data.authorUsername is string && data.authorUsername.size() >= 1 && data.authorUsername.size() <= 48
-        && (!('authorAvatar' in data) || (data.authorAvatar is string && data.authorAvatar.size() <= 120000))
+        && (!('authorAvatar' in data) || data.authorAvatar == null || (data.authorAvatar is string && data.authorAvatar.size() <= 120000))
         && data.isAdmin is bool
         && data.isBot is bool
         && (!('isSystem' in data) || data.isSystem is bool)
@@ -143,10 +147,10 @@ service cloud.firestore {
         && (!('targetUid' in data) || (data.targetUid is string && data.targetUid.size() <= 128))
         && (!('targetUsername' in data) || (data.targetUsername is string && data.targetUsername.size() <= 48))
         && data.text is string && data.text.size() <= 1000
-        && (!('imageData' in data) || (data.imageData is string && data.imageData.size() <= 350000))
+        && (!('imageData' in data) || data.imageData == null || (data.imageData is string && data.imageData.size() <= 500000))
         && (!('replyTo' in data) || data.replyTo == null || (data.replyTo is map && data.replyTo.keys().hasOnly(['id', 'authorUsername', 'text'])))
         && (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 12))
-        && (!('editedAt' in data) || data.editedAt is timestamp)
+        && (!('editedAt' in data) || data.editedAt == null || data.editedAt is timestamp)
         && data.visibleAt is number
         && data.cancelled is bool;
     }
@@ -217,8 +221,20 @@ service cloud.firestore {
         : 15;
     }
 
+    function expectedGasFee() {
+      return settingsExists()
+        && ('gasFee' in settingsData())
+        && settingsData().gasFee is number
+        && settingsData().gasFee >= 0
+        ? settingsData().gasFee
+        : 1.5;
+    }
+
     function expectedSwapFeePct() {
-      return settingsExists() && ('swapFeePct' in settingsData())
+      return settingsExists()
+        && ('swapFeePct' in settingsData())
+        && settingsData().swapFeePct is number
+        && settingsData().swapFeePct >= 0
         ? settingsData().swapFeePct
         : 5;
     }
@@ -241,44 +257,47 @@ service cloud.firestore {
         : 100;
     }
 
-    function prevTotalTrades(data) {
-      return ('stats' in data && data.stats is map && 'totalTrades' in data.stats && data.stats.totalTrades is number)
-        ? data.stats.totalTrades
-        : 0;
-    }
-
     function isValidProfitSwapWalletUpdate(uid) {
       let swapAmt = existing().tradeProfitBalance - incoming().tradeProfitBalance;
-      let expectedFee = (swapAmt * expectedSwapFeePct()) / 100.0;
+      let moveToProfitAmt = existing().mainBalance - incoming().mainBalance;
+      let expectedFee = expectedGasFee() + (swapAmt * expectedSwapFeePct()) / 100.0;
+      let txPath = /databases/$(database)/documents/transactions/$(incoming().lastOpRef);
+      let txAfter = getAfter(txPath).data;
       return isOwner(uid)
         && isNotBannedOrFrozen(uid)
         && incoming().diff(existing()).affectedKeys().hasOnly(['mainBalance', 'tradeProfitBalance', 'lastOpType', 'lastOpRef', 'updatedAt'])
         && incoming().lastOpType == 'profit_swap'
         && isValidId(incoming().lastOpRef)
+        && incoming().updatedAt == request.time
         && incoming().mainBalance >= 0
         && incoming().tradeProfitBalance >= 0
-        && !exists(/databases/$(database)/documents/transactions/$(incoming().lastOpRef))
-        && existsAfter(/databases/$(database)/documents/transactions/$(incoming().lastOpRef))
-        && getAfter(/databases/$(database)/documents/transactions/$(incoming().lastOpRef)).data.uid == uid
-        && getAfter(/databases/$(database)/documents/transactions/$(incoming().lastOpRef)).data.type == 'profit_transfer'
+        && !exists(txPath)
+        && existsAfter(txPath)
+        && txAfter.uid == uid
+        && txAfter.type == 'profit_transfer'
+        && txAfter.status == 'completed'
         && (
           (
             incoming().tradeProfitBalance > existing().tradeProfitBalance
-            && incoming().mainBalance < existing().mainBalance
-            && approxEq(
+            && moveToProfitAmt >= 1
+            && swapApproxEq(
               incoming().mainBalance + incoming().tradeProfitBalance,
               existing().mainBalance + existing().tradeProfitBalance
             )
+            && txAfter.balanceType == 'profit'
+            && swapApproxEq(txAfter.amount, moveToProfitAmt)
           ) ||
           (
             incoming().tradeProfitBalance < existing().tradeProfitBalance
             && swapAmt >= 1
-            && existing().mainBalance >= expectedFee - 0.02
-            && approxEq(incoming().mainBalance, existing().mainBalance + swapAmt - expectedFee)
-            && approxEq(
-              getAfter(/databases/$(database)/documents/transactions/$(incoming().lastOpRef)).data.amount,
-              swapAmt
-            )
+            && (expectedFee <= 0 || existing().mainBalance > 0)
+            && existing().mainBalance + 0.005 >= expectedFee
+            && swapApproxEq(incoming().mainBalance, existing().mainBalance + swapAmt - expectedFee)
+            && txAfter.balanceType == 'main'
+            && swapApproxEq(txAfter.amount, swapAmt)
+            && ('fee' in txAfter)
+            && txAfter.fee is number
+            && swapApproxEq(txAfter.fee, expectedFee)
           )
         );
     }
@@ -304,6 +323,7 @@ service cloud.firestore {
         && posAfter.status in ['open', 'closed', 'liquidated']
         && closedMargin >= 0
         && incoming().mainBalance >= 0
+        && incoming().mainBalance <= baseMain + 0.001
         && approxEq(incoming().mainBalance, baseMain)
         && incoming().tradeProfitBalance >= 0
         && posAfter.lastSettledPnl >= -closedMargin - 0.02
@@ -384,7 +404,7 @@ service cloud.firestore {
                 incoming().kycStatus == existing().kycStatus
                 && incoming().diff(existing()).affectedKeys().hasOnly(['stats', 'updatedAt'])
                 && incoming().stats is map
-                && incoming().stats.totalTrades == prevTotalTrades(existing()) + 1
+                && incoming().stats.totalTrades == existing().stats.totalTrades + 1
                 && incoming().updatedAt == request.time
               )
             )
@@ -418,7 +438,7 @@ service cloud.firestore {
           && docId == 'wallet'
           && isVerified()
           && isValidWallet(incoming(), uid)
-          && incoming().bonusClaimed == existing().bonusClaimed
+          && (!('bonusClaimed' in existing()) || incoming().bonusClaimed == existing().bonusClaimed)
           && (
             isAdmin() ||
             // Branch 1: P2P Transfer Out (paired atomically with transfer doc & receiver transfer_in)
@@ -469,7 +489,7 @@ service cloud.firestore {
                 getAfter(/databases/$(database)/documents/referral_claims/$(request.auth.uid)).data.bonusAmount
               )
             ) ||
-            // Branch 4: Main <-> Trade Profit Swap (Profit -> Main deducts swapFeePct from Main Balance)
+            // Branch 4: Main <-> Trade Profit Swap (Profit -> Main deducts gasFee + swapFeePct from Main Balance)
             isValidProfitSwapWalletUpdate(uid) ||
             // Branch 5: Withdrawal Hold (paired with new pending withdrawal request)
             (
@@ -625,6 +645,8 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create, update: if isValidId(docId)
         && isAdmin()
+        && (!('gasFee' in incoming()) || (incoming().gasFee is number && incoming().gasFee >= 0 && incoming().gasFee <= 5000))
+        && (!('swapFeePct' in incoming()) || (incoming().swapFeePct is number && incoming().swapFeePct >= 0 && incoming().swapFeePct <= 50))
         && (!('minResultPct' in incoming()) || (incoming().minResultPct is number && incoming().minResultPct > 0))
         && (!('maxProfitPct' in incoming()) || (incoming().maxProfitPct is number && incoming().maxProfitPct > 0))
         && (!('maxLossPct' in incoming()) || (incoming().maxLossPct is number && incoming().maxLossPct >= 1 && incoming().maxLossPct <= 100))
@@ -660,10 +682,9 @@ service cloud.firestore {
           (
             isAdmin() &&
             (
-              (incoming().type != 'admin_credit' && incoming().type != 'admin_profit_adjust') ||
+              incoming().type != 'admin_credit' ||
               (
-                incoming().type == 'admin_credit'
-                && !exists(/databases/$(database)/documents/transactions/$(txId))
+                !exists(/databases/$(database)/documents/transactions/$(txId))
                 && isValidId(incoming().uid)
                 && incoming().balanceType == 'main'
                 && incoming().status == 'completed'
@@ -676,35 +697,19 @@ service cloud.firestore {
                 && isValidId(incoming().opRef)
                 && getAfter(walletPath(incoming().uid)).data.lastOpRef == txId
                 && approxEq(getAfter(walletPath(incoming().uid)).data.mainBalance, incoming().newBalance)
-              ) ||
-              (
-                incoming().type == 'admin_profit_adjust'
-                && !exists(/databases/$(database)/documents/transactions/$(txId))
-                && isValidId(incoming().uid)
-                && incoming().balanceType == 'profit'
-                && incoming().status == 'completed'
-                && incoming().mode in ['add', 'subtract', 'set']
-                && incoming().previousBalance is number && incoming().previousBalance >= 0
-                && incoming().newBalance is number && incoming().newBalance >= 0 && incoming().newBalance <= 100000000
-                && incoming().delta is number
-                && approxEq(incoming().newBalance, incoming().previousBalance + incoming().delta)
-                && incoming().amount is number
-                && approxEq(incoming().amount, incoming().delta)
-                && incoming().adminUid == request.auth.uid
-                && 'opRef' in incoming()
-                && isValidId(incoming().opRef)
-                && incoming().opRef == txId
-                && getAfter(walletPath(incoming().uid)).data.lastOpRef == txId
-                && getAfter(walletPath(incoming().uid)).data.lastOpType == 'admin_profit_adjust'
-                && approxEq(getAfter(walletPath(incoming().uid)).data.tradeProfitBalance, incoming().newBalance)
-                && approxEq(getAfter(walletPath(incoming().uid)).data.mainBalance, get(walletPath(incoming().uid)).data.mainBalance)
               )
             )
           ) ||
           (
             incoming().uid == request.auth.uid
-            && !exists(/databases/$(database)/documents/transactions/$(txId))
-            && incoming().type in ['deposit', 'withdrawal', 'transfer_out', 'trade_open', 'trade_close', 'trade_cancel', 'profit_transfer', 'bonus']
+            && (
+              incoming().type in ['deposit', 'withdrawal', 'transfer_out', 'trade_open', 'trade_close', 'bonus'] ||
+              (
+                incoming().type == 'profit_transfer'
+                && getAfter(walletPath(request.auth.uid)).data.lastOpType == 'profit_swap'
+                && getAfter(walletPath(request.auth.uid)).data.lastOpRef == txId
+              )
+            )
           ) ||
           (
             incoming().type == 'transfer_in'
@@ -820,6 +825,7 @@ service cloud.firestore {
         && incoming().marginUsed is number && incoming().marginUsed >= 0.01
         && incoming().fee is number && incoming().fee >= 0
         && incoming().openedAt == request.time
+        && getAfter(walletPath(request.auth.uid)).data.lastOpType == 'trade_open'
         && getAfter(walletPath(request.auth.uid)).data.lastOpRef == posId
         && (
           (!('isTrainingScenario' in incoming()) || incoming().isTrainingScenario == false)
@@ -878,7 +884,6 @@ service cloud.firestore {
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow create: if isValidId(tradeId)
         && isVerified()
-        && !exists(/databases/$(database)/documents/trades/$(tradeId))
         && incoming().closedAt == request.time
         && (isAdmin() || incoming().uid == request.auth.uid);
       allow update, delete: if false;
@@ -972,6 +977,9 @@ service cloud.firestore {
         && (!('name' in incoming()) || (incoming().name is string && incoming().name.size() <= 80))
         && (!('rules' in incoming()) || (incoming().rules is string && incoming().rules.size() <= 4000))
         && (!('rulesList' in incoming()) || (incoming().rulesList is list && incoming().rulesList.size() <= 50))
+        && (!('screenshotProfitMin' in incoming()) || incoming().screenshotProfitMin == null || (incoming().screenshotProfitMin is number && incoming().screenshotProfitMin >= 1 && incoming().screenshotProfitMin <= 10000000))
+        && (!('screenshotProfitMax' in incoming()) || incoming().screenshotProfitMax == null || (incoming().screenshotProfitMax is number && incoming().screenshotProfitMax >= 1 && incoming().screenshotProfitMax <= 10000000))
+        && (!('screenshotProfitMin' in incoming()) || !('screenshotProfitMax' in incoming()) || incoming().screenshotProfitMin == null || incoming().screenshotProfitMax == null || incoming().screenshotProfitMin <= incoming().screenshotProfitMax)
         && (
           isAdmin() ||
           (
@@ -1318,6 +1326,21 @@ service cloud.firestore {
           );
         allow delete: if false;
       }
+    }
+
+    // --- KYC Requests ---
+    match /kyc_requests/{kycId} {
+      allow get: if isValidId(kycId) && isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isValidId(kycId)
+        && isVerified()
+        && isNotBannedOrFrozen(request.auth.uid)
+        && incoming().uid == request.auth.uid
+        && isValidId(incoming().communityId)
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(kycId) && isAdmin();
+      allow delete: if false;
     }
 
     // --- Support Tickets ---

@@ -54,20 +54,24 @@ export const HowItWorksPage: React.FC = () => {
           <div className="w-10 h-10 rounded-2xl bg-[#22C55E]/15 text-[#22C55E] flex items-center justify-center">
             <ArrowLeftRight className="w-5 h-5" />
           </div>
-          <h2 className="text-base font-bold text-white">2. Swapping Profits &amp; Swap Fee</h2>
+          <h2 className="text-base font-bold text-white">2. Swapping Profits &amp; Gas Fee</h2>
           <p className="text-xs text-zinc-400 leading-relaxed">
             You can move funds from <strong className="text-zinc-200">Trade Profit Balance</strong>{' '}
             to <strong className="text-zinc-200">Main Balance</strong> in Wallet &rarr; Swap.
           </p>
           <div className="rounded-xl bg-[#1C1C26] p-3 space-y-1.5 text-xs text-zinc-300">
             <div className="flex justify-between font-mono-tabular">
-              <span className="text-zinc-400">Current Swap Fee</span>
+              <span className="text-zinc-400">Gas Fee</span>
+              <span className="text-white font-bold">${Number(settings.gasFee ?? 1.5).toFixed(2)}</span>
+            </div>
+            <div className="flex justify-between font-mono-tabular">
+              <span className="text-zinc-400">Profit Swap Fee</span>
               <span className="text-white font-bold">{settings.swapFeePct}%</span>
             </div>
             <p className="text-[11px] text-zinc-400 leading-relaxed">
-              The swap fee is deducted from your <strong className="text-zinc-200">Main Balance</strong>{' '}
-              at the time of transfer. If your Main Balance is lower than the required fee, submit
-              a deposit request first.
+              Both the gas fee and swap fee are deducted from your{' '}
+              <strong className="text-zinc-200">Main Balance</strong> at the time of transfer. If your
+              Main Balance is lower than the required fee, submit a deposit request first.
             </p>
           </div>
         </section>

@@ -65,7 +65,17 @@ export function normalizePlatformSettings(raw?: Record<string, unknown> | null):
     ? Math.min(300, Math.max(10, Math.round(rawRefresh)))
     : DEFAULT_PLATFORM_SETTINGS.priceRefreshSeconds;
   const rawSwapFee = Number(merged.swapFeePct);
-  const swapFeePct = Number.isFinite(rawSwapFee) ? Math.min(50, Math.max(0, rawSwapFee)) : 5;
+  const swapFeePct = Number.isFinite(rawSwapFee)
+    ? Math.min(50, Math.max(0, Number(rawSwapFee.toFixed(2))))
+    : 5;
+  const rawGasFee = Number(merged.gasFee);
+  const gasFee = Number.isFinite(rawGasFee)
+    ? Math.min(5000, Math.max(0, Number(rawGasFee.toFixed(2))))
+    : DEFAULT_PLATFORM_SETTINGS.gasFee;
+  const rawWithdrawalFee = Number(merged.withdrawalFee);
+  const withdrawalFee = Number.isFinite(rawWithdrawalFee)
+    ? Math.min(5000, Math.max(0, Number(rawWithdrawalFee.toFixed(2))))
+    : DEFAULT_PLATFORM_SETTINGS.withdrawalFee;
   const rawMaxProfit = Number(merged.maxSignalProfitPct ?? merged.maxProfitPct);
   const maxProfitPct =
     Number.isFinite(rawMaxProfit) && rawMaxProfit > 0
@@ -132,8 +142,8 @@ export function normalizePlatformSettings(raw?: Record<string, unknown> | null):
     maxProfitPct,
     maxLossPct,
     minResultPct,
-    withdrawalFee: Number(merged.withdrawalFee ?? DEFAULT_PLATFORM_SETTINGS.withdrawalFee),
-    gasFee: Number(merged.gasFee ?? DEFAULT_PLATFORM_SETTINGS.gasFee),
+    withdrawalFee,
+    gasFee,
     swapFeePct,
     minTradeAmount,
     maxTradeAmount,

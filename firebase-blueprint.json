@@ -7,7 +7,7 @@
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "username": { "type": "string", "minLength": 2, "maxLength": 32 },
-        "displayName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "displayName": { "type": "string", "maxLength": 64 },
         "avatar": { "type": "string", "maxLength": 120000 },
         "bio": { "type": "string", "maxLength": 240 },
         "role": { "type": "string", "enum": ["user", "community_admin", "admin", "owner"] },
@@ -350,7 +350,7 @@
         "targetUid": { "type": "string", "maxLength": 128 },
         "targetUsername": { "type": "string", "maxLength": 48 },
         "text": { "type": "string", "maxLength": 1000 },
-        "imageData": { "type": "string", "maxLength": 350000 },
+        "imageData": { "type": "string", "maxLength": 500000 },
         "replyTo": { "type": "object" },
         "reactions": { "type": "object" },
         "signalData": { "type": "object" },
@@ -426,7 +426,7 @@
       "properties": {
         "title": { "type": "string", "maxLength": 80 },
         "coin": { "type": "string", "maxLength": 24 },
-        "imageData": { "type": "string", "maxLength": 450000 },
+        "imageData": { "type": "string", "maxLength": 500000 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "imageData", "createdAt"]

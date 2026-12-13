@@ -102,25 +102,33 @@ export const WalletPage: React.FC = () => {
     activeDepositCoin,
     activeDepositCoin === 'BTC'
   );
-  const activeReceivingAddress = (
+  const activeReceivingAddress = String(
     activeDepositCoin === 'SOL'
-      ? settings.solDepositAddress || settings.depositAddress
-      : settings.btcDepositAddress || settings.depositAddress
+      ? settings.solDepositAddress || settings.depositAddress || ''
+      : settings.btcDepositAddress || settings.depositAddress || ''
   ).trim();
   const adminSolRate =
-    typeof settings.solUsdRate === 'number' && settings.solUsdRate > 0
+    typeof settings.solUsdRate === 'number' && Number.isFinite(settings.solUsdRate) && settings.solUsdRate > 0
       ? settings.solUsdRate
       : null;
   const adminSolUpdatedMs =
-    typeof settings.solRateUpdatedAtMs === 'number' && settings.solRateUpdatedAtMs > 0
+    typeof settings.solRateUpdatedAtMs === 'number' && Number.isFinite(settings.solRateUpdatedAtMs) && settings.solRateUpdatedAtMs > 0
       ? settings.solRateUpdatedAtMs
       : null;
   const activeLivePriceUsd =
-    activeDepositCoin === 'SOL' ? adminSolRate : livePrices.btcUsd;
-  const activePriceUpdatedMs =
+    activeDepositCoin === 'SOL'
+      ? adminSolRate
+      : typeof livePrices.btcUsd === 'number' && Number.isFinite(livePrices.btcUsd) && livePrices.btcUsd > 0
+        ? livePrices.btcUsd
+        : null;
+  const rawPriceUpdatedMs =
     activeDepositCoin === 'SOL' ? adminSolUpdatedMs : livePrices.btcUpdatedAtMs;
+  const activePriceUpdatedMs =
+    typeof rawPriceUpdatedMs === 'number' && Number.isFinite(rawPriceUpdatedMs) && rawPriceUpdatedMs > 0
+      ? rawPriceUpdatedMs
+      : null;
   const activeRateSource =
-    activeDepositCoin === 'SOL' ? '' : livePrices.provider;
+    activeDepositCoin === 'SOL' ? '' : String(livePrices.provider || '');
   const cryptoDecimals = activeDepositCoin === 'BTC' ? 8 : 6;
 
   // Deposit form + txHash submission
@@ -180,7 +188,8 @@ export const WalletPage: React.FC = () => {
 
   const mainBalance = Number(wallet?.mainBalance ?? 0);
   const profitBalance = Number(wallet?.tradeProfitBalance ?? 0);
-  const swapFeePct = Number(settings.swapFeePct ?? 5);
+  const gasFee = Number(Math.max(0, Number(settings.gasFee ?? 1.5)).toFixed(2));
+  const swapFeePct = Number(Math.max(0, Number(settings.swapFeePct ?? 5)).toFixed(2));
 
   const parsedDepUsd = useMemo(() => {
     const val = Number(depAmount);
@@ -193,14 +202,16 @@ export const WalletPage: React.FC = () => {
   }, [parsedDepUsd, activeLivePriceUsd, cryptoDecimals]);
 
   const swapCalculations = useMemo(() => {
-    const amt = Math.max(0, Number(profitAmt) || 0);
-    const fee = profitDirection === 'profit_to_main' ? Number(((amt * swapFeePct) / 100).toFixed(2)) : 0;
+    const amt = Math.max(0, Number((Number(profitAmt) || 0).toFixed(2)));
+    const flatGasFee = profitDirection === 'profit_to_main' ? gasFee : 0;
+    const pctFee = profitDirection === 'profit_to_main' ? Number(((amt * swapFeePct) / 100).toFixed(2)) : 0;
+    const fee = profitDirection === 'profit_to_main' ? Number((flatGasFee + pctFee).toFixed(2)) : 0;
     const netMainDelta = profitDirection === 'profit_to_main' ? Number((amt - fee).toFixed(2)) : -amt;
-    const insufficientFee = profitDirection === 'profit_to_main' && amt >= 1 && mainBalance < fee;
+    const insufficientFee = profitDirection === 'profit_to_main' && amt >= 1 && fee > 0 && mainBalance < fee;
     const insufficientSource =
       profitDirection === 'profit_to_main' ? amt > profitBalance : amt > mainBalance;
-    return { amt, fee, netMainDelta, insufficientFee, insufficientSource };
-  }, [profitAmt, profitDirection, swapFeePct, mainBalance, profitBalance]);
+    return { amt, flatGasFee, pctFee, fee, netMainDelta, insufficientFee, insufficientSource };
+  }, [profitAmt, profitDirection, gasFee, swapFeePct, mainBalance, profitBalance]);
 
   const copyText = async (text: string, onDone: () => void, label: string) => {
     try {
@@ -418,7 +429,10 @@ export const WalletPage: React.FC = () => {
       return;
     }
     if (swapCalculations.insufficientFee) {
-      showToast('Add funds to your main balance to cover the swap fee', 'error');
+      showToast(
+        `Add funds to your main balance to cover the $${swapCalculations.fee.toFixed(2)} gas & swap fee`,
+        'error'
+      );
       return;
     }
     setBusy(true);
@@ -429,7 +443,7 @@ export const WalletPage: React.FC = () => {
       });
       showToast(
         profitDirection === 'profit_to_main'
-          ? `Swapped $${res.amount.toFixed(2)} to Main Balance ($${res.fee.toFixed(2)} fee deducted from Main).`
+          ? `Swapped $${res.amount.toFixed(2)} to Main Balance ($${res.fee.toFixed(2)} gas & swap fee deducted from Main).`
           : `Moved $${res.amount.toFixed(2)} to Trade Profit Balance.`,
         'success'
       );
@@ -442,7 +456,7 @@ export const WalletPage: React.FC = () => {
   };
 
   const openPendingDeposits = deposits.filter(
-    (d) => (d.status === 'pending' || d.status === 'under_review') && !d.txHash
+    (d) => (d.status === 'pending' || d.status === 'under_review') && !String(d.txHash || '').trim()
   );
 
   const actionItems: Array<{
@@ -876,20 +890,30 @@ export const WalletPage: React.FC = () => {
 
               <div className="space-y-3">
                 {openPendingDeposits.map((dep) => {
-                  const coin = dep.coin || 'BTC';
+                  const rawNetwork = typeof dep.network === 'string' ? dep.network : String(dep.network || '');
+                  const coin: DepositCryptoCoin =
+                    String(dep.coin || '').toUpperCase() === 'SOL' || rawNetwork.toUpperCase().includes('SOL')
+                      ? 'SOL'
+                      : 'BTC';
+                  const cryptoAmtNum = Number(dep.cryptoAmount);
+                  const quotedRateNum = Number(dep.quotedPriceUsd);
+                  const sendAddress = typeof dep.address === 'string' ? dep.address : String(dep.address || '');
                   return (
                     <div key={dep.id} className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-sm font-bold text-white font-mono-tabular">
-                          {formatUsd(dep.usdAmount ?? dep.amount)} &rarr; {dep.cryptoAmount ?? '—'} {coin}
+                          {formatUsd(dep.usdAmount ?? dep.amount)} &rarr;{' '}
+                          {Number.isFinite(cryptoAmtNum) && cryptoAmtNum > 0 ? cryptoAmtNum : '—'} {coin}
                         </div>
                         <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full border bg-amber-500/15 text-amber-300 border-amber-500/30">
                           Awaiting TxHash
                         </span>
                       </div>
                       <div className="text-[11px] text-zinc-400 flex flex-wrap gap-x-4 gap-y-1">
-                        {dep.quotedPriceUsd && <span>Quoted Rate: {formatUsd(dep.quotedPriceUsd)}/{coin}</span>}
-                        <span className="break-all">Send To: {dep.address}</span>
+                        {Number.isFinite(quotedRateNum) && quotedRateNum > 0 && (
+                          <span>Quoted Rate: {formatUsd(quotedRateNum)}/{coin}</span>
+                        )}
+                        {sendAddress && <span className="break-all">Send To: {sendAddress}</span>}
                       </div>
                       <div className="flex flex-col sm:flex-row gap-2">
                         <input
@@ -926,28 +950,43 @@ export const WalletPage: React.FC = () => {
               <div className="divide-y divide-[#23232F]">
                 {deposits.map((dep) => {
                   const st = statusLabel(dep.status);
-                  const coin = dep.coin || (dep.network.toUpperCase().includes('SOL') ? 'SOL' : 'BTC');
+                  const rawNetwork = typeof dep.network === 'string' ? dep.network : String(dep.network || '');
+                  const coin: DepositCryptoCoin =
+                    String(dep.coin || '').toUpperCase() === 'SOL' || rawNetwork.toUpperCase().includes('SOL')
+                      ? 'SOL'
+                      : 'BTC';
+                  const networkLabel = rawNetwork || (coin === 'SOL' ? 'Solana (SOL)' : 'Bitcoin (BTC)');
+                  const cryptoAmtNum = Number(dep.cryptoAmount);
+                  const quotedRateNum = Number(dep.quotedPriceUsd);
+                  const txHashStr = typeof dep.txHash === 'string' ? dep.txHash.trim() : '';
+                  const adminNoteStr = typeof dep.adminNote === 'string' ? dep.adminNote : '';
                   return (
                     <div key={dep.id} className="py-3.5 space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-sm font-bold text-white font-mono-tabular">
                           {formatUsd(dep.usdAmount ?? dep.amount)}
-                          {dep.cryptoAmount ? ` · ${dep.cryptoAmount} ${coin}` : ''}
+                          {Number.isFinite(cryptoAmtNum) && cryptoAmtNum > 0
+                            ? ` · ${cryptoAmtNum} ${coin}`
+                            : ''}
                         </div>
                         <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${st.cls}`}>
                           {st.label}
                         </span>
                       </div>
                       <div className="text-xs text-zinc-400 flex flex-wrap gap-x-4 gap-y-1">
-                        <span>{dep.network}</span>
-                        {dep.quotedPriceUsd && <span>Quoted @ {formatUsd(dep.quotedPriceUsd)}</span>}
+                        <span>{networkLabel}</span>
+                        {Number.isFinite(quotedRateNum) && quotedRateNum > 0 && (
+                          <span>Quoted @ {formatUsd(quotedRateNum)}</span>
+                        )}
                         <span>{formatDateTime(dep.createdAt)}</span>
                       </div>
-                      {dep.txHash && (
+                      {txHashStr && (
                         <div className="flex items-center gap-2 text-[11px] text-[#AB9FF2] font-mono-tabular break-all">
-                          <span>Tx: {dep.txHash.slice(0, 18)}...{dep.txHash.slice(-10)}</span>
+                          <span>
+                            Tx: {txHashStr.length > 28 ? `${txHashStr.slice(0, 18)}...${txHashStr.slice(-10)}` : txHashStr}
+                          </span>
                           <a
-                            href={explorerTxUrl(coin, dep.txHash)}
+                            href={explorerTxUrl(coin, txHashStr)}
                             target="_blank"
                             rel="noreferrer"
                             className="inline-flex items-center gap-0.5 hover:underline shrink-0"
@@ -957,7 +996,7 @@ export const WalletPage: React.FC = () => {
                           </a>
                         </div>
                       )}
-                      {dep.adminNote && <div className="text-xs text-zinc-300">Desk Note: {dep.adminNote}</div>}
+                      {adminNoteStr && <div className="text-xs text-zinc-300">Desk Note: {adminNoteStr}</div>}
                     </div>
                   );
                 })}
@@ -1205,7 +1244,8 @@ export const WalletPage: React.FC = () => {
           <div>
             <h2 className="text-lg font-bold">Swap Between Balances</h2>
             <p className="text-xs text-zinc-400">
-              Swapping from Trade Profit Balance to Main Balance carries a {swapFeePct}% swap fee deducted from Main Balance at swap time.
+              Swapping from Trade Profit Balance to Main Balance requires a {formatUsd(gasFee)} gas fee
+              {swapFeePct > 0 ? ` + ${swapFeePct}% swap fee` : ''} deducted from Main Balance at swap time.
             </p>
           </div>
 
@@ -1255,10 +1295,24 @@ export const WalletPage: React.FC = () => {
                 {formatUsd(swapCalculations.amt)}
               </span>
             </div>
+            {profitDirection === 'profit_to_main' && (
+              <>
+                <div className="flex justify-between">
+                  <span className="text-zinc-400">Gas Fee</span>
+                  <span className="font-mono-tabular font-semibold text-amber-300">
+                    {formatUsd(swapCalculations.flatGasFee)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-400">Swap Fee ({swapFeePct}%)</span>
+                  <span className="font-mono-tabular font-semibold text-amber-300">
+                    {formatUsd(swapCalculations.pctFee)}
+                  </span>
+                </div>
+              </>
+            )}
             <div className="flex justify-between">
-              <span className="text-zinc-400">
-                Swap Fee ({profitDirection === 'profit_to_main' ? `${swapFeePct}%` : '0%'})
-              </span>
+              <span className="text-zinc-400">Total Required Fee</span>
               <span className="font-mono-tabular font-semibold text-amber-300">
                 {formatUsd(swapCalculations.fee)} (from Main Balance)
               </span>
@@ -1283,7 +1337,9 @@ export const WalletPage: React.FC = () => {
             <div className="rounded-2xl bg-red-500/10 border border-red-500/30 p-3.5 text-xs text-red-200 flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 text-[#EF4444] shrink-0" />
-                <span>Add funds to your main balance to cover the swap fee</span>
+                <span>
+                  Add funds to your main balance to cover the {formatUsd(swapCalculations.fee)} gas &amp; swap fee
+                </span>
               </span>
               <button
                 type="button"
@@ -1339,7 +1395,7 @@ export const WalletPage: React.FC = () => {
                         {item.kind} · <span className="font-mono-tabular">{formatUsd(item.amount)}</span>
                       </div>
                       <div className="text-xs text-zinc-400 truncate">
-                        {item.network} · {formatDateTime(item.createdAt)}
+                        {typeof item.network === 'string' && item.network ? item.network : 'Crypto'} · {formatDateTime(item.createdAt)}
                       </div>
                     </div>
                     <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border shrink-0 ${st.cls}`}>
@@ -1362,7 +1418,8 @@ export const WalletPage: React.FC = () => {
                 ['deposit', 'transfer_in', 'bonus', 'referral', 'referral_bonus', 'admin_credit'].includes(tx.type) ||
                 (tx.amount > 0 && tx.type === 'trade_close');
               const isPeerTransfer = tx.type === 'transfer_out' || tx.type === 'transfer_in';
-              const typeLabel = tx.type === 'admin_credit' ? 'Admin Credit' : tx.type.replace('_', ' ');
+              const typeLabel =
+                tx.type === 'admin_credit' ? 'Admin Credit' : String(tx.type || 'transaction').replace('_', ' ');
               return (
                 <div key={tx.id} className="p-4 flex items-center justify-between gap-3">
                   <div className="min-w-0">

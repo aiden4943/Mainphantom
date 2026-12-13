@@ -800,6 +800,17 @@ export const AdminPage: React.FC = () => {
       return;
     }
 
+    const gasFeeNum = Number(settingsDraft.gasFee);
+    const swapFeeNum = Number(settingsDraft.swapFeePct);
+    if (!Number.isFinite(gasFeeNum) || gasFeeNum < 0 || gasFeeNum > 5000) {
+      showToast('Gas Fee must be between $0 and $5,000.', 'error');
+      return;
+    }
+    if (!Number.isFinite(swapFeeNum) || swapFeeNum < 0 || swapFeeNum > 50) {
+      showToast('Profit Swap Fee % must be between 0% and 50%.', 'error');
+      return;
+    }
+
     const trimmedSolRate = solRateInput.trim();
     let parsedSolRate: number | undefined;
     if (trimmedSolRate !== '') {
@@ -2303,12 +2314,17 @@ export const AdminPage: React.FC = () => {
                 <input
                   type="number"
                   step="any"
+                  min={0}
+                  max={5000}
                   value={settingsDraft.gasFee}
                   onChange={(e) =>
                     setSettingsDraft((p) => ({ ...p, gasFee: Number(e.target.value) }))
                   }
                   className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm font-mono-tabular text-white"
                 />
+                <span className="text-[10px] text-zinc-500 block mt-0.5">
+                  Required from Main Balance on Profit &rarr; Main swaps
+                </span>
               </div>
               <div className="col-span-2">
                 <label className="text-xs text-zinc-400">Referral Bonus ($)</label>

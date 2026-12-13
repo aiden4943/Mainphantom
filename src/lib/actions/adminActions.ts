@@ -1010,15 +1010,74 @@ export async function adminUpdateUsername(params: {
       throw new Error(`Username @${cleanUsername} is already in use by another account.`);
     }
 
-    const updatePayload: Record<string, unknown> = {
-      username: cleanUsername,
-      updatedAt: serverTimestamp(),
-    };
-    if (!target.displayName || String(target.displayName).toLowerCase() === previousUsername.toLowerCase()) {
-      updatePayload.displayName = cleanUsername;
-    }
+    const nextDisplayName =
+      !target.displayName || String(target.displayName).toLowerCase() === previousUsername.toLowerCase()
+        ? cleanUsername
+        : String(target.displayName).trim().slice(0, 64);
 
-    await updateDoc(targetRef, updatePayload);
+    const allowedKeys = new Set([
+      'uid', 'username', 'displayName', 'avatar', 'bio', 'role',
+      'kycStatus', 'frozen', 'banned', 'referralCode', 'referredBy',
+      'watchlist', 'following', 'stats', 'preferences', 'createdAt', 'updatedAt',
+    ]);
+    const hasExtraKeys = Object.keys(target).some((k) => !allowedKeys.has(k));
+    const missingRequired =
+      typeof target.uid !== 'string' ||
+      !['user', 'community_admin', 'admin', 'owner'].includes(String(target.role || '')) ||
+      !['none', 'pending', 'approved', 'rejected'].includes(String(target.kycStatus || '')) ||
+      typeof target.frozen !== 'boolean' ||
+      typeof target.banned !== 'boolean' ||
+      !target.createdAt;
+
+    if (hasExtraKeys || missingRequired) {
+      const validRole = ['user', 'community_admin', 'admin', 'owner'].includes(String(target.role || ''))
+        ? String(target.role)
+        : 'user';
+      const validKyc = ['none', 'pending', 'approved', 'rejected'].includes(String(target.kycStatus || ''))
+        ? String(target.kycStatus)
+        : 'none';
+      await setDoc(targetRef, {
+        uid: targetUid,
+        username: cleanUsername,
+        displayName: nextDisplayName || cleanUsername,
+        avatar: typeof target.avatar === 'string' ? target.avatar.slice(0, 120000) : '',
+        bio: typeof target.bio === 'string' ? target.bio.slice(0, 240) : '',
+        role: validRole,
+        kycStatus: validKyc,
+        frozen: Boolean(target.frozen),
+        banned: Boolean(target.banned),
+        referralCode:
+          typeof target.referralCode === 'string' && target.referralCode.trim()
+            ? target.referralCode.trim().slice(0, 32)
+            : `TX${targetUid.slice(0, 6).toUpperCase()}`,
+        referredBy: typeof target.referredBy === 'string' ? target.referredBy.slice(0, 128) : '',
+        watchlist: Array.isArray(target.watchlist)
+          ? target.watchlist.filter((s: unknown) => typeof s === 'string').slice(0, 50)
+          : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSD'],
+        following: Array.isArray(target.following)
+          ? target.following.filter((s: unknown) => typeof s === 'string').slice(0, 50)
+          : [],
+        stats:
+          target.stats && typeof target.stats === 'object'
+            ? target.stats
+            : { totalTrades: 0, winningTrades: 0, totalProfit: 0, bestTrade: 0 },
+        preferences:
+          target.preferences && typeof target.preferences === 'object'
+            ? target.preferences
+            : { currency: 'USD', notifications: true, theme: 'dark', language: 'en' },
+        createdAt: target.createdAt || serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const updatePayload: Record<string, unknown> = {
+        username: cleanUsername,
+        updatedAt: serverTimestamp(),
+      };
+      if (nextDisplayName !== target.displayName) {
+        updatePayload.displayName = nextDisplayName;
+      }
+      await updateDoc(targetRef, updatePayload);
+    }
 
     // Best-effort sync of username across community member roster docs for this user
     try {

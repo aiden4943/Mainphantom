@@ -708,11 +708,11 @@ export async function transferUser(params: {
 export async function moveProfitBalance(params: {
   direction: 'profit_to_main' | 'main_to_profit';
   amount: number;
-}): Promise<{ amount: number; fee: number; netToMain: number; swapFeePct: number }> {
+}): Promise<{ amount: number; fee: number; gasFee: number; netToMain: number; swapFeePct: number }> {
   try {
     const user = requireAuthUser();
     const direction = params.direction === 'main_to_profit' ? 'main_to_profit' : 'profit_to_main';
-    const amount = safeNum(params.amount, 1, 10000000, 'swap amount');
+    const amount = Number(safeNum(params.amount, 1, 10000000, 'swap amount').toFixed(2));
 
     const userRef = doc(db, 'users', user.uid);
     const walletRef = doc(db, 'users', user.uid, 'private', 'wallet');
@@ -721,6 +721,7 @@ export async function moveProfitBalance(params: {
     const notifRef = doc(collection(db, 'notifications'));
 
     let appliedFee = 0;
+    let appliedGasFee = 0;
     let appliedPct = 0;
 
     await runTransaction(db, async (tx) => {
@@ -744,14 +745,23 @@ export async function moveProfitBalance(params: {
         if (profitBal < amount) {
           throw new Error(`Insufficient Trade Profit Balance ($${profitBal.toFixed(2)}).`);
         }
-        appliedPct = settings.swapFeePct;
-        appliedFee = Number(((amount * appliedPct) / 100).toFixed(2));
+        appliedGasFee = Number(Math.max(0, settings.gasFee).toFixed(2));
+        appliedPct = Number(Math.max(0, settings.swapFeePct).toFixed(2));
+        const pctFee = Number(((amount * appliedPct) / 100).toFixed(2));
+        appliedFee = Number((appliedGasFee + pctFee).toFixed(2));
         if (mainBal < appliedFee) {
-          throw new Error('Add funds to your main balance to cover the swap fee');
+          throw new Error(
+            `Add funds to your main balance to cover the $${appliedFee.toFixed(2)} fee (Gas Fee $${appliedGasFee.toFixed(2)}${pctFee > 0 ? ` + ${appliedPct}% Swap Fee $${pctFee.toFixed(2)}` : ''}).`
+          );
+        }
+        const nextMainBal = Number((mainBal + amount - appliedFee).toFixed(2));
+        const nextProfitBal = Number((profitBal - amount).toFixed(2));
+        if (nextMainBal < 0 || nextProfitBal < 0) {
+          throw new Error('Insufficient balance to complete this swap.');
         }
         tx.update(walletRef, {
-          mainBalance: Number((mainBal + amount - appliedFee).toFixed(2)),
-          tradeProfitBalance: Number((profitBal - amount).toFixed(2)),
+          mainBalance: nextMainBal,
+          tradeProfitBalance: nextProfitBal,
           lastOpType: 'profit_swap',
           lastOpRef: txRef.id,
           updatedAt: serverTimestamp(),
@@ -769,6 +779,11 @@ export async function moveProfitBalance(params: {
         });
       }
 
+      const feeSummary =
+        appliedPct > 0
+          ? `Gas $${appliedGasFee.toFixed(2)} + ${appliedPct}% swap fee = $${appliedFee.toFixed(2)}`
+          : `Gas fee $${appliedFee.toFixed(2)}`;
+
       tx.set(txRef, {
         uid: user.uid,
         username: actorUsername,
@@ -779,7 +794,7 @@ export async function moveProfitBalance(params: {
         status: 'completed',
         note:
           direction === 'profit_to_main'
-            ? `Swapped $${amount.toFixed(2)} from Trade Profit to Main Balance (${appliedPct}% fee: $${appliedFee.toFixed(2)} from Main)`
+            ? `Swapped $${amount.toFixed(2)} from Trade Profit to Main Balance (${feeSummary} from Main)`
             : `Moved $${amount.toFixed(2)} from Main Balance to Trade Profit Balance`,
         counterpartyUsername: '',
         createdAt: serverTimestamp(),
@@ -790,7 +805,7 @@ export async function moveProfitBalance(params: {
         title: 'Balance Swap Completed',
         message:
           direction === 'profit_to_main'
-            ? `Swapped $${amount.toFixed(2)} to Main Balance with $${appliedFee.toFixed(2)} (${appliedPct}%) fee deducted from Main Balance.`
+            ? `Swapped $${amount.toFixed(2)} to Main Balance with $${appliedFee.toFixed(2)} total fee (${feeSummary}) deducted from Main Balance.`
             : `Moved $${amount.toFixed(2)} from Main Balance to Trade Profit Balance.`,
         type: 'profit_transfer',
         read: false,
@@ -802,6 +817,7 @@ export async function moveProfitBalance(params: {
     return {
       amount,
       fee: appliedFee,
+      gasFee: appliedGasFee,
       netToMain: direction === 'profit_to_main' ? Number((amount - appliedFee).toFixed(2)) : amount,
       swapFeePct: appliedPct,
     };
