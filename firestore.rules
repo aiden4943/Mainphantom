@@ -740,6 +740,9 @@ service cloud.firestore {
         && incoming().uid == request.auth.uid
         && incoming().status in ['pending', 'under_review']
         && incoming().amount is number && incoming().amount >= 1 && incoming().amount <= 10000000
+        && 'address' in incoming()
+        && incoming().address is string && incoming().address.size() >= 16 && incoming().address.size() <= 140
+        && !('txVerification' in incoming())
         && (!('coin' in incoming()) || incoming().coin in ['BTC', 'SOL'])
         && (!('quotedPriceUsd' in incoming()) || (incoming().quotedPriceUsd is number && incoming().quotedPriceUsd > 0))
         && (!('cryptoAmount' in incoming()) || (incoming().cryptoAmount is number && incoming().cryptoAmount > 0))

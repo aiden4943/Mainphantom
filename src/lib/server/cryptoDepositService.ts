@@ -581,8 +581,9 @@ async function verifyBtcTransactionOnChain(params: {
   txHash: string;
   expectedAddress: string;
   expectedCrypto: number;
+  minBlockTimeMs?: number;
 }): Promise<BlockchainVerificationResult> {
-  const { txHash, expectedAddress, expectedCrypto } = params;
+  const { txHash, expectedAddress, expectedCrypto, minBlockTimeMs } = params;
   const cleanAddr = expectedAddress.trim();
   const cleanTx = normalizeTxHash(txHash);
   const explorerUrl = `https://mempool.space/tx/${cleanTx}`;
@@ -608,7 +609,7 @@ async function verifyBtcTransactionOnChain(params: {
 
   interface BtcTxPayload {
     txid?: string;
-    status?: { confirmed?: boolean; block_height?: number };
+    status?: { confirmed?: boolean; block_height?: number; block_time?: number };
     vout?: Array<{ scriptpubkey_address?: string; value?: number }>;
   }
 
@@ -713,6 +714,32 @@ async function verifyBtcTransactionOnChain(params: {
     };
   }
 
+  const blockTimeSec = Number(txPayload.status?.block_time || 0);
+  if (
+    confirmed &&
+    typeof minBlockTimeMs === 'number' &&
+    Number.isFinite(minBlockTimeMs) &&
+    minBlockTimeMs > 0 &&
+    blockTimeSec > 0 &&
+    blockTimeSec * 1000 < minBlockTimeMs - 30 * 60_000
+  ) {
+    return {
+      verified: false,
+      recommendedStatus: 'rejected',
+      coin: 'BTC',
+      txHash: cleanTx,
+      confirmations,
+      receivedCrypto,
+      expectedCrypto,
+      matchedAddress,
+      amountMatched,
+      provider: usedProvider,
+      explorerUrl,
+      checkedAtMs,
+      note: 'This Bitcoin transaction was confirmed before this deposit request was created and cannot be reused.',
+    };
+  }
+
   if (!amountMatched) {
     return {
       verified: false,
@@ -752,8 +779,9 @@ async function verifySolTransactionOnChain(params: {
   txHash: string;
   expectedAddress: string;
   expectedCrypto: number;
+  minBlockTimeMs?: number;
 }): Promise<BlockchainVerificationResult> {
-  const { txHash, expectedAddress, expectedCrypto } = params;
+  const { txHash, expectedAddress, expectedCrypto, minBlockTimeMs } = params;
   const cleanAddr = expectedAddress.trim();
   const cleanTx = normalizeTxHash(txHash);
   const explorerUrl = `https://solscan.io/tx/${cleanTx}`;
@@ -805,6 +833,7 @@ async function verifySolTransactionOnChain(params: {
     error?: { message?: string };
     result?: {
       slot?: number;
+      blockTime?: number | null;
       meta?: {
         err?: unknown;
         preBalances?: number[];
@@ -909,6 +938,31 @@ async function verifySolTransactionOnChain(params: {
     };
   }
 
+  const blockTimeSec = Number(txResult.blockTime || 0);
+  if (
+    typeof minBlockTimeMs === 'number' &&
+    Number.isFinite(minBlockTimeMs) &&
+    minBlockTimeMs > 0 &&
+    blockTimeSec > 0 &&
+    blockTimeSec * 1000 < minBlockTimeMs - 30 * 60_000
+  ) {
+    return {
+      verified: false,
+      recommendedStatus: 'rejected',
+      coin: 'SOL',
+      txHash: cleanTx,
+      confirmations: 32,
+      receivedCrypto,
+      expectedCrypto,
+      matchedAddress: true,
+      amountMatched,
+      provider: 'Solana Mainnet RPC',
+      explorerUrl,
+      checkedAtMs,
+      note: 'This Solana transaction was finalized before this deposit request was created and cannot be reused.',
+    };
+  }
+
   return {
     verified: true,
     recommendedStatus: 'confirmed',
@@ -931,6 +985,7 @@ export async function verifyBlockchainDeposit(params: {
   txHash: string;
   expectedAddress: string;
   expectedCrypto: number;
+  minBlockTimeMs?: number;
 }): Promise<BlockchainVerificationResult> {
   const coin: SupportedDepositCoin = params.coin === 'SOL' ? 'SOL' : 'BTC';
   if (!params.expectedAddress?.trim()) {

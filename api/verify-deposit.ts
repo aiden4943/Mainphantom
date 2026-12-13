@@ -20,7 +20,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       coin?: string;
       txHash?: string;
       expectedAddress?: string;
+      address?: string;
       expectedCrypto?: number | string;
+      minBlockTimeMs?: number | string;
     };
 
     const coinRaw = String(body.coin || '').trim().toUpperCase();
@@ -35,18 +37,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    const expectedAddress = String(body.expectedAddress || '').trim();
+    const expectedAddress = String(body.expectedAddress || body.address || '').trim();
     const expectedCrypto = Number(body.expectedCrypto);
     if (!expectedAddress || !Number.isFinite(expectedCrypto) || expectedCrypto <= 0) {
       res.status(400).json({ error: 'Valid receiving address and expected crypto amount are required.' });
       return;
     }
 
+    const parsedMinTime = Number(body.minBlockTimeMs);
+    const minBlockTimeMs =
+      Number.isFinite(parsedMinTime) && parsedMinTime > 0 ? parsedMinTime : undefined;
+
     const verification = await verifyBlockchainDeposit({
       coin: coinRaw as SupportedDepositCoin,
       txHash,
       expectedAddress,
       expectedCrypto,
+      minBlockTimeMs,
     });
 
     res.status(200).json({

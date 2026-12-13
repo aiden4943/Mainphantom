@@ -1596,12 +1596,19 @@ export const AdminPage: React.FC = () => {
                         )}
                         <button
                           type="button"
-                          disabled={busyId === dep.id}
+                          disabled={busyId === dep.id || !dep.txHash}
+                          title={!dep.txHash ? 'User must submit a transaction hash before verification & credit' : undefined}
                           onClick={() => void handleReviewDeposit(dep.id, 'confirmed')}
-                          className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold flex items-center gap-1"
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           <Check className="w-3.5 h-3.5" />
-                          <span>Confirm &amp; Credit</span>
+                          <span>
+                            {busyId === dep.id
+                              ? 'Verifying...'
+                              : dep.txHash
+                                ? 'Verify & Credit'
+                                : 'Awaiting TxHash'}
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -1616,12 +1623,14 @@ export const AdminPage: React.FC = () => {
                     )}
                   </div>
 
-                  {dep.txVerification && (
+                  {dep.txVerification ? (
                     <div
                       className={`rounded-xl border px-3 py-2.5 text-xs space-y-1 ${
                         dep.txVerification.verified
                           ? 'bg-[#22C55E]/10 border-[#22C55E]/30 text-[#4ADE80]'
-                          : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                          : dep.txVerification.recommendedStatus === 'rejected'
+                            ? 'bg-red-500/10 border-red-500/30 text-red-200'
+                            : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
                       }`}
                     >
                       <div className="font-semibold flex flex-wrap items-center justify-between gap-2">
@@ -1644,6 +1653,14 @@ export const AdminPage: React.FC = () => {
                         </span>
                       </div>
                     </div>
+                  ) : (
+                    isActionable && (
+                      <div className="rounded-xl border border-[#2C2C3D] bg-[#1C1C26]/70 px-3 py-2 text-[11px] text-zinc-400">
+                        {dep.txHash
+                          ? 'Not yet verified on-chain. Clicking Verify On-Chain or Verify & Credit will confirm funds arrived at the user address before crediting Main Balance.'
+                          : 'Main Balance will not reflect anything until the user sends funds to their assigned address, submits a txHash, and on-chain confirmation succeeds.'}
+                      </div>
+                    )
                   )}
                 </div>
               );

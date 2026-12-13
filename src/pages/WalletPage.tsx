@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Wallet,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
@@ -37,7 +38,14 @@ import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { formatDateTime, formatSignedUsd, formatUsd, toMillis } from '../lib/format';
 import type { TransferReceiptData } from '../lib/receiptExport';
-import type { DepositCryptoCoin, DepositRequest, DepositStatus, TransactionRecord, WithdrawalRequest } from '../types';
+import type {
+  DepositCryptoCoin,
+  DepositRequest,
+  DepositStatus,
+  DepositTxVerification,
+  TransactionRecord,
+  WithdrawalRequest,
+} from '../types';
 
 type WalletTab = 'overview' | 'deposit' | 'withdraw' | 'transfer' | 'receive' | 'profit';
 
@@ -139,6 +147,8 @@ export const WalletPage: React.FC = () => {
   const [copiedCryptoAmt, setCopiedCryptoAmt] = useState<string | null>(null);
   const [txDraftByDeposit, setTxDraftByDeposit] = useState<Record<string, string>>({});
   const [submittingTxFor, setSubmittingTxFor] = useState<string | null>(null);
+  const [checkingTxFor, setCheckingTxFor] = useState<string | null>(null);
+  const [txCheckByDeposit, setTxCheckByDeposit] = useState<Record<string, DepositTxVerification>>({});
 
   // Receive tab copy state
   const [copiedHandle, setCopiedHandle] = useState(false);
@@ -270,6 +280,37 @@ export const WalletPage: React.FC = () => {
         );
       }
 
+      const rawTxHash = depTxHash.trim();
+      let precheck: DepositTxVerification | null = null;
+      if (rawTxHash) {
+        try {
+          const checkResp = await callApi<{ ok?: boolean; verification?: DepositTxVerification }>(
+            'verify-deposit',
+            {
+              coin: quoteResp.quote.coin,
+              txHash: rawTxHash,
+              expectedAddress: activeReceivingAddress,
+              expectedCrypto: quoteResp.quote.cryptoAmount,
+              minBlockTimeMs: Date.now(),
+            },
+            { includeRequestId: false }
+          );
+          if (checkResp.verification) {
+            precheck = checkResp.verification;
+            if (precheck.recommendedStatus === 'rejected') {
+              throw new Error(
+                `Transaction verification failed: ${precheck.note || 'Transfer does not match your assigned deposit address.'}`
+              );
+            }
+          }
+        } catch (checkErr) {
+          if (checkErr instanceof Error && checkErr.message.startsWith('Transaction verification failed:')) {
+            throw checkErr;
+          }
+          // Allow newly broadcast txHashes to proceed under_review if explorer hasn't indexed yet
+        }
+      }
+
       const res = await requestDeposit({
         amount: amt,
         coin: quoteResp.quote.coin,
@@ -280,13 +321,19 @@ export const WalletPage: React.FC = () => {
         priceUpdatedAtMs: quoteResp.quote.priceUpdatedAtMs,
         priceProvider: quoteResp.quote.provider,
         quoteSignature: quoteResp.quote.signature,
-        txHash: depTxHash.trim() || undefined,
+        txHash: rawTxHash || undefined,
         txNote: depNote,
       });
 
+      if (precheck) {
+        setTxCheckByDeposit((prev) => ({ ...prev, [res.depositId]: precheck }));
+      }
+
       showToast(
         res.status === 'under_review'
-          ? `Deposit submitted (${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}) — Under Review.`
+          ? precheck?.verified
+            ? `Deposit submitted (${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}) — verified on-chain, finalizing credit.`
+            : `Deposit submitted (${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}) — awaiting blockchain confirmation before balance updates.`
           : `Quote locked for ${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}. Send funds & submit your tx hash below.`,
         'success'
       );
@@ -300,25 +347,112 @@ export const WalletPage: React.FC = () => {
     }
   };
 
-  const handleAttachTxHash = async (depositId: string) => {
-    const hash = (txDraftByDeposit[depositId] || '').trim();
+  const handleAttachTxHash = async (dep: DepositRequest) => {
+    const hash = (txDraftByDeposit[dep.id] || '').trim();
     if (!hash) {
       showToast('Paste your blockchain transaction hash first.', 'error');
       return;
     }
-    setSubmittingTxFor(depositId);
+    const rawNetwork = typeof dep.network === 'string' ? dep.network : String(dep.network || '');
+    const coin: DepositCryptoCoin =
+      String(dep.coin || '').toUpperCase() === 'SOL' || rawNetwork.toUpperCase().includes('SOL')
+        ? 'SOL'
+        : 'BTC';
+    const expectedAddr = String(dep.address || '').trim();
+    const expectedCrypto = Number(dep.cryptoAmount || 0);
+    const createdMs = toMillis(dep.createdAt);
+
+    setSubmittingTxFor(dep.id);
     try {
-      await submitDepositTxHash({ depositId, txHash: hash });
+      let precheck: DepositTxVerification | null = null;
+      if (expectedAddr && Number.isFinite(expectedCrypto) && expectedCrypto > 0) {
+        try {
+          const checkResp = await callApi<{ ok?: boolean; verification?: DepositTxVerification }>(
+            'verify-deposit',
+            {
+              coin,
+              txHash: hash,
+              expectedAddress: expectedAddr,
+              expectedCrypto,
+              ...(createdMs > 0 ? { minBlockTimeMs: createdMs } : {}),
+            },
+            { includeRequestId: false }
+          );
+          if (checkResp.verification) {
+            precheck = checkResp.verification;
+            if (precheck.recommendedStatus === 'rejected') {
+              throw new Error(
+                `Transaction verification failed: ${precheck.note || 'Transfer does not match this deposit.'}`
+              );
+            }
+          }
+        } catch (checkErr) {
+          if (checkErr instanceof Error && checkErr.message.startsWith('Transaction verification failed:')) {
+            throw checkErr;
+          }
+        }
+      }
+
+      await submitDepositTxHash({ depositId: dep.id, txHash: hash });
+      if (precheck) {
+        setTxCheckByDeposit((prev) => ({ ...prev, [dep.id]: precheck }));
+      }
       setTxDraftByDeposit((prev) => {
         const copy = { ...prev };
-        delete copy[depositId];
+        delete copy[dep.id];
         return copy;
       });
-      showToast('Transaction hash submitted! Status is now Under Review.', 'success');
+      showToast(
+        precheck?.verified
+          ? 'Transaction verified on-chain! Pending final desk confirmation to credit your Main Balance.'
+          : 'Transaction hash submitted! Your balance will update once blockchain confirmation completes.',
+        'success'
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to submit transaction hash.', 'error');
     } finally {
       setSubmittingTxFor(null);
+    }
+  };
+
+  const handleCheckDepositOnChain = async (dep: DepositRequest) => {
+    const txHash = String(dep.txHash || '').trim();
+    const expectedAddress = String(dep.address || '').trim();
+    const expectedCrypto = Number(dep.cryptoAmount || 0);
+    const rawNetwork = typeof dep.network === 'string' ? dep.network : String(dep.network || '');
+    const coin: DepositCryptoCoin =
+      String(dep.coin || '').toUpperCase() === 'SOL' || rawNetwork.toUpperCase().includes('SOL')
+        ? 'SOL'
+        : 'BTC';
+    if (!txHash || !expectedAddress || !Number.isFinite(expectedCrypto) || expectedCrypto <= 0) {
+      showToast('This deposit does not have complete on-chain quote details yet.', 'error');
+      return;
+    }
+    const createdMs = toMillis(dep.createdAt);
+    setCheckingTxFor(dep.id);
+    try {
+      const resp = await callApi<{ ok?: boolean; verification?: DepositTxVerification }>(
+        'verify-deposit',
+        {
+          coin,
+          txHash,
+          expectedAddress,
+          expectedCrypto,
+          ...(createdMs > 0 ? { minBlockTimeMs: createdMs } : {}),
+        },
+        { includeRequestId: false, retries: 1 }
+      );
+      if (resp.verification) {
+        setTxCheckByDeposit((prev) => ({ ...prev, [dep.id]: resp.verification! }));
+        showToast(
+          resp.verification.note,
+          resp.verification.verified ? 'success' : 'info'
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to check blockchain status.', 'error');
+    } finally {
+      setCheckingTxFor(null);
     }
   };
 
@@ -932,11 +1066,11 @@ export const WalletPage: React.FC = () => {
                         />
                         <button
                           type="button"
-                          onClick={() => void handleAttachTxHash(dep.id)}
+                          onClick={() => void handleAttachTxHash(dep)}
                           disabled={submittingTxFor === dep.id}
                           className="min-h-[42px] px-4 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold shrink-0 disabled:opacity-60"
                         >
-                          {submittingTxFor === dep.id ? 'Submitting...' : 'Submit TxHash'}
+                          {submittingTxFor === dep.id ? 'Checking & Submitting...' : 'Submit TxHash'}
                         </button>
                       </div>
                     </div>
@@ -965,8 +1099,14 @@ export const WalletPage: React.FC = () => {
                   const quotedRateNum = Number(dep.quotedPriceUsd);
                   const txHashStr = typeof dep.txHash === 'string' ? dep.txHash.trim() : '';
                   const adminNoteStr = typeof dep.adminNote === 'string' ? dep.adminNote : '';
+                  const verification = txCheckByDeposit[dep.id] || dep.txVerification || null;
+                  const canCheckOnChain =
+                    (dep.status === 'pending' || dep.status === 'under_review') &&
+                    Boolean(txHashStr) &&
+                    Boolean(dep.address) &&
+                    Number(dep.cryptoAmount || 0) > 0;
                   return (
-                    <div key={dep.id} className="py-3.5 space-y-1.5">
+                    <div key={dep.id} className="py-3.5 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="text-sm font-bold text-white font-mono-tabular">
                           {formatUsd(dep.usdAmount ?? dep.amount)}
@@ -974,9 +1114,22 @@ export const WalletPage: React.FC = () => {
                             ? ` · ${cryptoAmtNum} ${coin}`
                             : ''}
                         </div>
-                        <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${st.cls}`}>
-                          {st.label}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {canCheckOnChain && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCheckDepositOnChain(dep)}
+                              disabled={checkingTxFor === dep.id}
+                              className="min-h-[28px] px-2.5 rounded-lg bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-[11px] font-semibold text-[#AB9FF2] flex items-center gap-1 disabled:opacity-60"
+                            >
+                              <ShieldCheck className="w-3 h-3" />
+                              <span>{checkingTxFor === dep.id ? 'Checking...' : 'Check On-Chain'}</span>
+                            </button>
+                          )}
+                          <span className={`text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${st.cls}`}>
+                            {st.label}
+                          </span>
+                        </div>
                       </div>
                       <div className="text-xs text-zinc-400 flex flex-wrap gap-x-4 gap-y-1">
                         <span>{networkLabel}</span>
@@ -999,6 +1152,19 @@ export const WalletPage: React.FC = () => {
                             <span>Explorer</span>
                             <ExternalLink className="w-3 h-3" />
                           </a>
+                        </div>
+                      )}
+                      {verification && dep.status !== 'confirmed' && dep.status !== 'approved' && (
+                        <div
+                          className={`rounded-xl border px-3 py-2 text-[11px] ${
+                            verification.verified
+                              ? 'bg-[#22C55E]/10 border-[#22C55E]/30 text-[#4ADE80]'
+                              : verification.recommendedStatus === 'rejected'
+                                ? 'bg-[#EF4444]/10 border-[#EF4444]/30 text-[#F87171]'
+                                : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                          }`}
+                        >
+                          {verification.note} ({verification.confirmations} confs)
                         </div>
                       )}
                       {adminNoteStr && <div className="text-xs text-zinc-300">Desk Note: {adminNoteStr}</div>}

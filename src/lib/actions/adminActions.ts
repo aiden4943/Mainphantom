@@ -63,54 +63,79 @@ async function verifySiteAdminAccess(
   };
 }
 
+function resolveDepositTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw;
+  }
+  if (raw && typeof raw === 'object') {
+    const withToMillis = raw as { toMillis?: () => number; seconds?: number };
+    if (typeof withToMillis.toMillis === 'function') {
+      const ms = withToMillis.toMillis();
+      return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+    }
+    if (typeof withToMillis.seconds === 'number' && Number.isFinite(withToMillis.seconds)) {
+      return withToMillis.seconds * 1000;
+    }
+  }
+  return undefined;
+}
+
+async function runOnChainDepositVerification(
+  depRef: ReturnType<typeof doc>,
+  dep: Record<string, unknown>
+): Promise<DepositTxVerification> {
+  const coin: DepositCryptoCoin =
+    String(dep.coin || (String(dep.network || '').toUpperCase().includes('SOL') ? 'SOL' : 'BTC')).toUpperCase() === 'SOL'
+      ? 'SOL'
+      : 'BTC';
+  const txHash = String(dep.txHash || '').trim();
+  const address = String(dep.address || '').trim();
+  const expectedCrypto = Number(dep.cryptoAmount || 0);
+  const minBlockTimeMs = resolveDepositTimestampMs(dep.createdAt);
+
+  if (!txHash) {
+    throw new Error('No transaction hash has been submitted by the user yet.');
+  }
+  if (!address) {
+    throw new Error('Receiving wallet address is missing on this deposit record.');
+  }
+  if (!Number.isFinite(expectedCrypto) || expectedCrypto <= 0) {
+    throw new Error('This deposit has no quoted crypto amount to verify on-chain.');
+  }
+
+  const resp = await callApi<{ ok?: boolean; verification?: DepositTxVerification }>(
+    'verify-deposit',
+    {
+      coin,
+      txHash,
+      expectedAddress: address,
+      expectedCrypto,
+      ...(minBlockTimeMs ? { minBlockTimeMs } : {}),
+    },
+    { retries: 1 }
+  );
+
+  if (!resp.verification) {
+    throw new Error('Blockchain verification did not return a result.');
+  }
+
+  await updateDoc(depRef, {
+    txVerification: resp.verification,
+    updatedAt: serverTimestamp(),
+  });
+
+  return resp.verification;
+}
+
 export async function verifyDepositOnChain(depositIdRaw: string): Promise<DepositTxVerification> {
   try {
-    requireAuthUser();
+    const user = requireAuthUser();
+    await verifySiteAdminAccess(user.uid, user.email);
     const depositId = sanitizeId(depositIdRaw, 'deposit');
     const depRef = doc(db, 'deposits', depositId);
     const depSnap = await getDoc(depRef);
     if (!depSnap.exists()) throw new Error('Deposit request not found.');
-    const dep = depSnap.data();
-
-    const coin: DepositCryptoCoin =
-      String(dep.coin || (String(dep.network || '').toUpperCase().includes('SOL') ? 'SOL' : 'BTC')).toUpperCase() === 'SOL'
-        ? 'SOL'
-        : 'BTC';
-    const txHash = String(dep.txHash || '').trim();
-    const address = String(dep.address || '').trim();
-    const expectedCrypto = Number(dep.cryptoAmount || 0);
-
-    if (!txHash) {
-      throw new Error('No transaction hash has been submitted by the user yet.');
-    }
-    if (!address) {
-      throw new Error('Receiving wallet address is missing on this deposit record.');
-    }
-    if (!Number.isFinite(expectedCrypto) || expectedCrypto <= 0) {
-      throw new Error('This legacy deposit has no quoted crypto amount to verify on-chain.');
-    }
-
-    const resp = await callApi<{ ok?: boolean; verification?: DepositTxVerification }>(
-      'verify-deposit',
-      {
-        coin,
-        txHash,
-        address,
-        expectedCrypto,
-      },
-      { retries: 1 }
-    );
-
-    if (!resp.verification) {
-      throw new Error('Blockchain verification did not return a result.');
-    }
-
-    await updateDoc(depRef, {
-      txVerification: resp.verification,
-      updatedAt: serverTimestamp(),
-    });
-
-    return resp.verification;
+    return await runOnChainDepositVerification(depRef, depSnap.data() as Record<string, unknown>);
   } catch (err) {
     throw asActionError(err);
   }
@@ -123,6 +148,7 @@ export async function reviewDeposit(params: {
 }): Promise<{ decision: 'under_review' | 'confirmed' | 'rejected' }> {
   try {
     const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
     const depositId = sanitizeId(params.depositId, 'deposit');
     const decision: 'under_review' | 'confirmed' | 'rejected' =
       params.decision === 'confirmed' || params.decision === 'approved'
@@ -131,8 +157,38 @@ export async function reviewDeposit(params: {
           ? 'under_review'
           : 'rejected';
     const adminNote = sanitizeText(params.adminNote, 240, '');
-    const adminUsername = await getAdminUsername(user.uid);
     const depRef = doc(db, 'deposits', depositId);
+
+    let verifiedProof: DepositTxVerification | null = null;
+    let verifiedTxHash = '';
+
+    if (decision === 'confirmed') {
+      const preSnap = await getDoc(depRef);
+      if (!preSnap.exists()) throw new Error('Deposit request not found.');
+      const preDep = preSnap.data() as Record<string, unknown>;
+      if (preDep.status !== 'pending' && preDep.status !== 'under_review') {
+        throw new Error(`Deposit was already ${String(preDep.status)}.`);
+      }
+
+      verifiedTxHash = String(preDep.txHash || '').trim();
+      if (!verifiedTxHash) {
+        throw new Error(
+          'Cannot credit deposit: user has not submitted a blockchain transaction hash yet.'
+        );
+      }
+
+      verifiedProof = await runOnChainDepositVerification(depRef, preDep);
+      if (
+        !verifiedProof.verified ||
+        !verifiedProof.matchedAddress ||
+        !verifiedProof.amountMatched ||
+        verifiedProof.confirmations < 1
+      ) {
+        throw new Error(
+          `Cannot confirm & credit yet: ${verifiedProof.note || 'On-chain transfer is not confirmed yet.'}`
+        );
+      }
+    }
 
     let targetUid = '';
     let targetUsername = '';
@@ -155,25 +211,30 @@ export async function reviewDeposit(params: {
 
       let nextClaimId = String(dep.txClaimId || '');
       const cleanTxHash = String(dep.txHash || '').trim();
-      if (decision === 'confirmed' && cleanTxHash && !nextClaimId) {
-        const coin: DepositCryptoCoin =
-          String(dep.coin || (String(dep.network || '').toUpperCase().includes('SOL') ? 'SOL' : 'BTC')).toUpperCase() === 'SOL'
-            ? 'SOL'
-            : 'BTC';
-        nextClaimId = buildTxClaimId(coin, cleanTxHash);
-        const claimRef = doc(db, 'deposit_tx_claims', nextClaimId);
-        const claimSnap = await tx.get(claimRef);
-        if (claimSnap.exists()) {
-          throw new Error('Duplicate transaction hash detected — this txHash was already credited.');
+      if (decision === 'confirmed') {
+        if (!cleanTxHash || cleanTxHash !== verifiedTxHash || !verifiedProof?.verified) {
+          throw new Error('Deposit transaction changed during verification. Please retry verification.');
         }
-        tx.set(claimRef, {
-          claimId: nextClaimId,
-          depositId,
-          uid: targetUid,
-          coin,
-          txHash: cleanTxHash,
-          createdAt: serverTimestamp(),
-        });
+        if (!nextClaimId) {
+          const coin: DepositCryptoCoin =
+            String(dep.coin || (String(dep.network || '').toUpperCase().includes('SOL') ? 'SOL' : 'BTC')).toUpperCase() === 'SOL'
+              ? 'SOL'
+              : 'BTC';
+          nextClaimId = buildTxClaimId(coin, cleanTxHash);
+          const claimRef = doc(db, 'deposit_tx_claims', nextClaimId);
+          const claimSnap = await tx.get(claimRef);
+          if (claimSnap.exists()) {
+            throw new Error('Duplicate transaction hash detected — this txHash was already credited.');
+          }
+          tx.set(claimRef, {
+            claimId: nextClaimId,
+            depositId,
+            uid: targetUid,
+            coin,
+            txHash: cleanTxHash,
+            createdAt: serverTimestamp(),
+          });
+        }
       }
 
       if (decision === 'under_review') {
@@ -189,6 +250,7 @@ export async function reviewDeposit(params: {
       tx.update(depRef, {
         status: decision,
         ...(nextClaimId ? { txClaimId: nextClaimId } : {}),
+        ...(decision === 'confirmed' && verifiedProof ? { txVerification: verifiedProof } : {}),
         adminNote,
         reviewedBy: user.uid,
         updatedAt: serverTimestamp(),
