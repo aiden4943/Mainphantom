@@ -20,6 +20,48 @@ export interface LiveCryptoPricesState {
 
 const STALE_THRESHOLD_MS = 120_000;
 
+async function fetchClientFallbackBtcPrice(): Promise<{
+  btcUsd: number;
+  btcUpdatedAtMs: number;
+  provider: string;
+}> {
+  try {
+    const cbResp = await fetch('https://api.coinbase.com/v2/prices/BTC-USD/spot', {
+      signal: AbortSignal.timeout(4500),
+    });
+    if (cbResp.ok) {
+      const cbJson = (await cbResp.json()) as { data?: { amount?: unknown } };
+      const val = Number(cbJson?.data?.amount);
+      if (Number.isFinite(val) && val > 0) {
+        return { btcUsd: val, btcUpdatedAtMs: Date.now(), provider: 'Coinbase Spot' };
+      }
+    }
+  } catch {
+    // try CoinGecko fallback below
+  }
+
+  const cgResp = await fetch(
+    'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd&include_last_updated_at=true',
+    { signal: AbortSignal.timeout(5000) }
+  );
+  if (cgResp.ok) {
+    const cgJson = (await cgResp.json()) as {
+      bitcoin?: { usd?: unknown; last_updated_at?: unknown };
+    };
+    const val = Number(cgJson?.bitcoin?.usd);
+    if (Number.isFinite(val) && val > 0) {
+      const updatedSec = Number(cgJson?.bitcoin?.last_updated_at || 0);
+      return {
+        btcUsd: val,
+        btcUpdatedAtMs: updatedSec > 0 ? updatedSec * 1000 : Date.now(),
+        provider: 'CoinGecko',
+      };
+    }
+  }
+
+  throw new Error('Live BTC market prices are temporarily unavailable.');
+}
+
 export function useLiveCryptoPrices(
   refreshSeconds = 30,
   preferredCoin?: 'BTC' | 'SOL',
@@ -111,6 +153,22 @@ export function useLiveCryptoPrices(
         setError(null);
         setNowTick(Date.now());
       } catch (err) {
+        if (preferredCoin !== 'SOL') {
+          try {
+            const fallback = await fetchClientFallbackBtcPrice();
+            if (!mountedRef.current) return;
+            const now = Date.now();
+            setBtcUsd(fallback.btcUsd);
+            setBtcUpdatedAtMs(fallback.btcUpdatedAtMs);
+            setFetchedAtMs(now);
+            setProvider(fallback.provider);
+            setError(null);
+            setNowTick(now);
+            return;
+          } catch {
+            // fall through to setError
+          }
+        }
         if (!mountedRef.current) return;
         setError(
           err instanceof Error ? err.message : 'Unable to fetch live cryptocurrency prices.'

@@ -714,7 +714,8 @@ export const AdminPage: React.FC = () => {
 
   const handleReviewDeposit = async (
     depositId: string,
-    decision: 'under_review' | 'confirmed' | 'rejected'
+    decision: 'under_review' | 'confirmed' | 'rejected',
+    options?: { allowManualOverride?: boolean }
   ) => {
     setBusyId(depositId);
     try {
@@ -722,10 +723,11 @@ export const AdminPage: React.FC = () => {
         depositId,
         decision,
         adminNote: reviewNotes[depositId] || '',
+        allowManualOverride: options?.allowManualOverride,
       });
       const label =
         decision === 'confirmed'
-          ? 'confirmed & credited'
+          ? 'confirmed & accepted'
           : decision === 'under_review'
             ? 'marked Under Review'
             : 'rejected';
@@ -1630,7 +1632,7 @@ export const AdminPage: React.FC = () => {
                         </div>
                       ) : (
                         <div className="text-[11px] text-amber-300/90">
-                          Awaiting user blockchain transaction hash submission.
+                          No TxHash attached — confirm payment arrived in the user&apos;s assigned address before clicking Confirm &amp; Accept.
                         </div>
                       )}
 
@@ -1673,20 +1675,37 @@ export const AdminPage: React.FC = () => {
                         )}
                         <button
                           type="button"
-                          disabled={busyId === dep.id || !dep.txHash}
-                          title={!dep.txHash ? 'User must submit a transaction hash before verification & credit' : undefined}
+                          disabled={busyId === dep.id}
                           onClick={() => void handleReviewDeposit(dep.id, 'confirmed')}
-                          className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] text-[#0B0B0F] text-xs font-bold flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
+                          className="min-h-[38px] px-3.5 rounded-xl bg-[#22C55E] hover:bg-[#16A34A] text-[#0B0B0F] text-xs font-bold flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <Check className="w-3.5 h-3.5" />
                           <span>
                             {busyId === dep.id
-                              ? 'Verifying...'
-                              : dep.txHash
-                                ? 'Verify & Credit'
-                                : 'Awaiting TxHash'}
+                              ? 'Confirming...'
+                              : dep.txHash && !dep.txVerification?.verified
+                                ? 'Verify & Accept'
+                                : 'Confirm & Accept'}
                           </span>
                         </button>
+                        {dep.txHash &&
+                          !dep.txVerification?.verified &&
+                          dep.txVerification?.recommendedStatus !== 'rejected' && (
+                            <button
+                              type="button"
+                              disabled={busyId === dep.id}
+                              onClick={() =>
+                                void handleReviewDeposit(dep.id, 'confirmed', {
+                                  allowManualOverride: true,
+                                })
+                              }
+                              title="Accept after verifying funds in your receiving wallet directly"
+                              className="min-h-[38px] px-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-300 text-xs font-bold flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Confirm Manually</span>
+                            </button>
+                          )}
                         <button
                           type="button"
                           disabled={busyId === dep.id}

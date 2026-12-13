@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 
 const CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -59,23 +60,35 @@ export interface BlockchainVerificationResult {
 }
 
 function getFirebaseAppletConfig(): { projectId: string; databaseId: string } {
+  const candidatePaths = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+  ];
   try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
-        projectId?: string;
-        firestoreDatabaseId?: string;
-      };
-      if (parsed.projectId) {
-        return {
-          projectId: parsed.projectId,
-          databaseId: parsed.firestoreDatabaseId || '(default)',
-        };
-      }
-    }
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    candidatePaths.push(path.resolve(thisDir, '../../firebase-applet-config.json'));
   } catch {
     // ignore
   }
+
+  for (const cfgPath of candidatePaths) {
+    try {
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+          projectId?: string;
+          firestoreDatabaseId?: string;
+        };
+        if (parsed.projectId) {
+          return {
+            projectId: parsed.projectId,
+            databaseId: parsed.firestoreDatabaseId || '(default)',
+          };
+        }
+      }
+    } catch {
+      // ignore and try next candidate
+    }
+  }
+
   return {
     projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '',
     databaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || '(default)',

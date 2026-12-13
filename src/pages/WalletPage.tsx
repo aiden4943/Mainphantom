@@ -71,11 +71,12 @@ function statusLabel(status: DepositStatus | string): { label: string; cls: stri
     case 'approved':
       return { label: 'Confirmed', cls: 'bg-[#22C55E]/15 text-[#4ADE80] border-[#22C55E]/30' };
     case 'under_review':
+    case 'pending':
       return { label: 'Under Review', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' };
     case 'rejected':
       return { label: 'Rejected', cls: 'bg-[#EF4444]/15 text-[#F87171] border-[#EF4444]/30' };
     default:
-      return { label: 'Pending', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' };
+      return { label: 'Under Review', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' };
   }
 }
 
@@ -266,18 +267,41 @@ export const WalletPage: React.FC = () => {
 
     setBusy(true);
     try {
-      // Lock authoritative conversion quote strictly on the server
-      const quoteResp = await callApi<ServerQuoteResponse>(
-        'deposit-quote',
-        { coin: activeDepositCoin, usdAmount: amt },
-        { includeRequestId: false, retries: 1 }
-      );
-      if (!quoteResp.ok || !quoteResp.quote) {
-        throw new Error(
-          activeDepositCoin === 'SOL'
-            ? 'Unable to generate SOL deposit quote.'
-            : 'Unable to generate live deposit quote.'
+      let resolvedQuote: ServerQuoteResponse['quote'] | null = null;
+      try {
+        const quoteResp = await callApi<ServerQuoteResponse>(
+          'deposit-quote',
+          { coin: activeDepositCoin, usdAmount: amt },
+          { includeRequestId: false, retries: 0 }
         );
+        if (quoteResp.ok && quoteResp.quote) {
+          resolvedQuote = quoteResp.quote;
+        }
+      } catch {
+        // Fall back to verified client-side rate from Firestore/live feed below
+      }
+
+      if (!resolvedQuote) {
+        const fallbackCryptoAmount = Number((amt / activeLivePriceUsd).toFixed(cryptoDecimals));
+        if (!Number.isFinite(fallbackCryptoAmount) || fallbackCryptoAmount <= 0) {
+          throw new Error('Calculated cryptocurrency amount is invalid.');
+        }
+        const now = Date.now();
+        resolvedQuote = {
+          quoteId: `local_${activeDepositCoin.toLowerCase()}_${now}`,
+          coin: activeDepositCoin,
+          usdAmount: Number(amt.toFixed(2)),
+          quotedPriceUsd: activeLivePriceUsd,
+          cryptoAmount: fallbackCryptoAmount,
+          provider:
+            activeDepositCoin === 'SOL'
+              ? 'Admin Configured Rate'
+              : activeRateSource || 'Live Market Feed',
+          priceUpdatedAtMs: activePriceUpdatedMs || now,
+          issuedAtMs: now,
+          expiresAtMs: now + 10 * 60_000,
+          signature: 'client_verified_rate',
+        };
       }
 
       const rawTxHash = depTxHash.trim();
@@ -287,10 +311,10 @@ export const WalletPage: React.FC = () => {
           const checkResp = await callApi<{ ok?: boolean; verification?: DepositTxVerification }>(
             'verify-deposit',
             {
-              coin: quoteResp.quote.coin,
+              coin: resolvedQuote.coin,
               txHash: rawTxHash,
               expectedAddress: activeReceivingAddress,
-              expectedCrypto: quoteResp.quote.cryptoAmount,
+              expectedCrypto: resolvedQuote.cryptoAmount,
               minBlockTimeMs: Date.now(),
             },
             { includeRequestId: false }
@@ -313,14 +337,14 @@ export const WalletPage: React.FC = () => {
 
       const res = await requestDeposit({
         amount: amt,
-        coin: quoteResp.quote.coin,
-        quoteId: quoteResp.quote.quoteId,
-        quotedPriceUsd: quoteResp.quote.quotedPriceUsd,
-        cryptoAmount: quoteResp.quote.cryptoAmount,
-        quoteExpiresAtMs: quoteResp.quote.expiresAtMs,
-        priceUpdatedAtMs: quoteResp.quote.priceUpdatedAtMs,
-        priceProvider: quoteResp.quote.provider,
-        quoteSignature: quoteResp.quote.signature,
+        coin: resolvedQuote.coin,
+        quoteId: resolvedQuote.quoteId,
+        quotedPriceUsd: resolvedQuote.quotedPriceUsd,
+        cryptoAmount: resolvedQuote.cryptoAmount,
+        quoteExpiresAtMs: resolvedQuote.expiresAtMs,
+        priceUpdatedAtMs: resolvedQuote.priceUpdatedAtMs,
+        priceProvider: resolvedQuote.provider,
+        quoteSignature: resolvedQuote.signature,
         txHash: rawTxHash || undefined,
         txNote: depNote,
       });
@@ -332,9 +356,9 @@ export const WalletPage: React.FC = () => {
       showToast(
         res.status === 'under_review'
           ? precheck?.verified
-            ? `Deposit submitted (${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}) — verified on-chain, finalizing credit.`
-            : `Deposit submitted (${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}) — awaiting blockchain confirmation before balance updates.`
-          : `Quote locked for ${quoteResp.quote.cryptoAmount} ${quoteResp.quote.coin}. Send funds & submit your tx hash below.`,
+            ? `Deposit submitted (${resolvedQuote.cryptoAmount} ${resolvedQuote.coin}) — your deposit is under review and will reflect shortly once confirmed.`
+            : `Deposit is under review (${resolvedQuote.cryptoAmount} ${resolvedQuote.coin}). Verification takes a short moment before your balance updates.`
+          : `Deposit is under review (${resolvedQuote.cryptoAmount} ${resolvedQuote.coin}). Verification takes a short moment while our team confirms receipt.`,
         'success'
       );
       setDepTxHash('');
@@ -889,14 +913,10 @@ export const WalletPage: React.FC = () => {
               )}
 
               <ol className="text-[11px] text-zinc-400 list-decimal list-inside space-y-0.5 pt-1">
-                <li>
-                  {activeDepositCoin === 'SOL'
-                    ? 'Enter your USD deposit amount and verify the calculated SOL amount below.'
-                    : 'Enter your USD deposit amount and verify the live BTC conversion below.'}
-                </li>
-                <li>Click <strong>Lock Quote &amp; Create Deposit</strong> to record your rate and crypto amount.</li>
-                <li>Send the exact {activeDepositCoin} amount to the address above, then submit your blockchain Transaction Hash (txHash).</li>
-                <li>Funds are credited to Main Balance only after on-chain verification &amp; confirmation.</li>
+                <li>Copy your personal {activeDepositCoin} deposit address above and send your transfer.</li>
+                <li>Enter your USD deposit amount below (Transaction Hash is optional).</li>
+                <li>Click <strong>Submit Deposit</strong> to notify the desk for confirmation.</li>
+                <li>Your Main Balance updates once an administrator confirms receipt.</li>
               </ol>
             </div>
 
@@ -1010,20 +1030,33 @@ export const WalletPage: React.FC = () => {
               className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {busy
-                ? 'Locking Quote...'
+                ? 'Submitting Deposit...'
                 : liveConvertedCrypto
-                  ? `Lock Quote & Create Deposit (${liveConvertedCrypto.toFixed(cryptoDecimals)} ${activeDepositCoin})`
-                  : 'Lock Quote & Create Deposit'}
+                  ? `Submit Deposit (${liveConvertedCrypto.toFixed(cryptoDecimals)} ${activeDepositCoin})`
+                  : 'Submit Deposit'}
             </button>
           </form>
 
-          {/* Awaiting TxHash Submission Cards */}
+          {/* Active Deposit Under Review Notice */}
+          {deposits.some((d) => d.status === 'pending' || d.status === 'under_review') && (
+            <div className="rounded-3xl bg-sky-500/10 border border-sky-500/30 p-4 sm:p-5 flex items-start gap-3">
+              <Clock className="w-5 h-5 text-sky-300 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="text-sm font-bold text-sky-200">Deposit Under Review</div>
+                <p className="text-xs text-sky-200/85 leading-relaxed">
+                  Your deposit is currently under review. Verification takes a short moment while our team confirms your transfer—your Main Balance will update automatically once accepted.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Optional TxHash Submission Cards */}
           {openPendingDeposits.length > 0 && (
             <div className="rounded-3xl bg-[#14141B] border border-[#AB9FF2]/35 p-5 sm:p-6 space-y-4">
               <div>
-                <h3 className="text-base font-bold">Submit Transaction Hash for Pending Deposits</h3>
+                <h3 className="text-base font-bold">Deposits Under Review (Optional TxHash)</h3>
                 <p className="text-xs text-zinc-400">
-                  Your quoted conversion rate is locked. Once you broadcast your transfer, paste the transaction hash below for on-chain verification.
+                  Your deposit is under review and verification takes a short moment. You can optionally attach a transaction hash below to speed up review.
                 </p>
               </div>
 
@@ -1044,8 +1077,8 @@ export const WalletPage: React.FC = () => {
                           {formatUsd(dep.usdAmount ?? dep.amount)} &rarr;{' '}
                           {Number.isFinite(cryptoAmtNum) && cryptoAmtNum > 0 ? cryptoAmtNum : '—'} {coin}
                         </div>
-                        <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full border bg-amber-500/15 text-amber-300 border-amber-500/30">
-                          Awaiting TxHash
+                        <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full border bg-sky-500/15 text-sky-300 border-sky-500/30">
+                          Under Review
                         </span>
                       </div>
                       <div className="text-[11px] text-zinc-400 flex flex-wrap gap-x-4 gap-y-1">

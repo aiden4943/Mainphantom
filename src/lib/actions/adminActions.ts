@@ -145,6 +145,7 @@ export async function reviewDeposit(params: {
   depositId: string;
   decision: 'under_review' | 'confirmed' | 'approved' | 'rejected';
   adminNote?: string;
+  allowManualOverride?: boolean;
 }): Promise<{ decision: 'under_review' | 'confirmed' | 'rejected' }> {
   try {
     const user = requireAuthUser();
@@ -156,6 +157,7 @@ export async function reviewDeposit(params: {
         : params.decision === 'under_review'
           ? 'under_review'
           : 'rejected';
+    const allowManualOverride = Boolean(params.allowManualOverride);
     const adminNote = sanitizeText(params.adminNote, 240, '');
     const depRef = doc(db, 'deposits', depositId);
 
@@ -171,22 +173,32 @@ export async function reviewDeposit(params: {
       }
 
       verifiedTxHash = String(preDep.txHash || '').trim();
-      if (!verifiedTxHash) {
-        throw new Error(
-          'Cannot credit deposit: user has not submitted a blockchain transaction hash yet.'
-        );
-      }
-
-      verifiedProof = await runOnChainDepositVerification(depRef, preDep);
-      if (
-        !verifiedProof.verified ||
-        !verifiedProof.matchedAddress ||
-        !verifiedProof.amountMatched ||
-        verifiedProof.confirmations < 1
-      ) {
-        throw new Error(
-          `Cannot confirm & credit yet: ${verifiedProof.note || 'On-chain transfer is not confirmed yet.'}`
-        );
+      if (verifiedTxHash) {
+        try {
+          verifiedProof = await runOnChainDepositVerification(depRef, preDep);
+          if (verifiedProof.recommendedStatus === 'rejected') {
+            throw new Error(
+              `Cannot confirm & accept: ${verifiedProof.note || 'Transaction failed on-chain checks.'}`
+            );
+          }
+          if (
+            !allowManualOverride &&
+            (!verifiedProof.verified ||
+              !verifiedProof.matchedAddress ||
+              !verifiedProof.amountMatched ||
+              verifiedProof.confirmations < 1)
+          ) {
+            throw new Error(
+              `Cannot confirm & credit yet: ${verifiedProof.note || 'On-chain transfer is not confirmed yet.'}`
+            );
+          }
+        } catch (verifyErr) {
+          const msg = verifyErr instanceof Error ? verifyErr.message : '';
+          if (msg.startsWith('Cannot confirm & accept:') || !allowManualOverride) {
+            throw verifyErr;
+          }
+          verifiedProof = null;
+        }
       }
     }
 
@@ -208,14 +220,20 @@ export async function reviewDeposit(params: {
 
       const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
       const walletSnap = await tx.get(walletRef);
+      if (decision === 'confirmed' && !walletSnap.exists()) {
+        throw new Error('User wallet not found.');
+      }
 
       let nextClaimId = String(dep.txClaimId || '');
       const cleanTxHash = String(dep.txHash || '').trim();
       if (decision === 'confirmed') {
-        if (!cleanTxHash || cleanTxHash !== verifiedTxHash || !verifiedProof?.verified) {
+        if (cleanTxHash !== verifiedTxHash) {
           throw new Error('Deposit transaction changed during verification. Please retry verification.');
         }
-        if (!nextClaimId) {
+        if (cleanTxHash && !verifiedProof?.verified && !allowManualOverride) {
+          throw new Error('On-chain verification incomplete. Retry verification or confirm manually.');
+        }
+        if (cleanTxHash && !nextClaimId) {
           const coin: DepositCryptoCoin =
             String(dep.coin || (String(dep.network || '').toUpperCase().includes('SOL') ? 'SOL' : 'BTC')).toUpperCase() === 'SOL'
               ? 'SOL'

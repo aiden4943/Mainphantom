@@ -1,5 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { fetchLiveCryptoPrices } from '../src/lib/server/cryptoDepositService';
+import { fetchLiveCryptoPrices } from './_lib/cryptoDepositService.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'POST') {

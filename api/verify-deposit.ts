@@ -3,7 +3,7 @@ import {
   verifyBlockchainDeposit,
   verifyFirebaseIdTokenLight,
   type SupportedDepositCoin,
-} from '../src/lib/server/cryptoDepositService';
+} from './_lib/cryptoDepositService.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (req.method !== 'POST') {
