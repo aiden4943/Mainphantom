@@ -76,8 +76,34 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
     setLoadingWallet(true);
     setWallet(null);
     try {
-      const snap = await getDoc(doc(db, 'users', u.uid, 'private', 'wallet'));
-      setWallet(snap.exists() ? (snap.data() as UserWallet) : null);
+      const [snap, dwSnap] = await Promise.all([
+        getDoc(doc(db, 'users', u.uid, 'private', 'wallet')),
+        getDoc(doc(db, 'settings', `deposit_wallet_${u.uid}`)).catch(() => null),
+      ]);
+      const base = snap.exists() ? (snap.data() as UserWallet) : null;
+      const dw = dwSnap && dwSnap.exists() ? dwSnap.data() : null;
+      if (!base && !dw) {
+        setWallet(null);
+      } else {
+        setWallet({
+          uid: u.uid,
+          email: base?.email || '',
+          mainBalance: base?.mainBalance ?? 0,
+          tradeProfitBalance: base?.tradeProfitBalance ?? 0,
+          bonusClaimed: base?.bonusClaimed ?? false,
+          totalDeposited: base?.totalDeposited ?? 0,
+          totalWithdrawn: base?.totalWithdrawn ?? 0,
+          ...(base || {}),
+          btcDepositAddress:
+            typeof dw?.btcDepositAddress === 'string'
+              ? dw.btcDepositAddress
+              : base?.btcDepositAddress || '',
+          solDepositAddress:
+            typeof dw?.solDepositAddress === 'string'
+              ? dw.solDepositAddress
+              : base?.solDepositAddress || '',
+        });
+      }
     } catch {
       showToast('Could not load user wallet.', 'error');
     } finally {

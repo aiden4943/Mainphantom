@@ -344,16 +344,69 @@ export const AdminPage: React.FC = () => {
     };
   }, [user, isSiteAdmin]);
 
-  // Load private wallets (for email, balance search & deposit address assignment) for all human accounts
+  // Load private wallets + admin-assigned deposit addresses for all human accounts
   useEffect(() => {
     if (!user || !isSiteAdmin) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const settingsSnap = await getDocs(collection(db, 'settings'));
+        if (cancelled) return;
+        const dwMap: Record<string, { btcDepositAddress?: string; solDepositAddress?: string }> = {};
+        settingsSnap.forEach((d) => {
+          if (d.id.startsWith('deposit_wallet_')) {
+            const targetUid = d.id.slice('deposit_wallet_'.length);
+            const data = d.data();
+            dwMap[targetUid] = {
+              btcDepositAddress:
+                typeof data.btcDepositAddress === 'string' ? data.btcDepositAddress : undefined,
+              solDepositAddress:
+                typeof data.solDepositAddress === 'string' ? data.solDepositAddress : undefined,
+            };
+          }
+        });
+        if (Object.keys(dwMap).length > 0) {
+          setWalletsByUid((prev) => {
+            const next = { ...prev };
+            for (const [uid, dw] of Object.entries(dwMap)) {
+              const existing = next[uid];
+              next[uid] = {
+                uid,
+                email: existing?.email || '',
+                mainBalance: existing?.mainBalance ?? 0,
+                tradeProfitBalance: existing?.tradeProfitBalance ?? 0,
+                bonusClaimed: existing?.bonusClaimed ?? false,
+                totalDeposited: existing?.totalDeposited ?? 0,
+                totalWithdrawn: existing?.totalWithdrawn ?? 0,
+                ...(existing || {}),
+                btcDepositAddress:
+                  typeof dw.btcDepositAddress === 'string'
+                    ? dw.btcDepositAddress
+                    : existing?.btcDepositAddress || '',
+                solDepositAddress:
+                  typeof dw.solDepositAddress === 'string'
+                    ? dw.solDepositAddress
+                    : existing?.solDepositAddress || '',
+              };
+            }
+            return next;
+          });
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    })();
+
     const missing = users.filter(
       (u) => !u.uid.startsWith('bot_') && !loadedWalletsRef.current.has(u.uid)
     );
-    if (missing.length === 0) return;
+    if (missing.length === 0) {
+      return () => {
+        cancelled = true;
+      };
+    }
     missing.forEach((u) => loadedWalletsRef.current.add(u.uid));
 
-    let cancelled = false;
     void (async () => {
       for (let i = 0; i < missing.length; i += 50) {
         if (cancelled) return;
@@ -361,8 +414,32 @@ export const AdminPage: React.FC = () => {
         const entries = await Promise.all(
           chunk.map(async (u) => {
             try {
-              const snap = await getDoc(doc(db, 'users', u.uid, 'private', 'wallet'));
-              return [u.uid, snap.exists() ? (snap.data() as UserWallet) : null] as const;
+              const [snap, dwSnap] = await Promise.all([
+                getDoc(doc(db, 'users', u.uid, 'private', 'wallet')),
+                getDoc(doc(db, 'settings', `deposit_wallet_${u.uid}`)).catch(() => null),
+              ]);
+              const base = snap.exists() ? (snap.data() as UserWallet) : null;
+              const dw = dwSnap && dwSnap.exists() ? dwSnap.data() : null;
+              if (!base && !dw) return [u.uid, null] as const;
+              const merged: UserWallet = {
+                uid: u.uid,
+                email: base?.email || '',
+                mainBalance: base?.mainBalance ?? 0,
+                tradeProfitBalance: base?.tradeProfitBalance ?? 0,
+                bonusClaimed: base?.bonusClaimed ?? false,
+                totalDeposited: base?.totalDeposited ?? 0,
+                totalWithdrawn: base?.totalWithdrawn ?? 0,
+                ...(base || {}),
+                btcDepositAddress:
+                  typeof dw?.btcDepositAddress === 'string'
+                    ? dw.btcDepositAddress
+                    : base?.btcDepositAddress || '',
+                solDepositAddress:
+                  typeof dw?.solDepositAddress === 'string'
+                    ? dw.solDepositAddress
+                    : base?.solDepositAddress || '',
+              };
+              return [u.uid, merged] as const;
             } catch {
               return [u.uid, null] as const;
             }

@@ -2068,6 +2068,16 @@ function buildCleanWalletUpdate(
     typeof existingData.mainBalance !== 'number' ||
     typeof existingData.tradeProfitBalance !== 'number' ||
     typeof existingData.bonusClaimed !== 'boolean' ||
+    (existingData.email !== undefined &&
+      (typeof existingData.email !== 'string' || existingData.email.length > 128)) ||
+    (existingData.totalDeposited !== undefined &&
+      (typeof existingData.totalDeposited !== 'number' || existingData.totalDeposited < 0)) ||
+    (existingData.totalWithdrawn !== undefined &&
+      (typeof existingData.totalWithdrawn !== 'number' || existingData.totalWithdrawn < 0)) ||
+    (existingData.btcDepositAddress !== undefined &&
+      (typeof existingData.btcDepositAddress !== 'string' || existingData.btcDepositAddress.length > 128)) ||
+    (existingData.solDepositAddress !== undefined &&
+      (typeof existingData.solDepositAddress !== 'string' || existingData.solDepositAddress.length > 128)) ||
     Object.keys(existingData).some((k) => !ALLOWED_WALLET_KEYS.has(k));
 
   const cleanFull: Record<string, unknown> = {
@@ -2116,6 +2126,11 @@ function buildCleanWalletUpdate(
   return { mode: 'update', payload: updateFields, result: resultWallet };
 }
 
+function isFirestorePermissionError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+  return raw.includes('permission-denied') || raw.includes('missing or insufficient permissions');
+}
+
 export async function adminAssignUserDepositAddress(params: {
   targetUid: string;
   btcDepositAddress?: string;
@@ -2143,40 +2158,72 @@ export async function adminAssignUserDepositAddress(params: {
 
     const userRef = doc(db, 'users', targetUid);
     const walletRef = doc(db, 'users', targetUid, 'private', 'wallet');
-    let targetUsername = 'Trader';
-    let updatedWallet: UserWallet | null = null;
-    let changedCoins: string[] = [];
+    const depositWalletRef = doc(db, 'settings', `deposit_wallet_${targetUid}`);
 
-    await runTransaction(db, async (tx) => {
-      const [uSnap, wSnap] = await Promise.all([tx.get(userRef), tx.get(walletRef)]);
-      if (!uSnap.exists()) {
-        throw new Error('Target user account not found.');
-      }
-      const uData = uSnap.data();
-      targetUsername = String(uData.username || 'Trader');
-      const existingWallet = wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : undefined;
+    const [uSnap, wSnap, dwSnap] = await Promise.all([
+      getDoc(userRef),
+      getDoc(walletRef),
+      getDoc(depositWalletRef),
+    ]);
+    if (!uSnap.exists()) {
+      throw new Error('Target user account not found.');
+    }
 
-      const prevBtc = typeof existingWallet?.btcDepositAddress === 'string' ? existingWallet.btcDepositAddress : '';
-      const prevSol = typeof existingWallet?.solDepositAddress === 'string' ? existingWallet.solDepositAddress : '';
-      if (patch.btcDepositAddress !== undefined && patch.btcDepositAddress !== prevBtc) {
-        changedCoins.push(patch.btcDepositAddress ? 'BTC' : 'BTC (cleared)');
-      }
-      if (patch.solDepositAddress !== undefined && patch.solDepositAddress !== prevSol) {
-        changedCoins.push(patch.solDepositAddress ? 'SOL' : 'SOL (cleared)');
-      }
+    const uData = uSnap.data();
+    const targetUsername = String(uData.username || 'Trader');
+    const existingWallet = wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : undefined;
+    const existingDw = dwSnap.exists() ? (dwSnap.data() as Record<string, unknown>) : undefined;
 
-      const built = buildCleanWalletUpdate(targetUid, existingWallet, patch);
-      if (built.mode === 'set') {
-        tx.set(walletRef, built.payload);
-      } else {
-        tx.update(walletRef, built.payload);
-      }
-      updatedWallet = built.result;
+    const prevBtc =
+      typeof existingDw?.btcDepositAddress === 'string'
+        ? existingDw.btcDepositAddress
+        : typeof existingWallet?.btcDepositAddress === 'string'
+          ? existingWallet.btcDepositAddress
+          : '';
+    const prevSol =
+      typeof existingDw?.solDepositAddress === 'string'
+        ? existingDw.solDepositAddress
+        : typeof existingWallet?.solDepositAddress === 'string'
+          ? existingWallet.solDepositAddress
+          : '';
+
+    const nextBtc = patch.btcDepositAddress !== undefined ? patch.btcDepositAddress : prevBtc;
+    const nextSol = patch.solDepositAddress !== undefined ? patch.solDepositAddress : prevSol;
+
+    const changedCoins: string[] = [];
+    if (patch.btcDepositAddress !== undefined && patch.btcDepositAddress !== prevBtc) {
+      changedCoins.push(patch.btcDepositAddress ? 'BTC' : 'BTC (cleared)');
+    }
+    if (patch.solDepositAddress !== undefined && patch.solDepositAddress !== prevSol) {
+      changedCoins.push(patch.solDepositAddress ? 'SOL' : 'SOL (cleared)');
+    }
+
+    await setDoc(depositWalletRef, {
+      uid: targetUid,
+      btcDepositAddress: nextBtc,
+      solDepositAddress: nextSol,
+      updatedBy: user.uid,
+      updatedAt: serverTimestamp(),
     });
 
-    if (!updatedWallet) {
-      throw new Error('Unable to save deposit addresses.');
+    const built = buildCleanWalletUpdate(targetUid, existingWallet, {
+      btcDepositAddress: nextBtc,
+      solDepositAddress: nextSol,
+    });
+
+    try {
+      if (built.mode === 'set') {
+        await setDoc(walletRef, built.payload);
+      } else {
+        await updateDoc(walletRef, built.payload);
+      }
+    } catch (walletErr) {
+      if (!isFirestorePermissionError(walletErr)) {
+        throw walletErr;
+      }
     }
+
+    const updatedWallet = built.result;
 
     const assignedNoticeCoins = [
       patch.btcDepositAddress ? 'BTC' : null,
@@ -2209,17 +2256,13 @@ export async function adminAssignUserDepositAddress(params: {
 
     return { wallet: updatedWallet, targetUsername };
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err || '');
-    if (
-      rawMsg.toLowerCase().includes('permission-denied') ||
-      rawMsg.toLowerCase().includes('missing or insufficient permissions')
-    ) {
+    if (isFirestorePermissionError(err)) {
       const current = auth.currentUser;
       if (current && !current.emailVerified) {
         throw new Error('Your admin account email must be verified in Firebase Auth to write wallet addresses.');
       }
       throw new Error(
-        'Permission denied by Firestore rules. Please publish the latest firestore.rules in Firebase Console so wallet deposit address fields are allowed.'
+        'Only authorized site administrators with a verified email can assign deposit addresses.'
       );
     }
     throw asActionError(err);
@@ -2299,26 +2342,61 @@ export async function adminBulkAssignDepositAddresses(params: {
     const wallets: Record<string, UserWallet> = {};
     const notifyTargets: Array<{ uid: string; coins: string[] }> = [];
 
-    // Process in small batches using Promise.all on getDoc + writeBatch
     for (let i = 0; i < normalized.length; i += 50) {
       const slice = normalized.slice(i, i + 50);
-      const snaps = await Promise.all(
-        slice.map((entry) => getDoc(doc(db, 'users', entry.targetUid, 'private', 'wallet')))
-      );
-      const batch = writeBatch(db);
+      const [walletSnaps, dwSnaps] = await Promise.all([
+        Promise.all(
+          slice.map((entry) => getDoc(doc(db, 'users', entry.targetUid, 'private', 'wallet')))
+        ),
+        Promise.all(
+          slice.map((entry) => getDoc(doc(db, 'settings', `deposit_wallet_${entry.targetUid}`)))
+        ),
+      ]);
+
+      const dwBatch = writeBatch(db);
+      const walletBatch = writeBatch(db);
+
       for (let idx = 0; idx < slice.length; idx++) {
         const entry = slice[idx];
-        const wSnap = snaps[idx];
+        const wSnap = walletSnaps[idx];
+        const dwSnap = dwSnaps[idx];
         const wRef = doc(db, 'users', entry.targetUid, 'private', 'wallet');
+        const dwRef = doc(db, 'settings', `deposit_wallet_${entry.targetUid}`);
         const existingData = wSnap.exists() ? (wSnap.data() as Record<string, unknown>) : undefined;
+        const existingDw = dwSnap.exists() ? (dwSnap.data() as Record<string, unknown>) : undefined;
+
+        const prevBtc =
+          typeof existingDw?.btcDepositAddress === 'string'
+            ? existingDw.btcDepositAddress
+            : typeof existingData?.btcDepositAddress === 'string'
+              ? existingData.btcDepositAddress
+              : '';
+        const prevSol =
+          typeof existingDw?.solDepositAddress === 'string'
+            ? existingDw.solDepositAddress
+            : typeof existingData?.solDepositAddress === 'string'
+              ? existingData.solDepositAddress
+              : '';
+
+        const nextBtc = entry.btcDepositAddress !== undefined ? entry.btcDepositAddress : prevBtc;
+        const nextSol = entry.solDepositAddress !== undefined ? entry.solDepositAddress : prevSol;
+
+        dwBatch.set(dwRef, {
+          uid: entry.targetUid,
+          btcDepositAddress: nextBtc,
+          solDepositAddress: nextSol,
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+
         const built = buildCleanWalletUpdate(entry.targetUid, existingData, {
-          btcDepositAddress: entry.btcDepositAddress,
-          solDepositAddress: entry.solDepositAddress,
+          btcDepositAddress: nextBtc,
+          solDepositAddress: nextSol,
         });
         if (built.mode === 'set') {
-          batch.set(wRef, built.payload);
+          walletBatch.set(wRef, built.payload);
         } else {
-          batch.update(wRef, built.payload);
+          walletBatch.update(wRef, built.payload);
         }
         wallets[entry.targetUid] = built.result;
 
@@ -2330,7 +2408,15 @@ export async function adminBulkAssignDepositAddresses(params: {
           notifyTargets.push({ uid: entry.targetUid, coins });
         }
       }
-      await batch.commit();
+
+      await dwBatch.commit();
+      try {
+        await walletBatch.commit();
+      } catch (walletErr) {
+        if (!isFirestorePermissionError(walletErr)) {
+          throw walletErr;
+        }
+      }
     }
 
     await Promise.all([
@@ -2362,17 +2448,13 @@ export async function adminBulkAssignDepositAddresses(params: {
 
     return { updatedCount: normalized.length, wallets };
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err || '');
-    if (
-      rawMsg.toLowerCase().includes('permission-denied') ||
-      rawMsg.toLowerCase().includes('missing or insufficient permissions')
-    ) {
+    if (isFirestorePermissionError(err)) {
       const current = auth.currentUser;
       if (current && !current.emailVerified) {
         throw new Error('Your admin account email must be verified in Firebase Auth to write wallet addresses.');
       }
       throw new Error(
-        'Permission denied by Firestore rules. Please publish the latest firestore.rules in Firebase Console so wallet deposit address fields are allowed.'
+        'Only authorized site administrators with a verified email can assign deposit addresses.'
       );
     }
     throw asActionError(err);

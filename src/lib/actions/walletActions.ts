@@ -72,10 +72,12 @@ export async function requestDeposit(params: {
     const userRef = doc(db, 'users', user.uid);
     const walletRef = doc(db, 'users', user.uid, 'private', 'wallet');
     const settingsRef = doc(db, 'settings', 'platform');
-    const [userSnap, walletSnap, settingsSnap] = await Promise.all([
+    const depositWalletRef = doc(db, 'settings', `deposit_wallet_${user.uid}`);
+    const [userSnap, walletSnap, settingsSnap, depositWalletSnap] = await Promise.all([
       getDoc(userRef),
       getDoc(walletRef),
       getDoc(settingsRef),
+      getDoc(depositWalletRef).catch(() => null),
     ]);
     if (!userSnap.exists()) throw new Error('Account profile not initialized yet.');
     const userData = userSnap.data();
@@ -97,10 +99,15 @@ export async function requestDeposit(params: {
     }
 
     const walletData = walletSnap.exists() ? walletSnap.data() : null;
+    const dwData = depositWalletSnap && depositWalletSnap.exists() ? depositWalletSnap.data() : null;
     const receivingAddress = String(
       activeCoin === 'SOL'
-        ? walletData?.solDepositAddress || ''
-        : walletData?.btcDepositAddress || ''
+        ? typeof dwData?.solDepositAddress === 'string'
+          ? dwData.solDepositAddress
+          : walletData?.solDepositAddress || ''
+        : typeof dwData?.btcDepositAddress === 'string'
+          ? dwData.btcDepositAddress
+          : walletData?.btcDepositAddress || ''
     ).trim();
 
     if (!receivingAddress) {

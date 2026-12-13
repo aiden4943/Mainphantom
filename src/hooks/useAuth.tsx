@@ -42,7 +42,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [wallet, setWallet] = useState<UserWallet | null>(null);
+  const [rawWallet, setRawWallet] = useState<UserWallet | null>(null);
+  const [depositWalletOverride, setDepositWalletOverride] = useState<{
+    btcDepositAddress?: string;
+    solDepositAddress?: string;
+  } | null>(null);
   const [profileLoading, setProfileLoading] = useState(true);
   const [walletLoading, setWalletLoading] = useState(true);
   const [settings, setSettings] = useState<PlatformSettings>(DEFAULT_PLATFORM_SETTINGS);
@@ -84,7 +88,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setAuthReady(true);
       if (!fbUser) {
         setProfile(null);
-        setWallet(null);
+        setRawWallet(null);
+        setDepositWalletOverride(null);
         setMemberships({});
         setPersonalNotifs([]);
         setBroadcastNotifs([]);
@@ -123,12 +128,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const unsubWallet = onSnapshot(
       doc(db, 'users', uid, 'private', 'wallet'),
       (snap) => {
-        setWallet(snap.exists() ? (snap.data() as UserWallet) : null);
+        setRawWallet(snap.exists() ? (snap.data() as UserWallet) : null);
         setWalletLoading(false);
       },
       (err) => {
         handleFirestoreError(err, OperationType.GET, `users/${uid}/private/wallet`);
         setWalletLoading(false);
+      }
+    );
+
+    const unsubDepositWallet = onSnapshot(
+      doc(db, 'settings', `deposit_wallet_${uid}`),
+      (snap) => {
+        if (!snap.exists()) {
+          setDepositWalletOverride(null);
+          return;
+        }
+        const data = snap.data();
+        setDepositWalletOverride({
+          btcDepositAddress:
+            typeof data.btcDepositAddress === 'string' ? data.btcDepositAddress : undefined,
+          solDepositAddress:
+            typeof data.solDepositAddress === 'string' ? data.solDepositAddress : undefined,
+        });
+      },
+      () => {
+        // Non-fatal fallback to private/wallet fields
       }
     );
 
@@ -173,12 +198,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       unsubProfile();
       unsubWallet();
+      unsubDepositWallet();
       unsubMemberships();
       unsubSettings();
       unsubPersonalNotifs();
       unsubBroadcastNotifs();
     };
   }, [authReady, user]);
+
+  const wallet = useMemo<UserWallet | null>(() => {
+    if (!rawWallet && !depositWalletOverride) return null;
+    const base: UserWallet = rawWallet || {
+      uid: user?.uid || '',
+      email: (user?.email || '').toLowerCase(),
+      mainBalance: 0,
+      tradeProfitBalance: 0,
+      bonusClaimed: false,
+      totalDeposited: 0,
+      totalWithdrawn: 0,
+    };
+    const btcDepositAddress =
+      typeof depositWalletOverride?.btcDepositAddress === 'string'
+        ? depositWalletOverride.btcDepositAddress
+        : String(base.btcDepositAddress || '');
+    const solDepositAddress =
+      typeof depositWalletOverride?.solDepositAddress === 'string'
+        ? depositWalletOverride.solDepositAddress
+        : String(base.solDepositAddress || '');
+    return {
+      ...base,
+      btcDepositAddress,
+      solDepositAddress,
+    };
+  }, [rawWallet, depositWalletOverride, user?.uid, user?.email]);
 
   const notifications = useMemo(() => {
     const merged = [...personalNotifs, ...broadcastNotifs];

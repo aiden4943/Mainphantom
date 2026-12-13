@@ -648,7 +648,11 @@ service cloud.firestore {
 
     // --- Platform Settings, Coins, Screenshots ---
     match /settings/{docId} {
-      allow get: if isValidId(docId) && isSignedIn();
+      allow get: if isValidId(docId) && isSignedIn() && (
+        !docId.matches('^deposit_wallet_.*') ||
+        docId == ('deposit_wallet_' + request.auth.uid) ||
+        isAdmin()
+      );
       allow list: if isAdmin();
       allow create, update: if isValidId(docId)
         && isAdmin()
@@ -659,7 +663,9 @@ service cloud.firestore {
         && (!('maxLossPct' in incoming()) || (incoming().maxLossPct is number && incoming().maxLossPct >= 1 && incoming().maxLossPct <= 100))
         && (!('solUsdRate' in incoming()) || incoming().solUsdRate == null || (incoming().solUsdRate is number && incoming().solUsdRate > 0 && incoming().solUsdRate <= 10000000))
         && (!('solRateUpdatedAtMs' in incoming()) || incoming().solRateUpdatedAtMs == null || (incoming().solRateUpdatedAtMs is number && incoming().solRateUpdatedAtMs >= 0))
-        && (!('solRateUpdatedBy' in incoming()) || (incoming().solRateUpdatedBy is string && incoming().solRateUpdatedBy.size() <= 64));
+        && (!('solRateUpdatedBy' in incoming()) || (incoming().solRateUpdatedBy is string && incoming().solRateUpdatedBy.size() <= 64))
+        && (!('btcDepositAddress' in incoming()) || (incoming().btcDepositAddress is string && incoming().btcDepositAddress.size() <= 128))
+        && (!('solDepositAddress' in incoming()) || (incoming().solDepositAddress is string && incoming().solDepositAddress.size() <= 128));
       allow delete: if isValidId(docId) && isAdmin();
     }
 
