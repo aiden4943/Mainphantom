@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
+  Bot,
   CandlestickChart,
   Check,
   Clock,
@@ -10,7 +11,9 @@ import {
   FileText,
   Flame,
   ImagePlus,
+  Loader2,
   Lock,
+  Maximize2,
   Pin,
   Plus,
   Radio,
@@ -25,6 +28,7 @@ import {
   Trash2,
   Unlock,
   Users,
+  Video,
   Volume2,
   VolumeX,
   X,
@@ -69,20 +73,22 @@ import {
   reviewCommunityJoinRequest,
   saveCommunityRules,
   saveCommunityScreenshotProfitRange,
+  setCommunityBotSettings,
   syncCommunityBots,
   triggerAiBotReply,
 } from '../lib/actions/communityActions';
 import { requestCommunityJoin } from '../lib/actions/kycSupportActions';
-import { BOT_PERSONAS } from '../lib/botContent';
+import { BOT_CHAT_STYLES, BOT_PERSONAS } from '../lib/botContent';
 import { findCatalogCommunity } from '../lib/communityCatalog';
 import { getCommunityCounts } from '../lib/communityCounts';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { formatClockTime, formatDateTime, formatPrice, formatUsd, toMillis } from '../lib/format';
-import { compressImageFile } from '../lib/imageCompress';
+import { prepareCommunityMedia } from '../lib/mediaUpload';
 import { computeRequiredBalanceUsd } from '../lib/signalScenario';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type {
+  BotChatStyle,
   CommunityMember,
   CommunityMessage,
   CommunityRuleItem,
@@ -147,7 +153,8 @@ export const CommunityRoomPage: React.FC = () => {
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [draft, setDraft] = useState('');
-  const [pendingImage, setPendingImage] = useState<string | null>(null);
+  const [pendingMedia, setPendingMedia] = useState<{ kind: 'image' | 'video'; src: string; name?: string } | null>(null);
+  const [mediaUploading, setMediaUploading] = useState<number | null>(null);
   const [replyTarget, setReplyTarget] = useState<{ id: string; authorUsername: string; text: string } | null>(null);
   const [showMentions, setShowMentions] = useState(false);
 
@@ -195,7 +202,7 @@ export const CommunityRoomPage: React.FC = () => {
   const [msgActionBusy, setMsgActionBusy] = useState(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [unseenCount, setUnseenCount] = useState(0);
-  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [lightboxMedia, setLightboxMedia] = useState<{ kind: 'image' | 'video'; src: string } | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1024 : false
   );
@@ -217,7 +224,7 @@ export const CommunityRoomPage: React.FC = () => {
     Boolean(showMemberActionModal) ||
     Boolean(actionMenuMsg) ||
     Boolean(editingMsg) ||
-    Boolean(lightboxImage);
+    Boolean(lightboxMedia);
 
   useBodyScrollLock(isMobileViewport || anyRoomModalOpen);
 
@@ -280,6 +287,8 @@ export const CommunityRoomPage: React.FC = () => {
     (myMemberDoc?.status === 'approved' && myMemberDoc?.role === 'admin') ||
     (membershipFromUser?.status === 'approved' && membershipFromUser?.role === 'admin');
   const isLocked = Boolean(roomState?.locked);
+  const isBotsEnabled = roomState?.botsEnabled !== false;
+  const activeBotStyle: BotChatStyle = roomState?.botChatStyle || 'casual_friendly';
 
   // Ensure room document exists & trigger single-lease ambient top-up when approved user opens
   useEffect(() => {
@@ -296,7 +305,7 @@ export const CommunityRoomPage: React.FC = () => {
         description: catalogItem?.description || '',
       })
         .then(() => {
-          if (!isLocked) {
+          if (!isLocked && isBotsEnabled) {
             return ambientTopup({ communityId, coin: roomCoin, livePrice: priceStr });
           }
           return undefined;
@@ -304,7 +313,7 @@ export const CommunityRoomPage: React.FC = () => {
         .catch(() => {});
     }
 
-    if (isLocked) return;
+    if (isLocked || !isBotsEnabled) return;
     const ambientTimer = setInterval(() => {
       void ambientTopup({
         communityId,
@@ -313,7 +322,7 @@ export const CommunityRoomPage: React.FC = () => {
       });
     }, 35_000);
     return () => clearInterval(ambientTimer);
-  }, [user, isApproved, isKicked, isLocked, communityId, roomName, roomCoin, roomCategory, roomColor, catalogItem?.description, liveCoinPrice, matchedCoin.decimals]);
+  }, [user, isApproved, isKicked, isLocked, isBotsEnabled, communityId, roomName, roomCoin, roomCategory, roomColor, catalogItem?.description, liveCoinPrice, matchedCoin.decimals]);
 
   // Subscribe to room state, my membership doc, and active members
   useEffect(() => {
@@ -519,7 +528,7 @@ export const CommunityRoomPage: React.FC = () => {
 
   // Real-time typing indicator driven directly by upcoming scheduled messages within the next 4.2 seconds
   const typingUsernames = useMemo(() => {
-    if (isLocked) return [];
+    if (isLocked || !isBotsEnabled) return [];
     const seen = new Set<string>();
     const upcoming = messages
       .filter(
@@ -539,7 +548,7 @@ export const CommunityRoomPage: React.FC = () => {
       if (names.length >= 3) break;
     }
     return names;
-  }, [messages, nowMs, isLocked]);
+  }, [messages, nowMs, isLocked, isBotsEnabled]);
 
   // Auto-scroll to bottom when at bottom
   useEffect(() => {
@@ -587,20 +596,31 @@ export const CommunityRoomPage: React.FC = () => {
     }
   };
 
-  const handlePickImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePickMedia = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || !user) return;
+    setMediaUploading(5);
     try {
-      const compressed = await compressImageFile(file, { maxWidth: 900, maxHeight: 900, maxBytes: 260_000 });
-      setPendingImage(compressed);
+      const prepared = await prepareCommunityMedia({
+        file,
+        communityId,
+        uid: user.uid,
+        onProgress: (pct) => setMediaUploading(pct),
+      });
+      setPendingMedia(prepared);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to attach image.', 'error');
+      showToast(err instanceof Error ? err.message : 'Unable to attach media.', 'error');
     } finally {
+      setMediaUploading(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
-  const sendTextMessage = async (textToSend: string, imageToSend: string | null, retryId?: string) => {
+  const sendTextMessage = async (
+    textToSend: string,
+    mediaToSend: { kind: 'image' | 'video'; src: string; name?: string } | null,
+    retryId?: string
+  ) => {
     if (!user || !profile) return;
     if (isMuted && !isRoomAdmin) {
       showToast('You are currently muted in this community.', 'error');
@@ -612,6 +632,20 @@ export const CommunityRoomPage: React.FC = () => {
     }
 
     const tempId = retryId || `opt_${Date.now()}`;
+    const mediaFields =
+      mediaToSend?.kind === 'video'
+        ? {
+            mediaType: 'video' as const,
+            videoUrl: mediaToSend.src,
+            videoName: mediaToSend.name || 'video.mp4',
+          }
+        : mediaToSend?.kind === 'image'
+          ? {
+              mediaType: 'image' as const,
+              imageData: mediaToSend.src,
+            }
+          : {};
+
     const optMsg: CommunityMessage = {
       id: tempId,
       authorId: user.uid,
@@ -620,7 +654,7 @@ export const CommunityRoomPage: React.FC = () => {
       isAdmin: isRoomAdmin,
       isBot: false,
       text: textToSend,
-      ...(imageToSend ? { imageData: imageToSend } : {}),
+      ...mediaFields,
       replyTo: replyTarget,
       visibleAt: Date.now(),
       cancelled: false,
@@ -640,7 +674,7 @@ export const CommunityRoomPage: React.FC = () => {
         isAdmin: isRoomAdmin,
         isBot: false,
         text: textToSend,
-        ...(imageToSend ? { imageData: imageToSend } : {}),
+        ...mediaFields,
         replyTo: replyTarget,
         visibleAt: Date.now(),
         cancelled: false,
@@ -651,8 +685,8 @@ export const CommunityRoomPage: React.FC = () => {
         void logCommunityAdminMessage(communityId, textToSend);
       }
 
-      // Trigger rate-limited Gemini bot reply when real user speaks in open room
-      if (!isLocked && textToSend.trim().length > 0) {
+      // Trigger rate-limited Gemini bot reply when real user speaks in open room with bots ON
+      if (!isLocked && isBotsEnabled && textToSend.trim().length > 0) {
         void triggerAiBotReply({
           communityId,
           coin: roomCoin,
@@ -675,14 +709,17 @@ export const CommunityRoomPage: React.FC = () => {
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (mediaUploading !== null) return;
     const text = draft.trim().slice(0, 1000);
-    if (!text && !pendingImage) return;
-    const img = pendingImage;
+    if (!text && !pendingMedia) return;
+    const media = pendingMedia;
     setDraft('');
-    setPendingImage(null);
+    setPendingMedia(null);
     setReplyTarget(null);
     setShowMentions(false);
-    await sendTextMessage(text || 'Shared an image', img);
+    const fallbackCaption =
+      media?.kind === 'video' ? 'Shared a video' : media?.kind === 'image' ? 'Shared an image' : '';
+    await sendTextMessage(text || fallbackCaption, media);
   };
 
   const toggleReaction = async (msg: CommunityMessage, key: string, legacyKey: string) => {
@@ -1287,7 +1324,26 @@ export const CommunityRoomPage: React.FC = () => {
 
           <button
             type="button"
-            disabled={isLocked || adminBusy}
+            disabled={adminBusy}
+            onClick={() =>
+              void runAdminAction(
+                () => setCommunityBotSettings({ communityId, botsEnabled: !isBotsEnabled }),
+                isBotsEnabled ? 'Bot chatting switched OFF' : 'Bot chatting switched ON'
+              )
+            }
+            className={`min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+              isBotsEnabled
+                ? 'bg-[#22C55E]/15 border-[#22C55E]/40 text-[#4ADE80]'
+                : 'bg-zinc-800 border-zinc-700 text-zinc-400'
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5" />
+            <span>Bots: {isBotsEnabled ? 'ON' : 'OFF'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isLocked || !isBotsEnabled || adminBusy}
             onClick={() =>
               void runAdminAction(
                 () =>
@@ -1307,7 +1363,7 @@ export const CommunityRoomPage: React.FC = () => {
 
           <button
             type="button"
-            disabled={isLocked || adminBusy}
+            disabled={isLocked || !isBotsEnabled || adminBusy}
             onClick={() =>
               void runAdminAction(
                 () =>
@@ -1330,7 +1386,7 @@ export const CommunityRoomPage: React.FC = () => {
 
           <button
             type="button"
-            disabled={isLocked || adminBusy}
+            disabled={isLocked || !isBotsEnabled || adminBusy}
             onClick={() =>
               void runAdminAction(
                 () =>
@@ -1397,7 +1453,7 @@ export const CommunityRoomPage: React.FC = () => {
 
           <button
             type="button"
-            disabled={isLocked || adminBusy}
+            disabled={isLocked || !isBotsEnabled || adminBusy}
             onClick={() => setShowWelcomeModal(true)}
             className="min-h-[34px] px-3 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-zinc-200 whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
           >
@@ -1406,7 +1462,7 @@ export const CommunityRoomPage: React.FC = () => {
 
           <button
             type="button"
-            disabled={isLocked || adminBusy}
+            disabled={isLocked || !isBotsEnabled || adminBusy}
             onClick={() =>
               void runAdminAction(
                 () =>
@@ -1643,7 +1699,17 @@ export const CommunityRoomPage: React.FC = () => {
                   {msg.failed && (
                     <button
                       type="button"
-                      onClick={() => void sendTextMessage(msg.text, msg.imageData || null, msg.id)}
+                      onClick={() =>
+                        void sendTextMessage(
+                          msg.text,
+                          msg.videoUrl
+                            ? { kind: 'video', src: msg.videoUrl, name: msg.videoName }
+                            : msg.imageData
+                              ? { kind: 'image', src: msg.imageData }
+                              : null,
+                          msg.id
+                        )
+                      }
                       className="text-[11px] text-red-400 underline"
                     >
                       Failed · Retry
@@ -1669,7 +1735,7 @@ export const CommunityRoomPage: React.FC = () => {
                     data-msg-image="true"
                     onClick={() => {
                       if (Date.now() - longPressTriggeredAtRef.current < 450) return;
-                      setLightboxImage(msg.imageData || null);
+                      setLightboxMedia({ kind: 'image', src: msg.imageData || '' });
                     }}
                     className="mt-1.5 block text-left focus:outline-none"
                     aria-label="Inspect screenshot"
@@ -1681,6 +1747,26 @@ export const CommunityRoomPage: React.FC = () => {
                       className="w-full max-w-[235px] sm:max-w-sm max-h-72 rounded-2xl border border-[#23232F] hover:border-[#AB9FF2]/60 object-cover transition-colors"
                     />
                   </button>
+                )}
+
+                {msg.videoUrl && (
+                  <div className="mt-1.5 relative w-full max-w-[260px] sm:max-w-sm rounded-2xl overflow-hidden border border-[#23232F] bg-black">
+                    <video
+                      src={msg.videoUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="w-full max-h-72 object-contain bg-black"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setLightboxMedia({ kind: 'video', src: msg.videoUrl || '' })}
+                      aria-label="Expand video"
+                      className="absolute top-2 right-2 w-8 h-8 rounded-xl bg-black/70 border border-white/15 flex items-center justify-center text-white hover:bg-[#AB9FF2] hover:text-[#0B0B0F] transition-colors"
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 )}
 
                 {msg.signalData && (
@@ -1826,12 +1912,35 @@ export const CommunityRoomPage: React.FC = () => {
               </div>
             )}
 
-            {pendingImage && (
+            {mediaUploading !== null && (
+              <div className="inline-flex items-center gap-2 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 py-1.5 text-xs text-[#AB9FF2]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Preparing media ({mediaUploading}%)...</span>
+              </div>
+            )}
+
+            {pendingMedia && (
               <div className="relative inline-block">
-                <img src={pendingImage} alt="Preview" className="h-20 rounded-xl border border-[#2C2C3D]" />
+                {pendingMedia.kind === 'video' ? (
+                  <div className="relative rounded-xl border border-[#2C2C3D] bg-black overflow-hidden">
+                    <video
+                      src={pendingMedia.src}
+                      controls
+                      muted
+                      playsInline
+                      className="h-24 max-w-[220px] rounded-xl object-cover"
+                    />
+                    <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-semibold text-white inline-flex items-center gap-1">
+                      <Video className="w-3 h-3 text-[#AB9FF2]" />
+                      Video
+                    </span>
+                  </div>
+                ) : (
+                  <img src={pendingMedia.src} alt="Preview" className="h-20 rounded-xl border border-[#2C2C3D]" />
+                )}
                 <button
                   type="button"
-                  onClick={() => setPendingImage(null)}
+                  onClick={() => setPendingMedia(null)}
                   className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-[#0B0B0F] border border-[#2C2C3D] flex items-center justify-center text-white"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -1843,15 +1952,17 @@ export const CommunityRoomPage: React.FC = () => {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp"
-                onChange={(e) => void handlePickImage(e)}
+                accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime"
+                onChange={(e) => void handlePickMedia(e)}
                 className="hidden"
               />
               <button
                 type="button"
-                aria-label="Attach image"
+                disabled={mediaUploading !== null}
+                aria-label="Attach picture or video"
+                title="Attach picture or video"
                 onClick={() => fileInputRef.current?.click()}
-                className="min-h-[44px] min-w-[44px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] flex items-center justify-center text-zinc-300 hover:text-white shrink-0"
+                className="min-h-[44px] min-w-[44px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] flex items-center justify-center text-zinc-300 hover:text-white shrink-0 disabled:opacity-50"
               >
                 <ImagePlus className="w-5 h-5" />
               </button>
@@ -2224,6 +2335,67 @@ export const CommunityRoomPage: React.FC = () => {
                       {isLocked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
                       <span>{isLocked ? 'Open Group' : 'Lock Group'}</span>
                     </button>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-white flex items-center gap-1.5">
+                        <Bot className="w-4 h-4 text-[#AB9FF2]" />
+                        <span>Community Bot Chatting</span>
+                      </div>
+                      <div className="text-xs text-zinc-400">
+                        {isBotsEnabled
+                          ? 'Bots are ON and reply naturally without repeating recent lines.'
+                          : 'Bot chatting is switched OFF for this community.'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={adminBusy}
+                      onClick={() =>
+                        void runAdminAction(
+                          () => setCommunityBotSettings({ communityId, botsEnabled: !isBotsEnabled }),
+                          isBotsEnabled ? 'Bot chatting switched OFF' : 'Bot chatting switched ON'
+                        )
+                      }
+                      className={`min-h-[38px] px-3.5 rounded-xl text-xs font-bold flex items-center gap-1.5 shrink-0 ${
+                        isBotsEnabled
+                          ? 'bg-[#22C55E] text-[#0B0B0F]'
+                          : 'bg-zinc-800 border border-zinc-700 text-zinc-300'
+                      }`}
+                    >
+                      <Bot className="w-3.5 h-3.5" />
+                      <span>{isBotsEnabled ? 'Bots ON' : 'Bots OFF'}</span>
+                    </button>
+                  </div>
+
+                  <div className="pt-2 border-t border-[#2C2C3D] space-y-1.5">
+                    <label className="text-xs font-semibold text-zinc-300 block">
+                      Bot Conversation Style
+                    </label>
+                    <select
+                      value={activeBotStyle}
+                      disabled={adminBusy}
+                      onChange={(e) => {
+                        const style = e.target.value as BotChatStyle;
+                        void runAdminAction(
+                          () => setCommunityBotSettings({ communityId, botChatStyle: style }),
+                          `Bot style set to ${BOT_CHAT_STYLES.find((s) => s.id === style)?.label || style}`
+                        );
+                      }}
+                      className="w-full min-h-[40px] rounded-xl bg-[#14141B] border border-[#2C2C3D] px-3 text-xs text-white focus:outline-none focus:border-[#AB9FF2]"
+                    >
+                      {BOT_CHAT_STYLES.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-zinc-400">
+                      {BOT_CHAT_STYLES.find((s) => s.id === activeBotStyle)?.description}
+                    </p>
                   </div>
                 </div>
 
@@ -3190,7 +3362,12 @@ export const CommunityRoomPage: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-xs text-zinc-400 mt-1 line-clamp-2 break-words">
-                  {actionMenuMsg.text || (actionMenuMsg.imageData ? 'Screenshot attachment' : 'Trade signal')}
+                  {actionMenuMsg.text ||
+                    (actionMenuMsg.videoUrl
+                      ? 'Video attachment'
+                      : actionMenuMsg.imageData
+                        ? 'Screenshot attachment'
+                        : 'Trade signal')}
                 </p>
               </div>
               <button
@@ -3352,7 +3529,10 @@ export const CommunityRoomPage: React.FC = () => {
                 type="submit"
                 disabled={
                   msgActionBusy ||
-                  (!editMsgDraft.trim() && !editingMsg.imageData && !editingMsg.signalData)
+                  (!editMsgDraft.trim() &&
+                    !editingMsg.imageData &&
+                    !editingMsg.videoUrl &&
+                    !editingMsg.signalData)
                 }
                 className="flex-1 min-h-[44px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-sm font-bold disabled:opacity-40"
               >
@@ -3363,10 +3543,10 @@ export const CommunityRoomPage: React.FC = () => {
         </div>
       )}
 
-      {/* Lightbox Screenshot Zoom Modal */}
-      {lightboxImage && (
+      {/* Lightbox Media Zoom Modal (Picture or Video) */}
+      {lightboxMedia && (
         <div
-          onClick={() => setLightboxImage(null)}
+          onClick={() => setLightboxMedia(null)}
           className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div
@@ -3375,18 +3555,28 @@ export const CommunityRoomPage: React.FC = () => {
           >
             <button
               type="button"
-              onClick={() => setLightboxImage(null)}
-              aria-label="Close image preview"
+              onClick={() => setLightboxMedia(null)}
+              aria-label="Close media preview"
               className="self-end min-h-[40px] min-w-[40px] rounded-xl bg-[#14141B] border border-[#23232F] flex items-center justify-center text-white"
             >
               <X className="w-4 h-4" />
             </button>
-            <img
-              src={lightboxImage}
-              alt="Enlarged trade capture"
-              referrerPolicy="no-referrer"
-              className="max-h-[80dvh] w-auto max-w-full rounded-2xl border border-[#2C2C3D] object-contain"
-            />
+            {lightboxMedia.kind === 'video' ? (
+              <video
+                src={lightboxMedia.src}
+                controls
+                autoPlay
+                playsInline
+                className="max-h-[80dvh] w-full max-w-full rounded-2xl border border-[#2C2C3D] bg-black"
+              />
+            ) : (
+              <img
+                src={lightboxMedia.src}
+                alt="Enlarged trade capture"
+                referrerPolicy="no-referrer"
+                className="max-h-[80dvh] w-auto max-w-full rounded-2xl border border-[#2C2C3D] object-contain"
+              />
+            )}
           </div>
         </div>
       )}

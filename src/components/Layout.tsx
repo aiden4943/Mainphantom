@@ -27,6 +27,7 @@ import { useAuth } from '../hooks/useAuth';
 import { formatUsd } from '../lib/format';
 import { UserAvatar } from './Avatar';
 import { OfflineBanner, PWAInstallButton } from './PWAInstallButton';
+import { PopupNotificationModal } from './PopupNotificationModal';
 import { SkeletonBox } from './Skeleton';
 import { useToast } from './Toast';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
@@ -413,6 +414,8 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
             </div>
           </nav>
         )}
+        {/* Live Admin Popup Modal */}
+        <PopupNotificationModal />
       </div>
     </div>
   );

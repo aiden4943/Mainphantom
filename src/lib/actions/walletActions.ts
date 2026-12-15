@@ -8,6 +8,7 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  setDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -731,6 +732,51 @@ export async function moveProfitBalance(params: {
     const settingsRef = doc(db, 'settings', 'platform');
     const txRef = doc(collection(db, 'transactions'));
     const notifRef = doc(collection(db, 'notifications'));
+
+    // Self-repair legacy wallet shape before transaction if needed so strict rules validate cleanly
+    const preWalletSnap = await getDoc(walletRef);
+    if (preWalletSnap.exists()) {
+      const wd = preWalletSnap.data();
+      const allowedWalletKeys = new Set([
+        'uid', 'email', 'mainBalance', 'tradeProfitBalance',
+        'bonusClaimed', 'totalDeposited', 'totalWithdrawn',
+        'btcDepositAddress', 'solDepositAddress',
+        'lastOpType', 'lastOpRef', 'updatedAt',
+      ]);
+      const hasExtra = Object.keys(wd).some((k) => !allowedWalletKeys.has(k));
+      const needsRepair =
+        wd.uid !== user.uid ||
+        typeof wd.email !== 'string' ||
+        typeof wd.mainBalance !== 'number' ||
+        !Number.isFinite(wd.mainBalance) ||
+        typeof wd.tradeProfitBalance !== 'number' ||
+        !Number.isFinite(wd.tradeProfitBalance) ||
+        typeof wd.bonusClaimed !== 'boolean' ||
+        typeof wd.totalDeposited !== 'number' ||
+        !Number.isFinite(wd.totalDeposited) ||
+        typeof wd.totalWithdrawn !== 'number' ||
+        !Number.isFinite(wd.totalWithdrawn) ||
+        hasExtra;
+
+      if (needsRepair) {
+        await setDoc(walletRef, {
+          uid: user.uid,
+          email: typeof wd.email === 'string' ? wd.email : (user.email || '').toLowerCase(),
+          mainBalance: Number.isFinite(Number(wd.mainBalance)) ? Math.max(0, Number(wd.mainBalance)) : 0,
+          tradeProfitBalance: Number.isFinite(Number(wd.tradeProfitBalance)) ? Math.max(0, Number(wd.tradeProfitBalance)) : 0,
+          bonusClaimed: Boolean(wd.bonusClaimed),
+          totalDeposited: Number.isFinite(Number(wd.totalDeposited)) ? Math.max(0, Number(wd.totalDeposited)) : 0,
+          totalWithdrawn: Number.isFinite(Number(wd.totalWithdrawn)) ? Math.max(0, Number(wd.totalWithdrawn)) : 0,
+          ...(typeof wd.btcDepositAddress === 'string' && wd.btcDepositAddress
+            ? { btcDepositAddress: wd.btcDepositAddress.slice(0, 128) }
+            : {}),
+          ...(typeof wd.solDepositAddress === 'string' && wd.solDepositAddress
+            ? { solDepositAddress: wd.solDepositAddress.slice(0, 128) }
+            : {}),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
 
     let appliedFee = 0;
     let appliedGasFee = 0;

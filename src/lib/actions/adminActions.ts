@@ -20,6 +20,7 @@ import { auth, db } from '../firebase';
 import type {
   DepositCryptoCoin,
   DepositTxVerification,
+  NotificationSeverity,
   UserProfile,
   UserWallet,
 } from '../../types';
@@ -828,25 +829,34 @@ export interface AdminDirectNotificationResult {
   targetUsername: string;
   title: string;
   message: string;
+  severity: NotificationSeverity;
+  isPopup: boolean;
   adminUid: string;
   adminUsername: string;
 }
+
+const VALID_SEVERITIES = new Set<NotificationSeverity>(['info', 'warning', 'alert', 'critical']);
 
 export async function sendAdminUserNotification(params: {
   targetUid: string;
   title: string;
   message: string;
   requestId: string;
+  severity?: NotificationSeverity;
+  isPopup?: boolean;
 }): Promise<AdminDirectNotificationResult> {
   try {
     const user = requireAuthUser();
     const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
     const targetUid = sanitizeId(params.targetUid, 'recipient user');
-    if (targetUid === 'ALL') {
-      throw new Error('Select a specific individual user recipient.');
-    }
+    const isAllUsers = targetUid === 'ALL';
     const title = sanitizeText(params.title, 120);
     const message = sanitizeText(params.message, 500);
+    const severity: NotificationSeverity = VALID_SEVERITIES.has(params.severity as NotificationSeverity)
+      ? (params.severity as NotificationSeverity)
+      : 'info';
+    const isPopup = Boolean(params.isPopup);
+
     if (!title) {
       throw new Error('Notification title is required.');
     }
@@ -856,31 +866,34 @@ export async function sendAdminUserNotification(params: {
     const reqId = sanitizeId(params.requestId, 'notification reference');
     const notifId = sanitizeId(`adn_${reqId}`, 'notification reference');
 
-    const targetUserRef = doc(db, 'users', targetUid);
+    const targetUserRef = isAllUsers ? null : doc(db, 'users', targetUid);
     const notifRef = doc(db, 'notifications', notifId);
-    let targetUsername = 'Trader';
+    let targetUsername = isAllUsers ? 'All Users' : 'Trader';
 
     const writeDirectNotificationTx = async (includeExtendedFields: boolean) => {
       await runTransaction(db, async (tx) => {
-        const [uSnap, existingNotifSnap] = await Promise.all([
-          tx.get(targetUserRef),
-          tx.get(notifRef),
-        ]);
+        const existingNotifSnap = await tx.get(notifRef);
         if (existingNotifSnap.exists()) {
           throw new Error('Duplicate notification prevented: this message was already sent.');
         }
-        if (!uSnap.exists()) {
-          throw new Error('Selected recipient user was not found.');
+
+        if (targetUserRef) {
+          const uSnap = await tx.get(targetUserRef);
+          if (!uSnap.exists()) {
+            throw new Error('Selected recipient user was not found.');
+          }
+          targetUsername = String(uSnap.data().username || 'Trader');
         }
-        targetUsername = String(uSnap.data().username || 'Trader');
 
         tx.set(notifRef, {
           uid: targetUid,
           title,
           message,
-          type: 'admin_direct',
+          type: isAllUsers ? 'broadcast' : 'admin_direct',
           ...(includeExtendedFields
             ? {
+                severity,
+                isPopup,
                 fromLabel: 'Admin',
                 senderRole: 'admin',
                 senderUsername: adminUsername,
@@ -907,8 +920,6 @@ export async function sendAdminUserNotification(params: {
       if (!isPermDenied) {
         throw txErr;
       }
-      // Fallback for projects where updated firestore.rules has not been published yet:
-      // still guarded by verifySiteAdminAccess() + Firestore isAdmin() rules, and type='admin_direct' renders From: Admin.
       await writeDirectNotificationTx(false);
     }
 
@@ -916,15 +927,15 @@ export async function sendAdminUserNotification(params: {
       pushAuditLog({
         adminUid: user.uid,
         adminUsername,
-        action: 'admin_send_notification',
+        action: isAllUsers ? 'admin_broadcast_notification' : 'admin_send_notification',
         targetId: targetUid,
-        details: `Sent notification "${title}" to @${targetUsername} (ref: ${notifId})`,
+        details: `Sent ${isPopup ? 'popup ' : ''}${severity} notification "${title}" to ${isAllUsers ? 'ALL USERS' : `@${targetUsername}`} (ref: ${notifId})`,
       }),
       pushAdminFeed({
-        category: 'admin',
+        category: isAllUsers ? 'broadcast' : 'admin',
         actorUid: user.uid,
         actorUsername: adminUsername,
-        summary: `@${adminUsername} sent direct notification "${title}" to @${targetUsername}`,
+        summary: `@${adminUsername} sent ${isPopup ? 'live popup ' : ''}"${title}" to ${isAllUsers ? 'All Users' : `@${targetUsername}`}`,
       }),
     ]);
 
@@ -934,6 +945,8 @@ export async function sendAdminUserNotification(params: {
       targetUsername,
       title,
       message,
+      severity,
+      isPopup,
       adminUid: user.uid,
       adminUsername,
     };
@@ -1816,12 +1829,18 @@ export async function sendBroadcast(params: {
   targetUid?: string;
   title: string;
   message: string;
+  severity?: NotificationSeverity;
+  isPopup?: boolean;
 }): Promise<void> {
   try {
     const user = requireAuthUser();
     const targetUid = sanitizeText(params.targetUid, 128, 'ALL');
     const title = sanitizeText(params.title, 120);
     const message = sanitizeText(params.message, 500);
+    const severity: NotificationSeverity = VALID_SEVERITIES.has(params.severity as NotificationSeverity)
+      ? (params.severity as NotificationSeverity)
+      : 'info';
+    const isPopup = Boolean(params.isPopup);
     if (!title || !message) {
       throw new Error('Broadcast title and message are required.');
     }
@@ -1830,7 +1849,13 @@ export async function sendBroadcast(params: {
       uid: targetUid || 'ALL',
       title,
       message,
-      type: 'broadcast',
+      type: targetUid && targetUid !== 'ALL' ? 'admin_direct' : 'broadcast',
+      severity,
+      isPopup,
+      fromLabel: 'Admin',
+      senderRole: 'admin',
+      senderUsername: adminUsername,
+      adminUid: user.uid,
       link: '/notifications',
     });
     await Promise.all([
@@ -1839,13 +1864,13 @@ export async function sendBroadcast(params: {
         adminUsername,
         action: 'broadcast',
         targetId: targetUid || 'ALL',
-        details: `${title}: ${message}`,
+        details: `[${severity}${isPopup ? '/popup' : ''}] ${title}: ${message}`,
       }),
       pushAdminFeed({
         category: 'broadcast',
         actorUid: user.uid,
         actorUsername: adminUsername,
-        summary: `@${adminUsername} sent broadcast "${title}"`,
+        summary: `@${adminUsername} sent ${isPopup ? 'live popup ' : ''}broadcast "${title}"`,
       }),
     ]);
   } catch (err) {

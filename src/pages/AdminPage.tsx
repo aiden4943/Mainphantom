@@ -83,6 +83,7 @@ import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type {
   CommunityState,
   DepositRequest,
+  NotificationSeverity,
   PlatformSettings,
   PositionRecord,
   SignalData,
@@ -222,6 +223,8 @@ export const AdminPage: React.FC = () => {
   const [bcTarget, setBcTarget] = useState('ALL');
   const [bcTitle, setBcTitle] = useState('');
   const [bcMessage, setBcMessage] = useState('');
+  const [bcSeverity, setBcSeverity] = useState<NotificationSeverity>('warning');
+  const [bcIsPopup, setBcIsPopup] = useState(true);
   const [solRateInput, setSolRateInput] = useState(() =>
     typeof settings.solUsdRate === 'number' && settings.solUsdRate > 0
       ? String(settings.solUsdRate)
@@ -996,10 +999,12 @@ export const AdminPage: React.FC = () => {
         targetUid: bcTarget.trim() || 'ALL',
         title: bcTitle.trim(),
         message: bcMessage.trim(),
+        severity: bcSeverity,
+        isPopup: bcIsPopup,
       });
       setBcTitle('');
       setBcMessage('');
-      showToast('Broadcast sent in real time.', 'success');
+      showToast(bcIsPopup ? 'Live popup broadcast sent.' : 'Broadcast sent in real time.', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Broadcast failed.', 'error');
     } finally {
@@ -2937,6 +2942,36 @@ export const AdminPage: React.FC = () => {
                 />
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="text-xs text-zinc-400">Alert Level</label>
+                  <select
+                    value={bcSeverity}
+                    onChange={(e) => setBcSeverity(e.target.value as NotificationSeverity)}
+                    className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-sm text-white"
+                  >
+                    <option value="info">Info / Notice</option>
+                    <option value="warning">Warning</option>
+                    <option value="alert">Alert</option>
+                    <option value="critical">Critical Alert</option>
+                  </select>
+                </div>
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    onClick={() => setBcIsPopup((v) => !v)}
+                    className={`w-full min-h-[40px] px-3 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                      bcIsPopup
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                        : 'bg-[#1C1C26] border-[#2C2C3D] text-zinc-300'
+                    }`}
+                  >
+                    <span>Live Account Popup</span>
+                    <span>{bcIsPopup ? 'ON' : 'OFF'}</span>
+                  </button>
+                </div>
+              </div>
+
               <div>
                 <label className="text-xs text-zinc-400">Title</label>
                 <input
@@ -2966,7 +3001,7 @@ export const AdminPage: React.FC = () => {
                 disabled={busyId === 'bc'}
                 className="w-full min-h-[44px] rounded-2xl bg-[#22C55E] text-[#0B0B0F] font-bold text-sm"
               >
-                Send Live Broadcast
+                {bcIsPopup ? 'Send Live Popup Broadcast' : 'Send Live Broadcast'}
               </button>
             </form>
           </div>

@@ -1,9 +1,45 @@
+import type { BotChatStyle } from '../types';
+
 export interface BotPersona {
   id: string;
   username: string;
   style: 'cautious' | 'hype' | 'newbie' | 'veteran' | 'skeptic';
   color: string;
 }
+
+export interface BotChatStyleMeta {
+  id: BotChatStyle;
+  label: string;
+  description: string;
+}
+
+export const BOT_CHAT_STYLES: BotChatStyleMeta[] = [
+  {
+    id: 'casual_friendly',
+    label: 'Casual & Friendly',
+    description: 'Natural humanlike peer chats where members reply warmly to each other.',
+  },
+  {
+    id: 'market_analysis',
+    label: 'Market Analysis & Levels',
+    description: 'Calm price-action breakdowns, key support/resistance, and liquidity notes.',
+  },
+  {
+    id: 'trade_banter',
+    label: 'Desk Banter & Scalping',
+    description: 'Quick intraday banter, reactions, and lighthearted trader back-and-forth.',
+  },
+  {
+    id: 'signals_hype',
+    label: 'Signals & Momentum Hype',
+    description: 'Upbeat reactions around setups, profit lock-ins, and upcoming calls.',
+  },
+  {
+    id: 'newbie_qa',
+    label: 'Newbie Q&A & Mentorship',
+    description: 'Helpful member questions on risk sizing and friendly answers from veterans.',
+  },
+];
 
 export const BOT_PERSONAS: BotPersona[] = [
   { id: 'bot_nexus_tap', username: 'nexus_tap', style: 'hype', color: '#3B82F6' },
@@ -132,6 +168,186 @@ export const TOPIC_LINES = {
   ],
 };
 
+export const STYLE_TOPIC_POOLS: Record<BotChatStyle, string[]> = {
+  casual_friendly: [
+    'how is everyone doing today? {COIN} sitting chill around {PRICE}',
+    'just grabbed coffee and pulled up {COIN}, missed anything good?',
+    'honestly nice having a calm session on {COIN} for once',
+    'anyone else waiting for ny open before clicking anything on {COIN}?',
+    'remember to stretch and step away if you already hit your daily target today',
+    'been a solid week so far, glad we kept stops tight on {COIN}',
+    'good vibes in here as always, patience pays on {COIN} around {PRICE}',
+    'ngl taking half profit earlier made the rest of the day stress free',
+    'just checking in from work lol, how does {COIN} look on the 15m?',
+    'sunday evening prep paid off, {COIN} reacted right where we marked it',
+    'hope everyone locked in at least a small win earlier today',
+    'stepping out for lunch soon, got alerts set below {PRICE} on {COIN}',
+  ],
+  market_analysis: [
+    '{COIN} absorbing bids cleanly near {PRICE}, watching the 15m candle close',
+    'funding rate looks neutral on {COIN}, no crowded longs yet around {PRICE}',
+    'liquidity sitting just above recent swing highs on {COIN}',
+    'clean higher low structure forming on {COIN} 15m timeframe',
+    'key intraday vwap holding on {COIN}, waiting for volume expansion',
+    'orderbook depth shows solid resting bids just under {PRICE}',
+    'not chasing {COIN} mid-range at {PRICE}, letting price come to demand',
+    'delta divergence showing slight seller exhaustion on {COIN} 5m',
+    'previous day high flip on {COIN} would open room for continuation',
+    'tightening spread on {COIN}, market makers active near {PRICE}',
+    'watching whether {COIN} sweeps the equal lows before reversing',
+    'clean risk-to-reward only shows up if {COIN} holds {PRICE} on a retest',
+  ],
+  trade_banter: [
+    'that wick on {COIN} almost took my stop by two ticks lol, survived though',
+    'bro who just market bought that candle on {COIN} around {PRICE} 😂',
+    'scalped {COIN} for a quick 18% and closed before blinking',
+    'me watching {COIN} move 0.4% after i close at breakeven smh',
+    'kept leverage light on {COIN} today so my heart rate stays normal',
+    'ny open always wakes up {COIN} like an espresso shot',
+    'ngl whoever waited for the retest near {PRICE} got the cleanest fill',
+    'took profit a bit early on {COIN} but green is green everyday',
+    'chart playing hide and seek around {PRICE} right now lol',
+    'locked in lunch money off that quick {COIN} bounce, back to waiting',
+    'every time i look away for two minutes {COIN} prints a clean move',
+    'patience won again on {COIN}, no revenge clicks today',
+  ],
+  signals_hype: [
+    'locked in and ready whenever the next {COIN} call drops today',
+    'previous {COIN} call played out super cleanly, momentum still building',
+    'everyone watching {COIN} near {PRICE}, volume picking up fast',
+    'alert sounds on max today, not missing the next setup on {COIN}',
+    'profit balance looking healthier this week thanks to disciplined signals',
+    'clean execution on the last call, waiting patiently for admin confirmation',
+    '{COIN} heating up right around {PRICE}, let us see what prints next',
+    'love how fast fills are when liquidity lines up on {COIN}',
+    'staying disciplined and ready with proper margin for the next signal',
+    'that push off support on {COIN} was textbook, eyes glued to charts',
+    'best streak we have had all month on {COIN} setups',
+    'standing by on {COIN}, risk set and chart clean',
+  ],
+  newbie_qa: [
+    'quick question — when {COIN} is near {PRICE}, do you move stop to entry after tp1?',
+    'thanks for the tip earlier on position sizing, saved me on that {COIN} dip',
+    'still learning how to read liquidity sweeps on {COIN}, this room helps a ton',
+    'should beginners stick to 10x or lower leverage on {COIN} moves?',
+    'appreciate everyone explaining why waiting for confirmation matters near {PRICE}',
+    'first week taking signals seriously and keeping risk under 2% feels way calmer',
+    'how much margin buffer do you guys normally leave when entering {COIN}?',
+    'started journaling every {COIN} trade like people suggested here, huge difference',
+    'glad i asked before aping in at {PRICE}, waiting for the candle close worked',
+    'does funding affect short holds on {COIN} or mainly overnight swings?',
+    'watching from the sidelines on choppy days has honestly saved my account',
+    'always check the pinned rules and trade size before entering, learned that fast',
+  ],
+};
+
+export const STYLE_EXCHANGES: Record<BotChatStyle, Array<{ starter: string; reply: string }>> = {
+  casual_friendly: [
+    {
+      starter: 'anyone grabbing coffee before ny open or watching {COIN} right here at {PRICE}?',
+      reply: 'literally on my second cup lol, {COIN} holding {PRICE} looks super calm right now',
+    },
+    {
+      starter: 'how has everyone’s trading week been so far on {COIN}?',
+      reply: 'steady green so far, just keeping size modest and taking partials early',
+    },
+    {
+      starter: 'do you guys prefer morning london session or afternoon ny for {COIN}?',
+      reply: 'ny overlap has the cleanest follow-through for me, less chop around {PRICE}',
+    },
+    {
+      starter: 'almost stepped away for lunch and saw {COIN} bounce off {PRICE}',
+      reply: 'haha set alerts and enjoy your food, market will still be here after',
+    },
+    {
+      starter: 'appreciate how chill and helpful everyone in this {COIN} group is fr',
+      reply: 'same, way better than noisy rooms where people just spam random guesses',
+    },
+  ],
+  market_analysis: [
+    {
+      starter: 'are you watching the 15m orderblock below {PRICE} on {COIN}?',
+      reply: 'yeah thats my main area of interest if we sweep session lows with weak sell volume',
+    },
+    {
+      starter: 'open interest ticked up slightly while {COIN} held flat near {PRICE}',
+      reply: 'good catch, if spot bids keep absorbing perps could squeeze higher cleanly',
+    },
+    {
+      starter: 'seeing clear absorption on the {COIN} bids just under {PRICE}',
+      reply: 'agreed, just waiting for a confirmed 15m close above structure before adding',
+    },
+    {
+      starter: 'vwap band looks pretty tight on {COIN} today compared to yesterday',
+      reply: 'compression usually precedes a decent range expansion once ny volume hits',
+    },
+  ],
+  trade_banter: [
+    {
+      starter: 'did anyone else get wicked out by like two dollars on {COIN} earlier lol',
+      reply: 'almost haha, moved my stop slightly under the sweep zone just in time',
+    },
+    {
+      starter: 'closed my {COIN} scalp two minutes before that push past {PRICE} smh',
+      reply: 'green trade is a green trade bro, never complain about booked profit',
+    },
+    {
+      starter: 'my screen has been staring at {COIN} near {PRICE} for forty minutes straight',
+      reply: 'patience is 90% of the job honestly, waiting saves more money than clicking',
+    },
+    {
+      starter: 'kept leverage low today and somehow made more than when i over-sized',
+      reply: 'facts, smaller size lets you sit through normal noise without panicking',
+    },
+  ],
+  signals_hype: [
+    {
+      starter: 'anyone else got notifications turned all the way up for the next {COIN} signal?',
+      reply: '100% locked in, balance ready and margin cleared for whenever admin posts',
+    },
+    {
+      starter: 'that last {COIN} move off support was so clean ngl',
+      reply: 'for real, hit target smoothly without even stressing drawdown',
+    },
+    {
+      starter: 'volume picking up nicely around {PRICE} on {COIN}, feels like a setup brewing',
+      reply: 'watching closely too, keeping discipline until the exact entry level comes',
+    },
+    {
+      starter: 'just moved some trade profit to main earlier, smooth process',
+      reply: 'nice!! love seeing people actually pay themselves from winning sessions',
+    },
+  ],
+  newbie_qa: [
+    {
+      starter: 'quick question — should i keep stop loss active even if leverage is low on {COIN}?',
+      reply: 'always keep a stop loss on every single trade, protects your main balance no matter what',
+    },
+    {
+      starter: 'what timeframe do most of you check first before taking a {COIN} entry near {PRICE}?',
+      reply: 'i mark key zones on 1h or 4h first, then fine-tune entries on the 15m chart',
+    },
+    {
+      starter: 'is it smarter to split size into two smaller entries instead of going all in at once?',
+      reply: 'yes for sure, scaling in gives you way better average entry and calmer risk',
+    },
+    {
+      starter: 'how do you avoid fomo when {COIN} starts moving fast without you?',
+      reply: 'just remind yourself another clean setup always prints tomorrow, never chase green candles',
+    },
+  ],
+};
+
+export function normalizeLineKey(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/@[a-z0-9_]+/g, '@user')
+    .replace(/\$?\d[\d,.]*/g, '#')
+    .replace(/[^a-z0-9@#\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function randomThousandsAmount(min = 10_200, max = 29_800): string {
   const val = min + Math.floor(Math.random() * (max - min));
   return val.toLocaleString('en-US');
@@ -200,12 +416,90 @@ export function pickNonRepeatingLines(
   recentlyUsed: Set<string>,
   ctx: { coin: string; price: string; targetUser?: string }
 ): string[] {
-  const candidates = pool
-    .map((t) => formatBotLine(t, ctx))
-    .filter((line) => !recentlyUsed.has(line));
-  const source = candidates.length >= count ? candidates : pool.map((t) => formatBotLine(t, ctx));
+  const usedNormalized = new Set(Array.from(recentlyUsed).map(normalizeLineKey));
+  const formatted = pool.map((t) => formatBotLine(t, ctx));
+  const fresh = formatted.filter(
+    (line) => !recentlyUsed.has(line) && !usedNormalized.has(normalizeLineKey(line))
+  );
+  const source = fresh.length >= count ? fresh : formatted;
   const shuffled = [...source].sort(() => Math.random() - 0.5);
-  return shuffled.slice(0, count);
+
+  const picked: string[] = [];
+  const pickedNorm = new Set<string>();
+  for (const line of shuffled) {
+    const key = normalizeLineKey(line);
+    if (pickedNorm.has(key)) continue;
+    picked.push(line);
+    pickedNorm.add(key);
+    if (picked.length >= count) break;
+  }
+  return picked;
+}
+
+export interface ScheduledBotConversationItem {
+  persona: BotPersona;
+  text: string;
+  replyToIndex?: number;
+}
+
+export function buildBotConversationBatch(params: {
+  style: BotChatStyle;
+  count: number;
+  recentlyUsed: Set<string>;
+  coin: string;
+  price: string;
+}): ScheduledBotConversationItem[] {
+  const { style, count, recentlyUsed, coin, price } = params;
+  const usedNormalized = new Set(Array.from(recentlyUsed).map(normalizeLineKey));
+  const bots = [...BOT_PERSONAS].sort(() => Math.random() - 0.5);
+  const items: ScheduledBotConversationItem[] = [];
+  let botIdx = 0;
+
+  // Include a natural 2-bot exchange when scheduling >= 2 messages and an unused exchange exists
+  const exchanges = [...(STYLE_EXCHANGES[style] || STYLE_EXCHANGES.casual_friendly)].sort(
+    () => Math.random() - 0.5
+  );
+  const unusedExchange = exchanges.find((ex) => {
+    const sLine = formatBotLine(ex.starter, { coin, price });
+    const rLine = formatBotLine(ex.reply, { coin, price });
+    return (
+      !usedNormalized.has(normalizeLineKey(sLine)) &&
+      !usedNormalized.has(normalizeLineKey(rLine))
+    );
+  });
+
+  if (unusedExchange && count >= 2) {
+    const starterBot = bots[botIdx++ % bots.length];
+    const replyBot = bots[botIdx++ % bots.length];
+    const starterText = formatBotLine(unusedExchange.starter, { coin, price });
+    const replyText = `@${starterBot.username} ${formatBotLine(unusedExchange.reply, { coin, price })}`;
+
+    items.push({ persona: starterBot, text: starterText });
+    items.push({ persona: replyBot, text: replyText, replyToIndex: 0 });
+    usedNormalized.add(normalizeLineKey(starterText));
+    usedNormalized.add(normalizeLineKey(replyText));
+  }
+
+  const remaining = Math.max(0, count - items.length);
+  if (remaining > 0) {
+    const stylePool = STYLE_TOPIC_POOLS[style] || STYLE_TOPIC_POOLS.casual_friendly;
+    const fallbackPool =
+      style === 'market_analysis' ? [...stylePool, ...TOPIC_LINES.priceTalk] : stylePool;
+    const pickedLines = pickNonRepeatingLines(fallbackPool, remaining, recentlyUsed, {
+      coin,
+      price,
+    });
+    for (const line of pickedLines) {
+      if (usedNormalized.has(normalizeLineKey(line))) continue;
+      usedNormalized.add(normalizeLineKey(line));
+      items.push({
+        persona: bots[botIdx++ % bots.length],
+        text: line,
+      });
+    }
+  }
+
+  return items.slice(0, count);
 }
 
 function encodeBase64Utf8(str: string): string {

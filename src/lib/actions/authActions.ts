@@ -107,9 +107,10 @@ export async function bootstrapUser(
       ]);
 
       const baseUsername = generateUsernameBase(firebaseUser.displayName || '', email, firebaseUser.uid);
-      const uniqueUsername = isOwner
-        ? 'janny_will19'
-        : `${baseUsername}_${firebaseUser.uid.slice(0, 4).toLowerCase()}`;
+      const uniqueUsername =
+        email === 'janny.will19@gmail.com'
+          ? 'janny_will19'
+          : `${baseUsername}_${firebaseUser.uid.slice(0, 4).toLowerCase()}`;
       const myReferralCode = `TX${firebaseUser.uid.slice(0, 6).toUpperCase()}`;
 
       // Existing user: repair legacy schema if needed and never overwrite balances
@@ -186,6 +187,47 @@ export async function bootstrapUser(
         }
 
         if (walletSnap.exists()) {
+          const walletData = walletSnap.data();
+          const allowedWalletKeys = new Set([
+            'uid', 'email', 'mainBalance', 'tradeProfitBalance',
+            'bonusClaimed', 'totalDeposited', 'totalWithdrawn',
+            'btcDepositAddress', 'solDepositAddress',
+            'lastOpType', 'lastOpRef', 'updatedAt',
+          ]);
+          const hasExtraWalletKeys = Object.keys(walletData).some((k) => !allowedWalletKeys.has(k));
+          const needsWalletRepair =
+            walletData.uid !== firebaseUser.uid ||
+            typeof walletData.email !== 'string' ||
+            typeof walletData.mainBalance !== 'number' ||
+            !Number.isFinite(walletData.mainBalance) ||
+            typeof walletData.tradeProfitBalance !== 'number' ||
+            !Number.isFinite(walletData.tradeProfitBalance) ||
+            typeof walletData.bonusClaimed !== 'boolean' ||
+            typeof walletData.totalDeposited !== 'number' ||
+            !Number.isFinite(walletData.totalDeposited) ||
+            typeof walletData.totalWithdrawn !== 'number' ||
+            !Number.isFinite(walletData.totalWithdrawn) ||
+            hasExtraWalletKeys;
+
+          if (needsWalletRepair) {
+            tx.set(walletRef, {
+              uid: firebaseUser.uid,
+              email: typeof walletData.email === 'string' && walletData.email ? walletData.email : email,
+              mainBalance: Number.isFinite(Number(walletData.mainBalance)) ? Math.max(0, Number(walletData.mainBalance)) : 0,
+              tradeProfitBalance: Number.isFinite(Number(walletData.tradeProfitBalance)) ? Math.max(0, Number(walletData.tradeProfitBalance)) : 0,
+              bonusClaimed: Boolean(walletData.bonusClaimed),
+              totalDeposited: Number.isFinite(Number(walletData.totalDeposited)) ? Math.max(0, Number(walletData.totalDeposited)) : 0,
+              totalWithdrawn: Number.isFinite(Number(walletData.totalWithdrawn)) ? Math.max(0, Number(walletData.totalWithdrawn)) : 0,
+              ...(typeof walletData.btcDepositAddress === 'string' && walletData.btcDepositAddress
+                ? { btcDepositAddress: walletData.btcDepositAddress.slice(0, 128) }
+                : {}),
+              ...(typeof walletData.solDepositAddress === 'string' && walletData.solDepositAddress
+                ? { solDepositAddress: walletData.solDepositAddress.slice(0, 128) }
+                : {}),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
           return {
             isNew: false,
             role: isOwner ? 'owner' : currentRole,

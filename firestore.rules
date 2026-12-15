@@ -59,7 +59,7 @@ service cloud.firestore {
     }
 
     function swapApproxEq(a, b) {
-      return (a - b) <= 0.01 && (b - a) <= 0.01;
+      return (a - b) <= 0.02 && (b - a) <= 0.02;
     }
 
     function isNotBannedOrFrozen(uid) {
@@ -115,13 +115,16 @@ service cloud.firestore {
     function isValidNotification(data) {
       return data.keys().hasAll(['uid', 'title', 'message', 'read', 'createdAt'])
         && data.keys().hasOnly([
-          'uid', 'title', 'message', 'type', 'opRef', 'communityId', 'read', 'link',
+          'uid', 'title', 'message', 'type', 'severity', 'isPopup',
+          'opRef', 'communityId', 'read', 'link',
           'fromLabel', 'senderRole', 'senderUsername', 'adminUid', 'createdAt'
         ])
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
         && data.title is string && data.title.size() <= 120
         && data.message is string && data.message.size() <= 500
         && (!('type' in data) || (data.type is string && data.type.size() <= 48))
+        && (!('severity' in data) || (data.severity is string && data.severity in ['info', 'warning', 'alert', 'critical']))
+        && (!('isPopup' in data) || data.isPopup is bool)
         && (!('opRef' in data) || (data.opRef is string && data.opRef.size() <= 128))
         && (!('communityId' in data) || (data.communityId is string && data.communityId.size() <= 128))
         && (!('link' in data) || (data.link is string && data.link.size() <= 200))
@@ -137,7 +140,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'authorId', 'authorUsername', 'authorAvatar', 'isAdmin', 'isBot',
           'isSystem', 'systemEvent', 'targetUid', 'targetUsername',
-          'text', 'imageData', 'replyTo', 'reactions', 'signalData',
+          'text', 'mediaType', 'imageData', 'videoUrl', 'videoName',
+          'replyTo', 'reactions', 'signalData',
           'visibleAt', 'cancelled', 'createdAt', 'editedAt'
         ])
         && isValidId(data.authorId)
@@ -150,7 +154,10 @@ service cloud.firestore {
         && (!('targetUid' in data) || (data.targetUid is string && data.targetUid.size() <= 128))
         && (!('targetUsername' in data) || (data.targetUsername is string && data.targetUsername.size() <= 48))
         && data.text is string && data.text.size() <= 1000
+        && (!('mediaType' in data) || data.mediaType == null || (data.mediaType is string && data.mediaType in ['text', 'image', 'video', 'signal', 'system']))
         && (!('imageData' in data) || data.imageData == null || (data.imageData is string && data.imageData.size() <= 500000))
+        && (!('videoUrl' in data) || data.videoUrl == null || (data.videoUrl is string && data.videoUrl.size() <= 850000))
+        && (!('videoName' in data) || data.videoName == null || (data.videoName is string && data.videoName.size() <= 160))
         && (!('replyTo' in data) || data.replyTo == null || (data.replyTo is map && data.replyTo.keys().hasOnly(['id', 'authorUsername', 'text'])))
         && (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 12))
         && (!('editedAt' in data) || data.editedAt == null || data.editedAt is timestamp)
@@ -181,28 +188,58 @@ service cloud.firestore {
       return /databases/$(database)/documents/communities_state/$(communityId)/members/$(uid);
     }
 
+    function userMembershipPath(uid, communityId) {
+      return /databases/$(database)/documents/users/$(uid)/memberships/$(communityId);
+    }
+
     function isCommunityApproved(communityId) {
-      return isVerified()
-        && exists(memberPath(communityId, request.auth.uid))
-        && get(memberPath(communityId, request.auth.uid)).data.status == 'approved';
+      return isVerified() && (
+        (
+          exists(memberPath(communityId, request.auth.uid))
+          && get(memberPath(communityId, request.auth.uid)).data.status == 'approved'
+        ) || (
+          !exists(memberPath(communityId, request.auth.uid))
+          && exists(userMembershipPath(request.auth.uid, communityId))
+          && get(userMembershipPath(request.auth.uid, communityId)).data.status == 'approved'
+        )
+      );
     }
 
     function isCommunityMemberNotKicked(communityId) {
-      return isVerified()
-        && exists(memberPath(communityId, request.auth.uid))
-        && get(memberPath(communityId, request.auth.uid)).data.status in ['approved', 'muted'];
+      return isVerified() && (
+        (
+          exists(memberPath(communityId, request.auth.uid))
+          && get(memberPath(communityId, request.auth.uid)).data.status in ['approved', 'muted']
+        ) || (
+          !exists(memberPath(communityId, request.auth.uid))
+          && exists(userMembershipPath(request.auth.uid, communityId))
+          && get(userMembershipPath(request.auth.uid, communityId)).data.status in ['approved', 'muted']
+        )
+      );
     }
 
     function isRoomAdmin(communityId) {
-      return isVerified()
-        && exists(memberPath(communityId, request.auth.uid))
-        && get(memberPath(communityId, request.auth.uid)).data.status == 'approved'
-        && get(memberPath(communityId, request.auth.uid)).data.role == 'admin';
+      return isVerified() && (
+        (
+          exists(memberPath(communityId, request.auth.uid))
+          && get(memberPath(communityId, request.auth.uid)).data.status == 'approved'
+          && get(memberPath(communityId, request.auth.uid)).data.role == 'admin'
+        ) || (
+          exists(userMembershipPath(request.auth.uid, communityId))
+          && get(userMembershipPath(request.auth.uid, communityId)).data.status == 'approved'
+          && get(userMembershipPath(request.auth.uid, communityId)).data.role == 'admin'
+        )
+      );
     }
 
     function isRoomLocked(communityId) {
       return exists(/databases/$(database)/documents/communities_state/$(communityId))
-        && get(/databases/$(database)/documents/communities_state/$(communityId)).data.locked == true;
+        && get(/databases/$(database)/documents/communities_state/$(communityId)).data.get('locked', false) == true;
+    }
+
+    function areBotsEnabled(communityId) {
+      return !exists(/databases/$(database)/documents/communities_state/$(communityId))
+        || get(/databases/$(database)/documents/communities_state/$(communityId)).data.get('botsEnabled', true) == true;
     }
 
     // --- Wallet Path Helper ---
@@ -294,7 +331,7 @@ service cloud.firestore {
             incoming().tradeProfitBalance < existing().tradeProfitBalance
             && swapAmt >= 1
             && (expectedFee <= 0 || existing().mainBalance > 0)
-            && existing().mainBalance + 0.005 >= expectedFee
+            && existing().mainBalance + 0.01 >= expectedFee
             && swapApproxEq(incoming().mainBalance, existing().mainBalance + swapAmt - expectedFee)
             && txAfter.balanceType == 'main'
             && swapApproxEq(txAfter.amount, swapAmt)
@@ -448,6 +485,19 @@ service cloud.firestore {
           && (!('bonusClaimed' in existing()) || incoming().bonusClaimed == existing().bonusClaimed)
           && (
             isAdmin() ||
+            // Branch 0: Legacy Wallet Schema Self-Repair (balances, deposit addresses, and bonusClaimed remain unchanged)
+            (
+              isOwner(uid)
+              && incoming().uid == uid
+              && incoming().mainBalance == existing().get('mainBalance', 0)
+              && incoming().tradeProfitBalance == existing().get('tradeProfitBalance', 0)
+              && incoming().bonusClaimed == existing().get('bonusClaimed', false)
+              && incoming().get('totalDeposited', 0) == existing().get('totalDeposited', 0)
+              && incoming().get('totalWithdrawn', 0) == existing().get('totalWithdrawn', 0)
+              && incoming().get('btcDepositAddress', '') == existing().get('btcDepositAddress', '')
+              && incoming().get('solDepositAddress', '') == existing().get('solDepositAddress', '')
+              && incoming().updatedAt == request.time
+            ) ||
             // Branch 1: P2P Transfer Out (paired atomically with transfer doc & receiver transfer_in)
             (
               isOwner(uid)
@@ -924,8 +974,7 @@ service cloud.firestore {
               incoming().get('type', '') != 'admin_direct' ||
               (
                 !exists(/databases/$(database)/documents/notifications/$(notifId))
-                && incoming().uid != 'ALL'
-                && isValidId(incoming().uid)
+                && (incoming().uid == 'ALL' || isValidId(incoming().uid))
                 && incoming().title.size() >= 1
                 && incoming().message.size() >= 1
                 && incoming().get('fromLabel', '') == 'Admin'
@@ -991,6 +1040,8 @@ service cloud.firestore {
         && isVerified()
         && incoming().id == communityId
         && (!('name' in incoming()) || (incoming().name is string && incoming().name.size() <= 80))
+        && (!('botsEnabled' in incoming()) || incoming().botsEnabled is bool)
+        && (!('botChatStyle' in incoming()) || (incoming().botChatStyle is string && incoming().botChatStyle in ['casual_friendly', 'market_analysis', 'trade_banter', 'signals_hype', 'newbie_qa']))
         && (!('rules' in incoming()) || (incoming().rules is string && incoming().rules.size() <= 4000))
         && (!('rulesList' in incoming()) || (incoming().rulesList is list && incoming().rulesList.size() <= 50))
         && (!('screenshotProfitMin' in incoming()) || incoming().screenshotProfitMin == null || (incoming().screenshotProfitMin is number && incoming().screenshotProfitMin >= 1 && incoming().screenshotProfitMin <= 10000000))
@@ -1010,6 +1061,8 @@ service cloud.firestore {
 
       allow update: if isValidId(communityId)
         && isVerified()
+        && (!('botsEnabled' in incoming()) || incoming().botsEnabled is bool)
+        && (!('botChatStyle' in incoming()) || (incoming().botChatStyle is string && incoming().botChatStyle in ['casual_friendly', 'market_analysis', 'trade_banter', 'signals_hype', 'newbie_qa']))
         && (!('rules' in incoming()) || (incoming().rules is string && incoming().rules.size() <= 4000))
         && (!('rulesList' in incoming()) || (incoming().rulesList is list && incoming().rulesList.size() <= 50))
         && (!('screenshotProfitMin' in incoming()) || incoming().screenshotProfitMin == null || (incoming().screenshotProfitMin is number && incoming().screenshotProfitMin >= 1 && incoming().screenshotProfitMin <= 10000000))
@@ -1020,12 +1073,13 @@ service cloud.firestore {
           (
             isRoomAdmin(communityId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'locked', 'pinnedMessage', 'rules', 'rulesList', 'botCount', 'memberBase', 'pendingJoinCount', 'screenshotProfitMin', 'screenshotProfitMax', 'updatedAt'
+              'locked', 'botsEnabled', 'botChatStyle', 'pinnedMessage', 'rules', 'rulesList', 'botCount', 'memberBase', 'pendingJoinCount', 'screenshotProfitMin', 'screenshotProfitMax', 'updatedAt'
             ])
           ) ||
           (
             isCommunityApproved(communityId)
             && existing().locked == false
+            && areBotsEnabled(communityId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['leaseHolder', 'leaseUntil', 'updatedAt'])
             && (existing().leaseUntil < request.time.toMillis() || existing().leaseHolder == request.auth.uid)
             && incoming().leaseHolder == request.auth.uid
@@ -1125,6 +1179,7 @@ service cloud.firestore {
               && incoming().authorId.matches('^bot_[a-zA-Z0-9_]+$')
               && incoming().visibleAt <= request.time.toMillis() + 3600000
               && !isRoomLocked(communityId)
+              && areBotsEnabled(communityId)
               && (
                 isAdmin() ||
                 isRoomAdmin(communityId) ||
@@ -1164,61 +1219,65 @@ service cloud.firestore {
 
         allow update: if isValidId(communityId) && isValidId(msgId)
           && isVerified()
-          && isValidCommunityMessage(incoming())
           && (
-            (
-              (isCommunityApproved(communityId) || isAdmin())
-              && incoming().authorId == existing().authorId
-              && incoming().createdAt == existing().createdAt
-              && incoming().text == existing().text
-              && incoming().isBot == existing().isBot
-              && incoming().isAdmin == existing().isAdmin
-              && incoming().diff(existing()).affectedKeys().hasOnly(['reactions'])
-            ) ||
             (
               (isAdmin() || isRoomAdmin(communityId))
               && incoming().diff(existing()).affectedKeys().hasOnly(['cancelled'])
               && incoming().cancelled == true
             ) ||
             (
-              (isAdmin() || isRoomAdmin(communityId))
-              && (!('isSystem' in existing()) || existing().isSystem == false)
-              && incoming().authorId == existing().authorId
-              && incoming().authorUsername == existing().authorUsername
-              && incoming().isBot == existing().isBot
-              && incoming().isAdmin == existing().isAdmin
-              && incoming().createdAt == existing().createdAt
-              && incoming().visibleAt == existing().visibleAt
-              && incoming().cancelled == existing().cancelled
-              && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt'])
-              && ('editedAt' in incoming())
-              && incoming().editedAt == request.time
-              && (incoming().text.size() >= 1 || ('imageData' in existing()) || ('signalData' in existing()))
-            ) ||
-            (
-              isCommunityApproved(communityId)
-              && !isRoomLocked(communityId)
-              && existing().authorId == request.auth.uid
-              && existing().isBot == false
-              && (!('isSystem' in existing()) || existing().isSystem == false)
-              && incoming().authorId == existing().authorId
-              && incoming().authorUsername == existing().authorUsername
-              && incoming().isBot == existing().isBot
-              && incoming().isAdmin == existing().isAdmin
-              && incoming().createdAt == existing().createdAt
-              && incoming().visibleAt == existing().visibleAt
+              isValidCommunityMessage(incoming())
               && (
                 (
-                  incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt'])
-                  && incoming().cancelled == existing().cancelled
-                  && ('editedAt' in incoming())
-                  && incoming().editedAt == request.time
-                  && (incoming().text.size() >= 1 || ('imageData' in existing()) || ('signalData' in existing()))
+                  (isCommunityApproved(communityId) || isAdmin() || isRoomAdmin(communityId))
+                  && incoming().authorId == existing().authorId
+                  && incoming().createdAt == existing().createdAt
+                  && incoming().text == existing().text
+                  && incoming().isBot == existing().isBot
+                  && incoming().isAdmin == existing().isAdmin
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['reactions'])
                 ) ||
                 (
-                  incoming().diff(existing()).affectedKeys().hasOnly(['cancelled'])
-                  && incoming().cancelled == true
-                  && incoming().text == existing().text
+                  (isAdmin() || isRoomAdmin(communityId))
+                  && (!('isSystem' in existing()) || existing().isSystem == false)
+                  && incoming().authorId == existing().authorId
+                  && incoming().authorUsername == existing().authorUsername
+                  && incoming().isBot == existing().isBot
+                  && incoming().isAdmin == existing().isAdmin
+                  && incoming().createdAt == existing().createdAt
+                  && incoming().visibleAt == existing().visibleAt
+                  && incoming().cancelled == existing().cancelled
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt'])
+                  && ('editedAt' in incoming())
+                  && incoming().editedAt == request.time
+                  && (incoming().text.size() >= 1 || ('imageData' in existing()) || ('videoUrl' in existing()) || ('signalData' in existing()))
+                ) ||
+                (
+                  isCommunityApproved(communityId)
+                  && !isRoomLocked(communityId)
+                  && existing().authorId == request.auth.uid
+                  && existing().isBot == false
+                  && (!('isSystem' in existing()) || existing().isSystem == false)
+                  && incoming().authorId == existing().authorId
+                  && incoming().authorUsername == existing().authorUsername
+                  && incoming().isBot == existing().isBot
+                  && incoming().isAdmin == existing().isAdmin
+                  && incoming().createdAt == existing().createdAt
+                  && incoming().visibleAt == existing().visibleAt
+                  && (
+                    (
+                      incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt'])
+                      && incoming().cancelled == existing().cancelled
+                      && ('editedAt' in incoming())
+                      && incoming().editedAt == request.time
+                      && (incoming().text.size() >= 1 || ('imageData' in existing()) || ('videoUrl' in existing()) || ('signalData' in existing()))
+                    ) ||
+                    (
+                      incoming().diff(existing()).affectedKeys().hasOnly(['cancelled'])
+                      && incoming().cancelled == true
+                      && incoming().text == existing().text
+                    )
+                  )
                 )
               )
             )

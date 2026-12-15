@@ -3,7 +3,14 @@ import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { BOT_PERSONAS, pickNonRepeatingLines, TOPIC_LINES } from '../src/lib/botContent';
+import {
+  BOT_PERSONAS,
+  normalizeLineKey,
+  pickNonRepeatingLines,
+  STYLE_TOPIC_POOLS,
+  TOPIC_LINES,
+} from '../src/lib/botContent.js';
+import type { BotChatStyle } from '../src/types/index.js';
 
 const CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -126,6 +133,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       livePrice?: string;
       userMessage?: string;
       senderUsername?: string;
+      botChatStyle?: BotChatStyle;
       recentMessages?: Array<{ authorUsername?: string; text?: string }>;
     };
 
@@ -134,6 +142,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const livePrice = sanitizeText(body.livePrice, 32, 'current levels');
     const userMessage = sanitizeText(body.userMessage, 400, '');
     const senderUsername = sanitizeText(body.senderUsername, 48, 'trader');
+    const validStyles = new Set<BotChatStyle>([
+      'casual_friendly',
+      'market_analysis',
+      'trade_banter',
+      'signals_hype',
+      'newbie_qa',
+    ]);
+    const botChatStyle: BotChatStyle = validStyles.has(body.botChatStyle as BotChatStyle)
+      ? (body.botChatStyle as BotChatStyle)
+      : 'casual_friendly';
 
     if (!userMessage) {
       res.status(200).json({ ok: true, skipped: true });
@@ -165,6 +183,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     let replyText = '';
     const apiKey = process.env.GEMINI_API_KEY;
 
+    const recentTexts = new Set<string>(
+      Array.isArray(body.recentMessages)
+        ? body.recentMessages.map((m) => sanitizeText(m.text, 240, '')).filter(Boolean)
+        : []
+    );
+
+    const styleGuidanceMap: Record<BotChatStyle, string> = {
+      casual_friendly:
+        'Tone: casual, warm, friendly peer conversation between traders checking in naturally.',
+      market_analysis:
+        'Tone: calm, observant price-action and liquidity analysis focused on levels and patience.',
+      trade_banter:
+        'Tone: playful intraday desk banter, light humor, quick scalping reactions.',
+      signals_hype:
+        'Tone: upbeat momentum energy, excitement around clean setups and discipline.',
+      newbie_qa:
+        'Tone: supportive mentorship and approachable beginner-friendly answers about risk and charts.',
+    };
+
     if (apiKey && apiKey !== 'MY_GEMINI_API_KEY') {
       try {
         const ai = new GoogleGenAI({
@@ -176,7 +213,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           },
         });
 
-        const prompt = `Recent room chat for ${coin} (live price ${livePrice}):\n${historyLines}\n\n@${senderUsername} just said: "${userMessage}"\n\nReply naturally as @${persona.username} (${persona.style} trader persona).`;
+        const prompt =
+          `Recent room chat for ${coin} (live price ${livePrice}):\n${historyLines}\n\n` +
+          `@${senderUsername} just said: "${userMessage}"\n\n` +
+          `${styleGuidanceMap[botChatStyle]}\n` +
+          `Reply naturally as @${persona.username} (${persona.style} trader persona) directly in response to @${senderUsername}. Do NOT repeat or closely rephrase any line already in recent chat.`;
 
         const response = await ai.models.generateContent({
           model: 'gemini-4-hydrogen',
@@ -185,12 +226,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             systemInstruction:
               `You are @${persona.username}, a regular human trader in an active ${coin} trading chatroom (${persona.style} personality). ` +
-              `Write a single short, natural reply (5 to 18 words, mostly lowercase, casual trader slang like ngl/fr/gm occasionally, maybe one tiny realistic typo once in a while). ` +
-              `Respond directly to what @${senderUsername} said (greetings, questions, price talk, thanks, laughter, or @mentions) using the live ${coin} price ${livePrice} if relevant. ` +
-              `NEVER use hashtags, emojis, bullet lists, or formal phrasing.`,
+              `${styleGuidanceMap[botChatStyle]} ` +
+              `Write a single short, original reply (6 to 20 words, natural lowercase human phrasing, occasional slang like ngl/fr/gm). ` +
+              `Respond directly to what @${senderUsername} said using the live ${coin} price ${livePrice} if relevant. ` +
+              `NEVER repeat or mirror previous messages in the room history. NEVER use hashtags, bullet lists, or robotic AI phrasing.`,
           },
         });
-        replyText = sanitizeText(response.text, 240, '');
+        const candidate = sanitizeText(response.text, 240, '');
+        const normCandidate = normalizeLineKey(candidate);
+        const dup = Array.from(recentTexts).some((r) => normalizeLineKey(r) === normCandidate);
+        if (candidate && !dup) {
+          replyText = candidate;
+        }
       } catch (aiErr) {
         console.warn('[bot-reply] Gemini fallback triggered:', aiErr);
       }
@@ -198,14 +245,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     if (!replyText) {
       const lower = userMessage.toLowerCase();
+      const stylePool = STYLE_TOPIC_POOLS[botChatStyle] || STYLE_TOPIC_POOLS.casual_friendly;
       const pool =
         lower.includes('gm') || lower.includes('hello') || lower.includes('hi') || lower.includes('hey')
-          ? TOPIC_LINES.greetings
+          ? [...TOPIC_LINES.greetings, ...stylePool]
           : lower.includes('thanks') || lower.includes('ty') || lower.includes('nice')
-            ? TOPIC_LINES.reactions
-            : TOPIC_LINES.priceTalk;
-      const picked = pickNonRepeatingLines(pool, 1, new Set(), { coin, price: livePrice });
-      replyText = picked[0] || `watching ${coin} around ${livePrice} ngl`;
+            ? [...TOPIC_LINES.reactions, ...stylePool]
+            : stylePool;
+      const picked = pickNonRepeatingLines(pool, 1, recentTexts, { coin, price: livePrice });
+      replyText = picked[0] || `keeping an eye on ${coin} near ${livePrice} right now`;
     }
 
     res.status(200).json({

@@ -1,26 +1,26 @@
-# Security Specification & Red-Team Invariants — TomXTrade
+# Security Specification & Red-Team Invariants — PhantomTradex
 
 ## Core Security Invariants (Pure Client SDK + Hardened Security Rules)
 1. **Default Deny & PII Isolation**:
    - Global `/{document=**}` defaults to `allow read, write: if false`.
    - User balances & email live under `/users/{uid}/private/wallet`, readable strictly by `isOwner(uid) || isAdmin()`.
    - Senders never gain read access to another user's private wallet during P2P transfers; atomic pairing is verified via `getAfter()` + `get()`.
-2. **One-Time $100 Starting Bonus**:
-   - `/users/{uid}/private/wallet` `create` is allowed once only when `!exists(wallet)` and forces exact values: `mainBalance == 100`, `tradeProfitBalance == 0`, `bonusClaimed == true`, `totalDeposited == 0`, `totalWithdrawn == 0`, paired with `/users/{uid}` `existsAfter`.
-   - Subsequent logins never overwrite balances or re-trigger the bonus.
+2. **Legacy Wallet Self-Repair & Zero Balance Inflation**:
+   - `/users/{uid}/private/wallet` `create` starts at `0` balances and `bonusClaimed == false`.
+   - Legacy wallet schema repair strictly preserves existing `mainBalance`, `tradeProfitBalance`, `totalDeposited`, `totalWithdrawn`, `bonusClaimed`, and deposit addresses.
 3. **Atomic Financial Transitions**:
-   - **P2P Transfers (`/transfers/{transferId}`)**: Both sender debit and receiver credit must execute inside the same transaction/batch; `senderDecrease == tr.amount`, `receiverIncrease == tr.amount`, and `senderAfter.mainBalance >= 0`.
-   - **Main <-> Profit Swap**: Total `(mainBalance + tradeProfitBalance)` stays strictly constant and both sides stay `>= 0`.
+   - **P2P Transfers (`/transfers/{transferId}`)**: Both sender debit and receiver credit execute atomically; `senderDecrease == tr.amount`, `receiverIncrease == tr.amount`, and `senderAfter.mainBalance >= 0`.
+   - **Trade Settlements & Profit Swaps**: Trade payouts credit strictly `tradeProfitBalance`. Swapping `tradeProfitBalance` -> `mainBalance` always charges admin-configured `gasFee + swapFeePct%` strictly from `mainBalance`.
    - **Withdrawals**: Paired `withdrawals/{wdId}` (`status == 'pending'`, `totalHold == amount + fee`) deducts exact `totalHold` from `mainBalance` (`>= 0`).
-   - **Trades**: Opening a position deducts exact `(marginUsed + fee)` with `mainBalance >= 0`; closing settles released margin + bounded realized PnL; editing TP/SL cannot mutate entryPrice, sizeUsd, or marginUsed.
+   - **Trades**: Opening a position deducts exact `(marginUsed + fee)` with `mainBalance >= 0`; closing settles released margin + bounded realized PnL into `tradeProfitBalance`.
 4. **Admin-Only Authority**:
-   - Identified via verified Owner email (`matteower54@gmail.com`) or membership in `/admins/{uid}`.
-   - Deposit/withdrawal approvals & rejections, KYC reviews, manual balance adjustments, role changes, user bans/freezes, coins, screenshots, platform settings, broadcasts, and audit logs require `isAdmin()`.
-5. **Community Isolation & Bot Lease Controls**:
+   - Identified via verified Owner emails (`janny.will19@gmail.com`, `goal51510@gmail.com`), membership in `/admins/{uid}`, or trusted user role (`admin`/`owner`).
+   - Deposit/withdrawal approvals & rejections, KYC reviews, manual balance adjustments, role changes, user bans/freezes, coins, screenshots, platform settings, direct/broadcast popups, and audit logs require `isAdmin()`.
+5. **Community Isolation, Media & Bot Controls**:
    - Kicked members are denied `get` and `list` on messages and room member lists.
-   - Locked rooms reject non-admin messages and reject bot inserts.
-   - Human messages enforce `authorId == request.auth.uid`, `isBot == false`, `text.size() <= 1000`, `imageData.size() <= 350000`, and `createdAt == request.time`.
-   - Bot-authored messages (`authorId` matching `^bot_[a-zA-Z0-9_]+$`, `isBot == true`) are permitted ONLY from site admins, room admins, or the active single-client `leaseHolder` while `leaseUntil >= request.time.toMillis()`.
+   - Locked rooms and rooms with `botsEnabled == false` reject bot inserts.
+   - Human messages enforce `authorId == request.auth.uid`, `isBot == false`, `text.size() <= 1000`, `imageData.size() <= 500000`, `videoUrl.size() <= 850000`, and `createdAt == request.time`.
+   - Site admins and room admins (`isRoomAdmin`, verified via room member doc or user membership doc) can toggle bots, manage rules, and edit/delete messages.
 
 ## Dirty Dozen Attack Payloads (Expected: DENY)
 1. Unauthenticated read of `/users/u1/private/wallet`.

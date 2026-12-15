@@ -31,7 +31,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 function getConfiguredOwnerEmails(): string[] {
-  const raw = import.meta.env.VITE_OWNER_EMAIL || 'janny.will19@gmail.com';
+  const raw = import.meta.env.VITE_OWNER_EMAIL || 'janny.will19@gmail.com,goal51510@gmail.com';
   return String(raw)
     .split(',')
     .map((e) => e.trim().toLowerCase())

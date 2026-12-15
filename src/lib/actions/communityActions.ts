@@ -22,16 +22,18 @@ import { callApi } from '../apiClient';
 import { computeRequiredBalanceUsd } from '../signalScenario';
 import {
   BOT_PERSONAS,
+  buildBotConversationBatch,
   buildCongratsReplyPool,
   buildProfitScreenshotCaption,
   makeDefaultScreenshotDataUrl,
   pickNonRepeatingLines,
+  STYLE_TOPIC_POOLS,
   TOPIC_LINES,
 } from '../botContent';
 import { findCatalogCommunity } from '../communityCatalog';
 import { getSeededCommunityCounts } from '../communityCounts';
 import { db } from '../firebase';
-import type { CommunityRuleItem, CommunitySystemEvent } from '../../types';
+import type { BotChatStyle, CommunityRuleItem, CommunitySystemEvent } from '../../types';
 import {
   asActionError,
   createNotification,
@@ -139,14 +141,17 @@ export async function ensureRoom(params: {
       { id: 'rule_2', title: 'Manage your own risk', body: 'Verify entries, leverage, and stop-loss levels before trading.', updatedAtMs: Date.now() },
       { id: 'rule_3', title: 'Zero spam or phishing', body: 'No external referral links, impersonation, or unsolicited DMs.', updatedAtMs: Date.now() },
     ];
+    const catalog = findCatalogCommunity(communityId);
     await setDoc(roomRef, {
       id: communityId,
-      name: sanitizeText(params.name, 80, communityId),
-      coin: sanitizeText(params.coin, 24, 'BTC'),
-      category: sanitizeText(params.category, 32, 'Majors'),
-      badgeColor: sanitizeText(params.badgeColor, 20, '#AB9FF2'),
-      description: sanitizeText(params.description, 240, ''),
+      name: sanitizeText(params.name || catalog?.name, 80, communityId),
+      coin: sanitizeText(params.coin || catalog?.coin, 24, 'BTC'),
+      category: sanitizeText(params.category || catalog?.category, 32, 'Majors'),
+      badgeColor: sanitizeText(params.badgeColor || catalog?.badgeColor, 20, '#AB9FF2'),
+      description: sanitizeText(params.description || catalog?.description, 240, ''),
       locked: false,
+      botsEnabled: true,
+      botChatStyle: 'casual_friendly',
       memberBase: seed.memberBase,
       onlineBase: seed.onlineBase,
       botCount: 24,
@@ -165,6 +170,87 @@ export async function ensureRoom(params: {
   }
 }
 
+export async function setCommunityBotSettings(params: {
+  communityId: string;
+  botsEnabled?: boolean;
+  botChatStyle?: BotChatStyle;
+  name?: string;
+  coin?: string;
+  category?: string;
+  badgeColor?: string;
+  description?: string;
+}): Promise<{ botsEnabled: boolean; botChatStyle: BotChatStyle; cancelledCount: number }> {
+  try {
+    const user = requireAuthUser();
+    const communityId = sanitizeId(params.communityId, 'community');
+    const validStyles = new Set<BotChatStyle>([
+      'casual_friendly',
+      'market_analysis',
+      'trade_banter',
+      'signals_hype',
+      'newbie_qa',
+    ]);
+
+    await ensureRoom({
+      communityId,
+      name: params.name,
+      coin: params.coin,
+      category: params.category,
+      badgeColor: params.badgeColor,
+      description: params.description,
+    });
+
+    const roomRef = doc(db, 'communities_state', communityId);
+    const [roomSnap, userSnap] = await Promise.all([
+      getDoc(roomRef),
+      getDoc(doc(db, 'users', user.uid)),
+    ]);
+    const actorUsername = String(userSnap.data()?.username || 'Admin');
+    const existing = roomSnap.data() || {};
+
+    const nextEnabled =
+      typeof params.botsEnabled === 'boolean'
+        ? params.botsEnabled
+        : existing.botsEnabled !== false;
+    const nextStyle: BotChatStyle = validStyles.has(params.botChatStyle as BotChatStyle)
+      ? (params.botChatStyle as BotChatStyle)
+      : validStyles.has(existing.botChatStyle as BotChatStyle)
+        ? (existing.botChatStyle as BotChatStyle)
+        : 'casual_friendly';
+
+    await updateDoc(roomRef, {
+      botsEnabled: nextEnabled,
+      botChatStyle: nextStyle,
+      updatedAt: serverTimestamp(),
+    });
+
+    let cancelledCount = 0;
+    if (!nextEnabled) {
+      cancelledCount = await cancelPendingBotMessages(communityId).catch(() => 0);
+    }
+
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername: actorUsername,
+        action: 'update_community_bot_settings',
+        targetId: communityId,
+        details: `Bots ${nextEnabled ? 'ON' : 'OFF'}, style=${nextStyle} in ${communityId}`,
+      }),
+      pushAdminFeed({
+        category: 'community',
+        actorUid: user.uid,
+        actorUsername: actorUsername,
+        summary: `@${actorUsername} set bot chat ${nextEnabled ? 'ON' : 'OFF'} (${nextStyle}) in ${communityId}`,
+      }),
+    ]);
+
+    return { botsEnabled: nextEnabled, botChatStyle: nextStyle, cancelledCount };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export async function saveCommunityRules(params: {
   communityId: string;
   rulesList: Array<{ id?: string; title: string; body: string }>;
@@ -172,6 +258,7 @@ export async function saveCommunityRules(params: {
   try {
     const user = requireAuthUser();
     const communityId = sanitizeId(params.communityId, 'community');
+    await ensureRoom({ communityId });
     const userSnap = await getDoc(doc(db, 'users', user.uid));
     const actorUsername = String(userSnap.data()?.username || 'Admin');
 
@@ -271,6 +358,8 @@ export async function saveCommunityScreenshotProfitRange(params: {
         badgeColor: sanitizeText(params.badgeColor || catItem?.badgeColor, 20, '#AB9FF2'),
         description: sanitizeText(params.description || catItem?.description, 240, ''),
         locked: false,
+        botsEnabled: true,
+        botChatStyle: 'casual_friendly',
         memberBase: seed.memberBase,
         onlineBase: seed.onlineBase,
         botCount: 24,
@@ -728,6 +817,8 @@ export async function addMemberToCommunity(params: {
           id: communityId,
           name: roomName,
           locked: false,
+          botsEnabled: true,
+          botChatStyle: 'casual_friendly',
           memberBase: seed.memberBase + 1,
           onlineBase: seed.onlineBase,
           botCount: 25,
@@ -911,30 +1002,44 @@ export async function ambientTopup(params: {
     const coin = sanitizeText(params.coin, 24, 'BTC');
     const livePrice = sanitizeText(params.livePrice, 32, 'current levels');
     const roomRef = doc(db, 'communities_state', communityId);
+    const validStyles = new Set<BotChatStyle>([
+      'casual_friendly',
+      'market_analysis',
+      'trade_banter',
+      'signals_hype',
+      'newbie_qa',
+    ]);
 
     const now = Date.now();
-    const acquired = await runTransaction(db, async (tx) => {
+    const leaseState = await runTransaction(db, async (tx) => {
       const roomSnap = await tx.get(roomRef);
-      if (!roomSnap.exists()) return false;
+      if (!roomSnap.exists()) return { acquired: false, style: 'casual_friendly' as BotChatStyle };
       const room = roomSnap.data();
-      if (room.locked) return false;
-      if (Number(room.leaseUntil || 0) >= now && room.leaseHolder !== user.uid) return false;
+      if (room.locked || room.botsEnabled === false) {
+        return { acquired: false, style: 'casual_friendly' as BotChatStyle };
+      }
+      if (Number(room.leaseUntil || 0) >= now && room.leaseHolder !== user.uid) {
+        return { acquired: false, style: 'casual_friendly' as BotChatStyle };
+      }
       tx.update(roomRef, {
         leaseHolder: user.uid,
         leaseUntil: now + 40_000,
         updatedAt: serverTimestamp(),
       });
-      return true;
+      const style: BotChatStyle = validStyles.has(room.botChatStyle as BotChatStyle)
+        ? (room.botChatStyle as BotChatStyle)
+        : 'casual_friendly';
+      return { acquired: true, style };
     });
 
-    if (!acquired) return { scheduled: 0 };
+    if (!leaseState.acquired) return { scheduled: 0 };
 
     const recentSnap = await getDocs(
       query(
         collection(db, 'communities_state', communityId, 'messages'),
         where('cancelled', '==', false),
         orderBy('createdAt', 'desc'),
-        limit(30)
+        limit(40)
       )
     );
 
@@ -944,31 +1049,46 @@ export async function ambientTopup(params: {
     if (futureBots.length >= 2) return { scheduled: 0 };
 
     const recentTexts = new Set(recentSnap.docs.map((d) => String(d.data().text || '')));
-    const lines = pickNonRepeatingLines(TOPIC_LINES.priceTalk, 4, recentTexts, {
+    const scheduled = buildBotConversationBatch({
+      style: leaseState.style,
+      count: 4,
+      recentlyUsed: recentTexts,
       coin,
       price: livePrice,
     });
-    const bots = [...BOT_PERSONAS].sort(() => Math.random() - 0.5).slice(0, lines.length);
 
+    if (scheduled.length === 0) return { scheduled: 0 };
+
+    const msgsCol = collection(db, 'communities_state', communityId, 'messages');
+    const msgRefs = scheduled.map(() => doc(msgsCol));
     const batch = writeBatch(db);
     let offset = 2500;
-    for (let i = 0; i < lines.length; i++) {
+    for (let i = 0; i < scheduled.length; i++) {
       offset += 5000 + Math.floor(Math.random() * 6500);
-      const bot = bots[i];
-      batch.set(doc(collection(db, 'communities_state', communityId, 'messages')), {
-        authorId: bot.id,
-        authorUsername: bot.username,
+      const item = scheduled[i];
+      const replyTarget =
+        typeof item.replyToIndex === 'number' && scheduled[item.replyToIndex]
+          ? {
+              id: msgRefs[item.replyToIndex].id,
+              authorUsername: scheduled[item.replyToIndex].persona.username,
+              text: scheduled[item.replyToIndex].text.slice(0, 140),
+            }
+          : null;
+      batch.set(msgRefs[i], {
+        authorId: item.persona.id,
+        authorUsername: item.persona.username,
         authorAvatar: '',
         isAdmin: false,
         isBot: true,
-        text: lines[i],
+        text: item.text,
+        ...(replyTarget ? { replyTo: replyTarget } : {}),
         visibleAt: now + offset,
         cancelled: false,
         createdAt: serverTimestamp(),
       });
     }
     await batch.commit();
-    return { scheduled: lines.length };
+    return { scheduled: scheduled.length };
   } catch {
     return { scheduled: 0 };
   }
@@ -985,6 +1105,24 @@ export async function triggerAiBotReply(params: {
   try {
     const user = requireAuthUser();
     const communityId = sanitizeId(params.communityId, 'community');
+    const roomRef = doc(db, 'communities_state', communityId);
+    const preRoomSnap = await getDoc(roomRef);
+    const preRoom = preRoomSnap.data();
+    if (!preRoomSnap.exists() || preRoom?.locked || preRoom?.botsEnabled === false) {
+      return;
+    }
+
+    const validStyles = new Set<BotChatStyle>([
+      'casual_friendly',
+      'market_analysis',
+      'trade_banter',
+      'signals_hype',
+      'newbie_qa',
+    ]);
+    const botChatStyle: BotChatStyle = validStyles.has(preRoom?.botChatStyle as BotChatStyle)
+      ? (preRoom?.botChatStyle as BotChatStyle)
+      : 'casual_friendly';
+
     const resp = await callApi<{
       ok?: boolean;
       skipped?: boolean;
@@ -999,6 +1137,7 @@ export async function triggerAiBotReply(params: {
         livePrice: params.livePrice,
         userMessage: params.userMessage,
         senderUsername: params.senderUsername,
+        botChatStyle,
         recentMessages: params.recentMessages,
       },
       { includeRequestId: false, retries: 0 }
@@ -1008,12 +1147,13 @@ export async function triggerAiBotReply(params: {
       return;
     }
 
-    const roomRef = doc(db, 'communities_state', communityId);
     const now = Date.now();
-    // Acquire brief lease for write authorization if room is open (admins also pass rules directly)
+    // Acquire brief lease for write authorization if room is open and bots are enabled
     const canPost = await runTransaction(db, async (tx) => {
       const rSnap = await tx.get(roomRef);
-      if (!rSnap.exists() || rSnap.data().locked) return false;
+      if (!rSnap.exists() || rSnap.data().locked || rSnap.data().botsEnabled === false) {
+        return false;
+      }
       const r = rSnap.data();
       if (Number(r.leaseUntil || 0) < now || r.leaseHolder === user.uid) {
         tx.update(roomRef, {
@@ -1071,12 +1211,8 @@ export async function adminToggleLock(
     const uSnap = await getDoc(doc(db, 'users', user.uid));
     const adminUsername = String(uSnap.data()?.username || 'Admin');
 
-    const roomSnap = await getDoc(roomRef);
-    if (roomSnap.exists()) {
-      await updateDoc(roomRef, { locked, updatedAt: serverTimestamp() });
-    } else {
-      await setDoc(roomRef, { id: communityId, locked, updatedAt: serverTimestamp() }, { merge: true });
-    }
+    await ensureRoom({ communityId });
+    await updateDoc(roomRef, { locked, updatedAt: serverTimestamp() });
 
     let cancelledCount = 0;
     if (locked) {
@@ -1109,6 +1245,7 @@ export async function adminClearChat(communityIdRaw: string): Promise<{ cleared:
   try {
     const user = requireAuthUser();
     const communityId = sanitizeId(communityIdRaw, 'community');
+    await ensureRoom({ communityId });
     const roomRef = doc(db, 'communities_state', communityId);
     const uSnap = await getDoc(doc(db, 'users', user.uid));
     const adminUsername = String(uSnap.data()?.username || 'Admin');
@@ -1121,7 +1258,7 @@ export async function adminClearChat(communityIdRaw: string): Promise<{ cleared:
     for (const d of snap.docs) {
       batch.update(d.ref, { cancelled: true });
     }
-    batch.set(roomRef, { pinnedMessage: null, updatedAt: serverTimestamp() }, { merge: true });
+    batch.update(roomRef, { pinnedMessage: null, updatedAt: serverTimestamp() });
     await batch.commit();
 
     await Promise.all([
@@ -1151,22 +1288,22 @@ export async function adminPinMessage(communityIdRaw: string, messageIdRaw: stri
     requireAuthUser();
     const communityId = sanitizeId(communityIdRaw, 'community');
     const messageId = sanitizeId(messageIdRaw, 'message');
+    await ensureRoom({ communityId });
     const roomRef = doc(db, 'communities_state', communityId);
     const msgSnap = await getDoc(doc(db, 'communities_state', communityId, 'messages', messageId));
     if (!msgSnap.exists()) throw new Error('Message not found.');
     const m = msgSnap.data();
-    await setDoc(
-      roomRef,
-      {
-        pinnedMessage: {
-          id: messageId,
-          authorUsername: String(m.authorUsername || 'Admin'),
-          text: String(m.text || '').slice(0, 200),
-        },
-        updatedAt: serverTimestamp(),
+    const pinPreview =
+      String(m.text || '').trim() ||
+      (m.videoUrl ? 'Video attachment' : m.imageData ? 'Photo attachment' : 'Pinned message');
+    await updateDoc(roomRef, {
+      pinnedMessage: {
+        id: messageId,
+        authorUsername: String(m.authorUsername || 'Admin'),
+        text: pinPreview.slice(0, 200),
       },
-      { merge: true }
-    );
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
     throw asActionError(err);
   }
@@ -1176,11 +1313,11 @@ export async function adminUnpinMessage(communityIdRaw: string): Promise<void> {
   try {
     requireAuthUser();
     const communityId = sanitizeId(communityIdRaw, 'community');
-    await setDoc(
-      doc(db, 'communities_state', communityId),
-      { pinnedMessage: null, updatedAt: serverTimestamp() },
-      { merge: true }
-    );
+    await ensureRoom({ communityId });
+    await updateDoc(doc(db, 'communities_state', communityId), {
+      pinnedMessage: null,
+      updatedAt: serverTimestamp(),
+    });
   } catch (err) {
     throw asActionError(err);
   }
@@ -1193,10 +1330,11 @@ async function resolveMessageManagePermission(params: {
   msgData: Record<string, unknown>;
   roomData?: Record<string, unknown>;
 }): Promise<{ isManager: boolean; actorUsername: string }> {
-  const [userSnap, adminSnap, memberSnap] = await Promise.all([
+  const [userSnap, adminSnap, memberSnap, membershipSnap] = await Promise.all([
     getDoc(doc(db, 'users', params.uid)),
     getDoc(doc(db, 'admins', params.uid)),
     getDoc(doc(db, 'communities_state', params.communityId, 'members', params.uid)),
+    getDoc(doc(db, 'users', params.uid, 'memberships', params.communityId)),
   ]);
 
   const userData = userSnap.data();
@@ -1209,8 +1347,13 @@ async function resolveMessageManagePermission(params: {
     userRole === 'owner';
 
   const memberData = memberSnap.data();
+  const userMemData = membershipSnap.data();
   const isRoomAdmin =
-    memberSnap.exists() && memberData?.status === 'approved' && memberData?.role === 'admin';
+    (memberSnap.exists() && memberData?.status === 'approved' && memberData?.role === 'admin') ||
+    (membershipSnap.exists() && userMemData?.status === 'approved' && userMemData?.role === 'admin');
+  const isApprovedMember =
+    (memberSnap.exists() && memberData?.status === 'approved') ||
+    (membershipSnap.exists() && userMemData?.status === 'approved');
 
   if (params.msgData.isSystem) {
     throw new Error('System notices cannot be edited or deleted.');
@@ -1225,7 +1368,7 @@ async function resolveMessageManagePermission(params: {
     throw new Error('You can only edit or delete your own messages.');
   }
 
-  if (!memberSnap.exists() || memberData?.status !== 'approved') {
+  if (!isApprovedMember) {
     throw new Error('Only approved community members can edit or delete messages.');
   }
 
@@ -1264,7 +1407,8 @@ export async function editCommunityMessage(params: {
       roomData,
     });
 
-    const hasAttachment = Boolean(msgData.imageData) || Boolean(msgData.signalData);
+    const hasAttachment =
+      Boolean(msgData.imageData) || Boolean(msgData.videoUrl) || Boolean(msgData.signalData);
     if (!cleanText && !hasAttachment) {
       throw new Error('Message text cannot be empty.');
     }
@@ -1274,19 +1418,15 @@ export async function editCommunityMessage(params: {
       editedAt: serverTimestamp(),
     });
 
-    if (roomData?.pinnedMessage?.id === messageId) {
-      await setDoc(
-        roomRef,
-        {
-          pinnedMessage: {
-            id: messageId,
-            authorUsername: String(msgData.authorUsername || 'Admin'),
-            text: cleanText.slice(0, 200),
-          },
-          updatedAt: serverTimestamp(),
+    if (roomSnap.exists() && roomData?.pinnedMessage?.id === messageId) {
+      await updateDoc(roomRef, {
+        pinnedMessage: {
+          id: messageId,
+          authorUsername: String(msgData.authorUsername || 'Admin'),
+          text: cleanText.slice(0, 200),
         },
-        { merge: true }
-      ).catch(() => {});
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
 
     if (isManager && msgData.authorId !== user.uid) {
@@ -1341,12 +1481,11 @@ export async function deleteCommunityMessage(params: {
       }
     }
 
-    if (roomData?.pinnedMessage?.id === messageId) {
-      await setDoc(
-        roomRef,
-        { pinnedMessage: null, updatedAt: serverTimestamp() },
-        { merge: true }
-      ).catch(() => {});
+    if (roomSnap.exists() && roomData?.pinnedMessage?.id === messageId) {
+      await updateDoc(roomRef, {
+        pinnedMessage: null,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
     }
 
     if (isManager && msgData.authorId !== user.uid) {
@@ -1410,6 +1549,9 @@ export async function adminBotAction(params: {
 
     if (room.locked) {
       throw new Error('Group is locked. Open the group before triggering community activity.');
+    }
+    if (room.botsEnabled === false) {
+      throw new Error('Bot chatting is currently switched OFF for this community. Turn Bot Chat ON in Community Settings first.');
     }
 
     const recentTexts = await getRecentRoomTexts(communityId);
@@ -1586,8 +1728,10 @@ export async function adminBotAction(params: {
 
       const totalToSchedule =
         params.botAction === 'drop_screenshot' ? Math.min(count, 20) : Math.min(count, 40);
+      const activeStyle = (room.botChatStyle as BotChatStyle) || 'casual_friendly';
+      const styleLines = STYLE_TOPIC_POOLS[activeStyle] || STYLE_TOPIC_POOLS.casual_friendly;
       const chatterPool = pickNonRepeatingLines(
-        [...TOPIC_LINES.priceTalk, ...TOPIC_LINES.reactions],
+        [...styleLines, ...TOPIC_LINES.priceTalk, ...TOPIC_LINES.reactions],
         totalToSchedule,
         recentTexts,
         { coin, price: livePrice }
@@ -1818,7 +1962,7 @@ export async function adminDropSignal(params: {
     }
 
     const roomSnap = await getDoc(roomRef);
-    if (!roomSnap.data()?.locked) {
+    if (!roomSnap.data()?.locked && roomSnap.data()?.botsEnabled !== false) {
       const coin = pair.split('/')[0];
       const rxLines = pickNonRepeatingLines(TOPIC_LINES.signalReactions, 2, new Set(), {
         coin,
@@ -2156,6 +2300,8 @@ export async function reviewCommunityJoinRequest(params: {
             id: communityId,
             name: roomName,
             locked: false,
+            botsEnabled: true,
+            botChatStyle: 'casual_friendly',
             memberBase: seed.memberBase + (decision === 'approved' ? 1 : 0),
             onlineBase: seed.onlineBase,
             botCount: 25,

@@ -284,6 +284,8 @@
         "senderRole": { "type": "string", "enum": ["admin", "system"] },
         "senderUsername": { "type": "string", "maxLength": 48 },
         "adminUid": { "type": "string", "maxLength": 128 },
+        "severity": { "type": "string", "enum": ["info", "warning", "alert", "critical"] },
+        "isPopup": { "type": "boolean" },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -301,6 +303,11 @@
         "badgeColor": { "type": "string", "maxLength": 20 },
         "description": { "type": "string", "maxLength": 240 },
         "locked": { "type": "boolean" },
+        "botsEnabled": { "type": "boolean" },
+        "botChatStyle": {
+          "type": "string",
+          "enum": ["casual_friendly", "market_analysis", "trade_banter", "signals_hype", "newbie_qa"]
+        },
         "memberBase": { "type": "number" },
         "onlineBase": { "type": "number" },
         "botCount": { "type": "number" },
@@ -352,7 +359,10 @@
         "targetUid": { "type": "string", "maxLength": 128 },
         "targetUsername": { "type": "string", "maxLength": 48 },
         "text": { "type": "string", "maxLength": 1000 },
+        "mediaType": { "type": "string", "enum": ["text", "image", "video", "signal", "system"] },
         "imageData": { "type": "string", "maxLength": 500000 },
+        "videoUrl": { "type": "string", "maxLength": 850000 },
+        "videoName": { "type": "string", "maxLength": 160 },
         "replyTo": { "type": "object" },
         "reactions": { "type": "object" },
         "signalData": { "type": "object" },

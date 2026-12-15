@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Award,
+  Bot,
   Check,
   Clock,
   ExternalLink,
@@ -41,15 +42,17 @@ import {
   reviewCommunityJoinRequest,
   saveCommunityRules,
   saveCommunityScreenshotProfitRange,
+  setCommunityBotSettings,
   syncCommunityBots,
 } from '../../lib/actions/communityActions';
+import { BOT_CHAT_STYLES } from '../../lib/botContent';
 import { COMMUNITY_CATEGORIES, COMMUNITY_CATALOG } from '../../lib/communityCatalog';
 import { getCommunityCounts } from '../../lib/communityCounts';
 import { db } from '../../lib/firebase';
 import { handleFirestoreError, OperationType } from '../../lib/firestoreErrors';
 import { formatDateTime, formatUsd } from '../../lib/format';
 import { computeRequiredBalanceUsd } from '../../lib/signalScenario';
-import type { CommunityMember, CommunityState } from '../../types';
+import type { BotChatStyle, CommunityMember, CommunityState } from '../../types';
 
 interface AdminRoomsManagerProps {
   isSiteAdmin: boolean;
@@ -400,6 +403,47 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
       showToast('Chat messages cleared.', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to clear chat.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleBots = async () => {
+    if (!selectedRoomMeta) return;
+    setBusy(true);
+    try {
+      await ensureRoom();
+      const nextEnabled = selectedRoomState?.botsEnabled === false;
+      const res = await setCommunityBotSettings({
+        communityId: selectedRoomMeta.id,
+        botsEnabled: nextEnabled,
+      });
+      showToast(
+        nextEnabled
+          ? `Bot chatting turned ON for ${selectedRoomMeta.name}.`
+          : `Bot chatting turned OFF${res.cancelledCount ? ` (${res.cancelledCount} queued messages cancelled)` : ''}.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update bot status.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleChangeBotStyle = async (style: BotChatStyle) => {
+    if (!selectedRoomMeta) return;
+    setBusy(true);
+    try {
+      await ensureRoom();
+      await setCommunityBotSettings({
+        communityId: selectedRoomMeta.id,
+        botChatStyle: style,
+      });
+      const label = BOT_CHAT_STYLES.find((s) => s.id === style)?.label || style;
+      showToast(`Bot conversation style set to ${label}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update conversation style.', 'error');
     } finally {
       setBusy(false);
     }
@@ -901,7 +945,9 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                 </h3>
               </div>
               <span className="text-xs text-zinc-400 font-mono-tabular">
-                {selectedRoomState?.locked ? 'Locked' : 'Open'} · {roomCounts.membersCount} total members
+                {selectedRoomState?.locked ? 'Locked' : 'Open'} ·{' '}
+                {selectedRoomState?.botsEnabled === false ? 'Bots OFF' : 'Bots ON'} ·{' '}
+                {roomCounts.membersCount} total members
               </span>
             </div>
 
@@ -932,8 +978,22 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
               <button
                 type="button"
                 disabled={busy}
+                onClick={() => void handleToggleBots()}
+                className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
+                  selectedRoomState?.botsEnabled === false
+                    ? 'bg-zinc-800 border border-zinc-700 text-zinc-300'
+                    : 'bg-[#22C55E]/15 text-[#4ADE80] border border-[#22C55E]/35'
+                }`}
+              >
+                <Bot className="w-3.5 h-3.5" />
+                <span>{selectedRoomState?.botsEnabled === false ? 'Bots: OFF (Turn ON)' : 'Bots: ON (Turn OFF)'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={busy || selectedRoomState?.botsEnabled === false}
                 onClick={() => void handleBotAction('say_active')}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40"
               >
                 <MessageSquare className="w-3.5 h-3.5 text-[#AB9FF2]" />
                 <span>Say Active</span>
@@ -941,9 +1001,9 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
 
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || selectedRoomState?.botsEnabled === false}
                 onClick={() => void handleBotAction('congratulate')}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5"
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40"
               >
                 <Award className="w-3.5 h-3.5 text-[#AB9FF2]" />
                 <span>Congratulate</span>
@@ -951,9 +1011,9 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
 
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || selectedRoomState?.botsEnabled === false}
                 onClick={() => void handleBotAction('drop_screenshot', 20)}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5"
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40"
               >
                 <ImagePlus className="w-3.5 h-3.5" />
                 <span>Drop Screenshot (20)</span>
@@ -961,9 +1021,9 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
 
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || selectedRoomState?.botsEnabled === false}
                 onClick={() => void handleBotAction('drop_all', 40)}
-                className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5"
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#22C55E]/15 text-[#22C55E] border border-[#22C55E]/30 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40"
               >
                 <Zap className="w-3.5 h-3.5" />
                 <span>Drop All (40)</span>
@@ -979,7 +1039,7 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                 />
                 <button
                   type="button"
-                  disabled={busy || !welcomeTarget.trim().replace(/^@/, '')}
+                  disabled={busy || selectedRoomState?.botsEnabled === false || !welcomeTarget.trim().replace(/^@/, '')}
                   onClick={() =>
                     void handleBotAction('welcome_user', 6, welcomeTarget.trim().replace(/^@/, ''))
                   }
@@ -999,6 +1059,29 @@ export const AdminRoomsManager: React.FC<AdminRoomsManagerProps> = ({
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>{confirmClear ? 'Tap again to confirm clear' : 'Clear Chat'}</span>
               </button>
+            </div>
+
+            <div className="pt-3 border-t border-[#23232F] grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+              <div>
+                <h4 className="text-xs font-semibold text-white">Bot Conversation Style</h4>
+                <p className="text-[11px] text-zinc-400">
+                  {BOT_CHAT_STYLES.find(
+                    (s) => s.id === (selectedRoomState?.botChatStyle || 'casual_friendly')
+                  )?.description}
+                </p>
+              </div>
+              <select
+                value={selectedRoomState?.botChatStyle || 'casual_friendly'}
+                disabled={busy}
+                onChange={(e) => void handleChangeBotStyle(e.target.value as BotChatStyle)}
+                className="min-h-[40px] rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs text-white focus:outline-none focus:border-[#AB9FF2]"
+              >
+                {BOT_CHAT_STYLES.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <form

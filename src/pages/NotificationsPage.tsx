@@ -167,6 +167,19 @@ export const NotificationsPage: React.FC = () => {
                         </span>
                       </>
                     )}
+                    {item.severity && item.severity !== 'info' && (
+                      <span
+                        className={`px-2 py-0.5 rounded-lg border text-[10px] font-bold uppercase shrink-0 ${
+                          item.severity === 'critical'
+                            ? 'bg-red-500/15 border-red-500/40 text-red-300'
+                            : item.severity === 'alert'
+                              ? 'bg-orange-500/15 border-orange-500/40 text-orange-300'
+                              : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                        }`}
+                      >
+                        {item.severity}
+                      </span>
+                    )}
                     {item.uid === 'ALL' && (
                       <span className="text-[11px] font-medium text-[#AB9FF2] shrink-0">
                         Announcement

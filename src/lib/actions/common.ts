@@ -3,7 +3,7 @@ import type { User } from 'firebase/auth';
 import { auth, db } from '../firebase';
 import { friendlyErrorMessage } from '../firestoreErrors';
 
-import type { PlatformSettings } from '../../types';
+import type { NotificationSeverity, PlatformSettings } from '../../types';
 
 const LEGACY_CRYPTO_ADDR_RE = /^(0x71c|VIRT-)/i;
 const LEGACY_CRYPTO_NET_RE = /(erc-20|trc-20|virtual practice|virtual desk)/i;
@@ -184,7 +184,7 @@ export const DEFAULT_COINS = [
 ];
 
 export function getOwnerEmails(): string[] {
-  const raw = import.meta.env.VITE_OWNER_EMAIL || 'janny.will19@gmail.com';
+  const raw = import.meta.env.VITE_OWNER_EMAIL || 'janny.will19@gmail.com,goal51510@gmail.com';
   return String(raw)
     .split(',')
     .map((e) => e.trim().toLowerCase())
@@ -235,17 +235,29 @@ export async function createNotification(params: {
   title: string;
   message: string;
   type: string;
+  severity?: NotificationSeverity;
+  isPopup?: boolean;
   link?: string;
   communityId?: string;
   opRef?: string;
+  fromLabel?: string;
+  senderRole?: 'admin' | 'system';
+  senderUsername?: string;
+  adminUid?: string;
 }): Promise<void> {
   await addDoc(collection(db, 'notifications'), {
     uid: params.uid,
     title: params.title.slice(0, 120),
     message: params.message.slice(0, 500),
     type: params.type.slice(0, 48),
+    ...(params.severity ? { severity: params.severity } : {}),
+    ...(typeof params.isPopup === 'boolean' ? { isPopup: params.isPopup } : {}),
     ...(params.communityId ? { communityId: params.communityId } : {}),
     ...(params.opRef ? { opRef: params.opRef } : {}),
+    ...(params.fromLabel ? { fromLabel: params.fromLabel.slice(0, 64) } : {}),
+    ...(params.senderRole ? { senderRole: params.senderRole } : {}),
+    ...(params.senderUsername ? { senderUsername: params.senderUsername.slice(0, 64) } : {}),
+    ...(params.adminUid ? { adminUid: params.adminUid } : {}),
     read: false,
     link: params.link || '/',
     createdAt: serverTimestamp(),

@@ -260,12 +260,16 @@ export interface TradeRecord {
   closedAt?: unknown;
 }
 
+export type NotificationSeverity = 'info' | 'warning' | 'alert' | 'critical';
+
 export interface NotificationItem {
   id: string;
   uid: string;
   title: string;
   message: string;
   type: string;
+  severity?: NotificationSeverity;
+  isPopup?: boolean;
   communityId?: string;
   opRef?: string;
   fromLabel?: string;
@@ -294,6 +298,13 @@ export interface CommunityRuleItem {
   updatedAtMs: number;
 }
 
+export type BotChatStyle =
+  | 'casual_friendly'
+  | 'market_analysis'
+  | 'trade_banter'
+  | 'signals_hype'
+  | 'newbie_qa';
+
 export interface CommunityState {
   id: string;
   name?: string;
@@ -302,6 +313,8 @@ export interface CommunityState {
   badgeColor?: string;
   description?: string;
   locked: boolean;
+  botsEnabled?: boolean;
+  botChatStyle?: BotChatStyle;
   memberBase: number;
   onlineBase: number;
   botCount: number;
@@ -388,8 +401,11 @@ export interface CommunityMessage {
   isBot: boolean;
   isSystem?: boolean;
   systemEvent?: CommunitySystemEvent;
+  mediaType?: 'text' | 'image' | 'video' | 'signal' | 'system';
   text: string;
   imageData?: string;
+  videoUrl?: string;
+  videoName?: string;
   replyTo?: { id: string; authorUsername: string; text: string } | null;
   reactions?: Record<string, string[]>;
   signalData?: SignalData | null;
