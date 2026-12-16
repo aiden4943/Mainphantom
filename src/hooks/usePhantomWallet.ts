@@ -85,6 +85,7 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
         estimateSolTransferFeeSol(),
       ]);
       if (!mountedRef.current) return;
+      setError(null);
       setSolBalance(bal);
       setEstimatedFeeSol(fee);
     } catch (err) {

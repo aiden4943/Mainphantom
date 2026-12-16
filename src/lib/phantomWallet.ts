@@ -8,7 +8,10 @@ import {
   SystemProgram,
   Transaction,
 } from '@solana/web3.js';
+import { auth } from './firebase';
 import {
+  DEFAULT_DEVNET_RPC_URL,
+  DEFAULT_MAINNET_RPC_URL,
   getSolanaNetwork,
   getSolanaRpcUrl,
   getTradeWalletAddress,
@@ -94,6 +97,34 @@ export function isMobileBrowser(): boolean {
 }
 
 export function getSolanaConnection(): Connection {
+  if (typeof window !== 'undefined') {
+    const configuredRpc = getSolanaRpcUrl();
+    const isDefaultPublic =
+      configuredRpc === DEFAULT_MAINNET_RPC_URL ||
+      configuredRpc === DEFAULT_DEVNET_RPC_URL;
+
+    if (isDefaultPublic) {
+      const proxyUrl = `${window.location.origin}/api/solana-rpc`;
+      const authedFetch: typeof globalThis.fetch = async (input, init) => {
+        const token = await auth.currentUser?.getIdToken().catch(() => '');
+        const existingHeaders =
+          init?.headers instanceof Headers
+            ? Object.fromEntries(init.headers.entries())
+            : ((init?.headers as Record<string, string> | undefined) || {});
+        return globalThis.fetch(input, {
+          ...init,
+          headers: {
+            ...existingHeaders,
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+        });
+      };
+      return new Connection(proxyUrl, {
+        commitment: 'confirmed',
+        fetch: authedFetch,
+      });
+    }
+  }
   return new Connection(getSolanaRpcUrl(), 'confirmed');
 }
 
@@ -260,8 +291,13 @@ export function normalizePhantomError(err: unknown): string {
   if (code === 4001 || lower.includes('user rejected') || lower.includes('rejected the request')) {
     return 'Transaction or connection was rejected in Phantom.';
   }
-  if (lower.includes('429') || lower.includes('rate limit')) {
-    return 'Solana RPC rate-limited the request. Please try again in a few seconds.';
+  if (
+    lower.includes('8100002') ||
+    lower.includes('403') ||
+    lower.includes('429') ||
+    lower.includes('rate limit')
+  ) {
+    return 'Solana RPC temporarily blocked or rate-limited the request. Please tap Refresh in a moment.';
   }
   if (lower.includes('failed to fetch') || lower.includes('network') || lower.includes('timeout')) {
     return 'Unable to reach Solana RPC network. Please check your connection and try again.';
@@ -427,14 +463,18 @@ export async function sendSolToTradeWallet(params: {
         await provider.connect();
       }
       const { signature } = await provider.signAndSendTransaction(tx);
-      await conn.confirmTransaction(
-        {
-          signature,
-          blockhash: latestBlockhash.blockhash,
-          lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
-        },
-        'confirmed'
-      );
+      // Confirm via HTTP RPC polling (avoids WebSocket dependency on serverless proxies)
+      for (let attempt = 0; attempt < 15; attempt++) {
+        const statusRes = await conn.getSignatureStatus(signature);
+        if (statusRes?.value?.err) {
+          throw new Error('Solana transaction failed on-chain execution.');
+        }
+        const conf = statusRes?.value?.confirmationStatus;
+        if (conf === 'confirmed' || conf === 'finalized') {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+      }
       return { status: 'sent', signature };
     } catch (err) {
       throw new Error(normalizePhantomError(err));

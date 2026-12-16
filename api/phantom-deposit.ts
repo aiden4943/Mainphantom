@@ -1,14 +1,14 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { Connection, LAMPORTS_PER_SOL } from '@solana/web3.js';
+import { LAMPORTS_PER_SOL } from '@solana/web3.js';
 import {
   fetchLiveSolPrice,
   normalizeTxHash,
   verifyFirebaseIdTokenLight,
 } from './_lib/cryptoDepositService.js';
+import { getResilientSolanaConnection } from './_lib/solanaRpcProxy.js';
 import {
   getSolanaExplorerTxUrl,
   getSolanaNetwork,
-  getSolanaRpcUrl,
   getTradeWalletAddress,
   isValidTradeWalletConfigured,
 } from '../src/lib/solanaConfig.js';
@@ -48,11 +48,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     const receivingAddress = getTradeWalletAddress();
     const cluster = getSolanaNetwork();
-    const rpcUrl = getSolanaRpcUrl();
     const explorerUrl = getSolanaExplorerTxUrl(rawSig);
 
-    // Verify transaction directly on Solana RPC
-    const conn = new Connection(rpcUrl, 'confirmed');
+    // Verify transaction directly on Solana RPC (with automatic fallback)
+    const conn = getResilientSolanaConnection();
     let parsedTx = await conn.getTransaction(rawSig, {
       commitment: 'confirmed',
       maxSupportedTransactionVersion: 0,
