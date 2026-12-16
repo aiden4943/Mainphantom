@@ -976,6 +976,387 @@ export async function adminLookupUserRecord(
   }
 }
 
+export interface SiteAdminEntry {
+  uid: string;
+  email: string;
+  username: string;
+  role: 'owner' | 'admin';
+  addedByUid: string;
+  addedByUsername: string;
+  createdAtMs: number | null;
+}
+
+export interface AdminRoleAuditItem {
+  id: string;
+  action: string;
+  adminUid: string;
+  adminUsername: string;
+  targetId: string;
+  targetUsername: string;
+  targetEmail: string;
+  details: string;
+  createdAtMs: number | null;
+}
+
+async function findTargetUserForAdminRole(identifierRaw: string): Promise<{
+  uid: string;
+  email: string;
+  username: string;
+  role: string;
+  banned: boolean;
+}> {
+  const clean = identifierRaw.trim();
+  if (!clean) {
+    throw new Error('Enter an email address or username.');
+  }
+
+  // 1. Lookup by Email if input contains '@' (and not only a leading '@username')
+  if (clean.includes('@') && !clean.startsWith('@')) {
+    const emailLower = clean.toLowerCase();
+    const usersSnap = await getDocs(query(collection(db, 'users'), limit(500)));
+    const realUsers = usersSnap.docs.filter((d) => !d.id.startsWith('bot_'));
+    for (let i = 0; i < realUsers.length; i += 25) {
+      const slice = realUsers.slice(i, i + 25);
+      const walletSnaps = await Promise.all(
+        slice.map((uDoc) => getDoc(doc(db, 'users', uDoc.id, 'private', 'wallet')).catch(() => null))
+      );
+      for (let j = 0; j < slice.length; j++) {
+        const wSnap = walletSnaps[j];
+        const wEmail = String(wSnap?.data()?.email || '').trim().toLowerCase();
+        if (wEmail === emailLower) {
+          const uDoc = slice[j];
+          const uData = uDoc.data();
+          return {
+            uid: uDoc.id,
+            email: wEmail,
+            username: String(uData.username || emailLower.split('@')[0] || 'trader'),
+            role: String(uData.role || 'user'),
+            banned: Boolean(uData.banned),
+          };
+        }
+      }
+    }
+    throw new Error(
+      `No account found for email "${emailLower}". The user must sign in to the app at least once first.`
+    );
+  }
+
+  // 2. Lookup by username or UID
+  const usernameClean = clean.replace(/^@+/, '');
+  const exactSnap = await getDocs(
+    query(collection(db, 'users'), where('username', '==', usernameClean), limit(1))
+  );
+  let matched = exactSnap.empty ? null : exactSnap.docs[0];
+
+  if (!matched && usernameClean.toLowerCase() !== usernameClean) {
+    const lowerSnap = await getDocs(
+      query(collection(db, 'users'), where('username', '==', usernameClean.toLowerCase()), limit(1))
+    );
+    if (!lowerSnap.empty) {
+      matched = lowerSnap.docs[0];
+    }
+  }
+
+  if (!matched) {
+    const byUid = await getDoc(doc(db, 'users', usernameClean)).catch(() => null);
+    if (byUid && byUid.exists()) {
+      matched = byUid;
+    }
+  }
+
+  if (!matched) {
+    const allUsersSnap = await getDocs(query(collection(db, 'users'), limit(500)));
+    const targetLower = usernameClean.toLowerCase();
+    matched =
+      allUsersSnap.docs.find(
+        (d) => String(d.data()?.username || '').trim().toLowerCase() === targetLower
+      ) || null;
+  }
+
+  if (!matched || !matched.exists()) {
+    throw new Error(`No user found with username "${usernameClean}".`);
+  }
+
+  const uData = matched.data() || {};
+  const uid = matched.id;
+  if (uid.startsWith('bot_')) {
+    throw new Error('Community bot accounts cannot be granted admin access.');
+  }
+
+  const wSnap = await getDoc(doc(db, 'users', uid, 'private', 'wallet')).catch(() => null);
+  return {
+    uid,
+    email: String(wSnap?.data()?.email || '').trim().toLowerCase(),
+    username: String(uData.username || uid),
+    role: String(uData.role || 'user'),
+    banned: Boolean(uData.banned),
+  };
+}
+
+export async function listSiteAdmins(): Promise<{
+  admins: SiteAdminEntry[];
+  logs: AdminRoleAuditItem[];
+}> {
+  try {
+    const user = requireAuthUser();
+    await verifySiteAdminAccess(user.uid, user.email);
+
+    const [adminsSnap, roleUsersSnap, logsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'admins'), limit(100))),
+      getDocs(query(collection(db, 'users'), where('role', 'in', ['admin', 'owner']), limit(100))),
+      getDocs(
+        query(
+          collection(db, 'audit_log'),
+          where('action', 'in', ['grant_site_admin', 'revoke_site_admin', 'user_set_role']),
+          limit(40)
+        )
+      ),
+    ]);
+
+    const merged = new Map<string, SiteAdminEntry>();
+    for (const d of adminsSnap.docs) {
+      const data = d.data();
+      const roleRaw = String(data.role || 'admin');
+      merged.set(d.id, {
+        uid: d.id,
+        email: String(data.email || ''),
+        username: String(data.username || d.id),
+        role: roleRaw === 'owner' ? 'owner' : 'admin',
+        addedByUid: String(data.addedByUid || ''),
+        addedByUsername: String(data.addedByUsername || ''),
+        createdAtMs: resolveDepositTimestampMs(data.createdAt) ?? null,
+      });
+    }
+
+    for (const d of roleUsersSnap.docs) {
+      if (d.id.startsWith('bot_')) continue;
+      const data = d.data();
+      const roleRaw = String(data.role || 'user');
+      if (roleRaw !== 'admin' && roleRaw !== 'owner') continue;
+      const existing = merged.get(d.id);
+      if (!existing) {
+        merged.set(d.id, {
+          uid: d.id,
+          email: '',
+          username: String(data.username || d.id),
+          role: roleRaw === 'owner' ? 'owner' : 'admin',
+          addedByUid: '',
+          addedByUsername: '',
+          createdAtMs: resolveDepositTimestampMs(data.createdAt) ?? null,
+        });
+      } else if (roleRaw === 'owner') {
+        existing.role = 'owner';
+      }
+    }
+
+    const admins = Array.from(merged.values()).sort((a, b) => {
+      if (a.role === 'owner' && b.role !== 'owner') return -1;
+      if (b.role === 'owner' && a.role !== 'owner') return 1;
+      return a.username.localeCompare(b.username);
+    });
+
+    const logs: AdminRoleAuditItem[] = logsSnap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          action: String(data.action || ''),
+          adminUid: String(data.adminUid || ''),
+          adminUsername: String(data.adminUsername || ''),
+          targetId: String(data.targetId || ''),
+          targetUsername: String(data.targetUsername || ''),
+          targetEmail: String(data.targetEmail || ''),
+          details: String(data.details || ''),
+          createdAtMs: resolveDepositTimestampMs(data.createdAt) ?? null,
+        };
+      })
+      .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0))
+      .slice(0, 25);
+
+    return { admins, logs };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function grantSiteAdmin(identifier: string): Promise<{
+  uid: string;
+  email: string;
+  username: string;
+  role: 'owner' | 'admin';
+  alreadyAdmin: boolean;
+}> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+    const clean = sanitizeText(identifier, 128, '');
+    if (!clean) {
+      throw new Error('Enter an email address or username.');
+    }
+
+    const target = await findTargetUserForAdminRole(clean);
+    if (target.banned) {
+      throw new Error(`Account @${target.username} is banned and cannot become an admin.`);
+    }
+
+    const targetUserRef = doc(db, 'users', target.uid);
+    const targetAdminRef = doc(db, 'admins', target.uid);
+
+    const txResult = await runTransaction(db, async (tx) => {
+      const [uSnap, aSnap] = await Promise.all([tx.get(targetUserRef), tx.get(targetAdminRef)]);
+      if (!uSnap.exists()) {
+        throw new Error('Target user profile no longer exists.');
+      }
+
+      const uData = uSnap.data();
+      const prevRole = String(uData.role || 'user');
+      const nextRole: 'owner' | 'admin' = prevRole === 'owner' ? 'owner' : 'admin';
+      const alreadyAdmin = (prevRole === 'admin' || prevRole === 'owner') && aSnap.exists();
+
+      if (prevRole !== nextRole) {
+        tx.update(targetUserRef, {
+          role: nextRole,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (!aSnap.exists()) {
+        tx.set(targetAdminRef, {
+          uid: target.uid,
+          email: target.email,
+          username: target.username,
+          role: nextRole,
+          addedByUid: user.uid,
+          addedByUsername: adminUsername,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      return { nextRole, alreadyAdmin };
+    });
+
+    if (!txResult.alreadyAdmin) {
+      await Promise.all([
+        pushAuditLog({
+          adminUid: user.uid,
+          adminUsername,
+          action: 'grant_site_admin',
+          targetId: target.uid,
+          details: `@${adminUsername} granted full Site Admin access to @${target.username}${target.email ? ` (${target.email})` : ''}`,
+        }),
+        pushAdminFeed({
+          category: 'admin',
+          actorUid: user.uid,
+          actorUsername: adminUsername,
+          summary: `@${adminUsername} added @${target.username} as Site Admin`,
+        }),
+        createNotification({
+          uid: target.uid,
+          title: 'Site Admin Access Granted',
+          message: `@${adminUsername} granted you full Site Admin access.`,
+          type: 'admin_role',
+          link: '/admin',
+        }),
+      ]);
+    }
+
+    return {
+      uid: target.uid,
+      email: target.email,
+      username: target.username,
+      role: txResult.nextRole,
+      alreadyAdmin: txResult.alreadyAdmin,
+    };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function revokeSiteAdmin(targetUidRaw: string): Promise<void> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+    const targetUid = sanitizeId(targetUidRaw, 'admin');
+
+    const [adminsSnap, roleUsersSnap] = await Promise.all([
+      getDocs(query(collection(db, 'admins'), limit(100))),
+      getDocs(query(collection(db, 'users'), where('role', 'in', ['admin', 'owner']), limit(100))),
+    ]);
+
+    const activeAdminIds = new Set<string>();
+    for (const d of adminsSnap.docs) activeAdminIds.add(d.id);
+    for (const d of roleUsersSnap.docs) {
+      if (!d.id.startsWith('bot_')) activeAdminIds.add(d.id);
+    }
+
+    const targetUserRef = doc(db, 'users', targetUid);
+    const targetAdminRef = doc(db, 'admins', targetUid);
+    const [targetUserSnap, targetAdminSnap] = await Promise.all([
+      getDoc(targetUserRef),
+      getDoc(targetAdminRef),
+    ]);
+
+    if (!targetUserSnap.exists()) {
+      throw new Error('User not found.');
+    }
+
+    const targetData = targetUserSnap.data();
+    const targetUsername = String(targetData.username || targetUid);
+    const targetEmail = String(targetAdminSnap.data()?.email || '');
+    const currentRole = String(targetData.role || 'user');
+    const adminDocRole = String(targetAdminSnap.data()?.role || '');
+
+    if (currentRole === 'owner' || adminDocRole === 'owner') {
+      throw new Error('The primary Site Owner account cannot be stripped of admin access.');
+    }
+
+    const isCurrentlyAdmin =
+      activeAdminIds.has(targetUid) || currentRole === 'admin';
+    if (isCurrentlyAdmin && activeAdminIds.size <= 1) {
+      throw new Error('Cannot remove the last remaining site admin. At least one admin must always exist.');
+    }
+
+    await runTransaction(db, async (tx) => {
+      const [uSnap, aSnap] = await Promise.all([tx.get(targetUserRef), tx.get(targetAdminRef)]);
+      if (uSnap.exists() && String(uSnap.data()?.role || 'user') !== 'user') {
+        tx.update(targetUserRef, {
+          role: 'user',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (aSnap.exists()) {
+        tx.delete(targetAdminRef);
+      }
+    });
+
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'revoke_site_admin',
+        targetId: targetUid,
+        details: `@${adminUsername} removed Site Admin access from @${targetUsername}${targetEmail ? ` (${targetEmail})` : ''}`,
+      }),
+      pushAdminFeed({
+        category: 'admin',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: `@${adminUsername} removed Site Admin access from @${targetUsername}`,
+      }),
+      createNotification({
+        uid: targetUid,
+        title: 'Admin Access Updated',
+        message: 'Your Site Admin privileges were removed and your account is now a Standard User.',
+        type: 'admin_role',
+        link: '/profile',
+      }),
+    ]);
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
 export async function updateUserStatus(params: {
   targetUid: string;
   subAction: 'freeze' | 'unfreeze' | 'ban' | 'unban' | 'set_role' | 'delete';
@@ -989,27 +1370,14 @@ export async function updateUserStatus(params: {
     const targetSnap = await getDoc(targetRef);
     if (!targetSnap.exists()) throw new Error('User not found.');
     const target = targetSnap.data();
-    if (target.role === 'owner' && targetUid !== user.uid) {
-      throw new Error('Site Owner cannot be modified by another admin.');
-    }
 
-    if (params.subAction === 'freeze' || params.subAction === 'unfreeze') {
-      await updateDoc(targetRef, { frozen: params.subAction === 'freeze', updatedAt: serverTimestamp() });
-    } else if (params.subAction === 'ban' || params.subAction === 'unban') {
-      await updateDoc(targetRef, { banned: params.subAction === 'ban', updatedAt: serverTimestamp() });
-    } else if (params.subAction === 'set_role') {
+    if (params.subAction === 'set_role') {
       const nextRole = params.role === 'admin' ? 'admin' : 'user';
-      await updateDoc(targetRef, { role: nextRole, updatedAt: serverTimestamp() });
       if (nextRole === 'admin') {
-        await setDoc(doc(db, 'admins', targetUid), {
-          uid: targetUid,
-          email: '',
-          role: 'admin',
-          createdAt: serverTimestamp(),
-        });
+        await grantSiteAdmin(targetUid);
       } else {
-        await deleteDoc(doc(db, 'admins', targetUid)).catch(() => {});
-        // Also strip any room-level community_admin assignments so the user returns cleanly to a normal user
+        await revokeSiteAdmin(targetUid);
+        // Also strip any room-level community_admin assignments cleanly
         const adminMembershipsSnap = await getDocs(
           query(collection(db, 'users', targetUid, 'memberships'), where('role', '==', 'admin'))
         );
@@ -1028,28 +1396,20 @@ export async function updateUserStatus(params: {
           await batch.commit().catch(() => {});
         }
       }
-      await Promise.all([
-        createNotification({
-          uid: targetUid,
-          title: nextRole === 'admin' ? 'Site Admin Access Granted' : 'Admin Access Removed',
-          message:
-            nextRole === 'admin'
-              ? 'Your account has been granted Site Admin permissions.'
-              : 'Your account role has been updated to standard trader access.',
-          type: 'role_update',
-          link: '/',
-        }),
-        pushAdminFeed({
-          category: 'admin',
-          actorUid: user.uid,
-          actorUsername: adminUsername,
-          summary: `@${adminUsername} updated @${target.username} role to ${nextRole}`,
-        }),
-      ]);
+      return;
+    }
+
+    if (target.role === 'owner' && targetUid !== user.uid) {
+      throw new Error('Site Owner cannot be modified by another admin.');
+    }
+
+    if (params.subAction === 'freeze' || params.subAction === 'unfreeze') {
+      await updateDoc(targetRef, { frozen: params.subAction === 'freeze', updatedAt: serverTimestamp() });
+    } else if (params.subAction === 'ban' || params.subAction === 'unban') {
+      await updateDoc(targetRef, { banned: params.subAction === 'ban', updatedAt: serverTimestamp() });
     } else if (params.subAction === 'delete') {
       await deleteDoc(doc(db, 'users', targetUid, 'private', 'wallet')).catch(() => {});
       await deleteDoc(targetRef);
-      await deleteDoc(doc(db, 'admins', targetUid)).catch(() => {});
     }
 
     await pushAuditLog({

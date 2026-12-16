@@ -1,7 +1,8 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import {
+  getFirebaseDatabaseIdFromEnv,
+  getFirebaseProjectIdFromEnv,
+} from './firebaseAdmin.js';
 
 const CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -14,6 +15,9 @@ export type SupportedDepositCoin = 'BTC' | 'SOL';
 export interface LiveCryptoPricesResult {
   btcUsd: number | null;
   solUsd: number | null;
+  liveSolUsd: number | null;
+  liveSolUpdatedAtMs: number | null;
+  liveSolProvider: string;
   solConfigured: boolean;
   solRateSource: string;
   solRateUpdatedBy: string;
@@ -60,43 +64,14 @@ export interface BlockchainVerificationResult {
 }
 
 function getFirebaseAppletConfig(): { projectId: string; databaseId: string } {
-  const candidatePaths = [
-    path.resolve(process.cwd(), 'firebase-applet-config.json'),
-  ];
-  try {
-    const thisDir = path.dirname(fileURLToPath(import.meta.url));
-    candidatePaths.push(path.resolve(thisDir, '../../firebase-applet-config.json'));
-  } catch {
-    // ignore
-  }
-
-  for (const cfgPath of candidatePaths) {
-    try {
-      if (fs.existsSync(cfgPath)) {
-        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
-          projectId?: string;
-          firestoreDatabaseId?: string;
-        };
-        if (parsed.projectId) {
-          return {
-            projectId: parsed.projectId,
-            databaseId: parsed.firestoreDatabaseId || '(default)',
-          };
-        }
-      }
-    } catch {
-      // ignore and try next candidate
-    }
-  }
-
   return {
-    projectId: process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '',
-    databaseId: process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || '(default)',
+    projectId: getFirebaseProjectIdFromEnv(),
+    databaseId: getFirebaseDatabaseIdFromEnv(),
   };
 }
 
 function getFirebaseProjectId(): string {
-  return getFirebaseAppletConfig().projectId;
+  return getFirebaseProjectIdFromEnv();
 }
 
 async function getGooglePublicCerts(): Promise<Record<string, string>> {
@@ -434,9 +409,131 @@ async function fetchLiveBtcPrice(bypassCache = false): Promise<{
   return { snapshot: null, errors };
 }
 
+interface ExternalSolSnapshot {
+  solUsd: number;
+  solUpdatedAtMs: number;
+  fetchedAtMs: number;
+  provider: string;
+}
+
+let lastCachedSolPrice: ExternalSolSnapshot | null = null;
+
+async function fetchSolFromCoinGecko(): Promise<ExternalSolSnapshot> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': 'PhantomTradex-PriceFeed/1.0',
+  };
+  if (process.env.COINGECKO_API_KEY && process.env.COINGECKO_API_KEY !== 'MY_COINGECKO_API_KEY') {
+    headers['x-cg-demo-api-key'] = process.env.COINGECKO_API_KEY;
+  }
+  const resp = await fetch(
+    'https://api.coingecko.com/api/v3/simple/price?ids=solana&vs_currencies=usd&include_last_updated_at=true',
+    { headers, signal: AbortSignal.timeout(5000) }
+  );
+  if (!resp.ok) throw new Error(`CoinGecko SOL HTTP ${resp.status}`);
+  const data = (await resp.json()) as {
+    solana?: { usd?: unknown; last_updated_at?: unknown };
+  };
+  const now = Date.now();
+  const solUsd = assertValidPositivePrice(data?.solana?.usd, 'SOL');
+  const solUpdatedAtMs =
+    typeof data?.solana?.last_updated_at === 'number' && data.solana.last_updated_at > 0
+      ? data.solana.last_updated_at * 1000
+      : now;
+  return { solUsd, solUpdatedAtMs, fetchedAtMs: now, provider: 'CoinGecko' };
+}
+
+async function fetchSolFromCoinMarketCap(): Promise<ExternalSolSnapshot> {
+  const cmcKey = process.env.CMC_API_KEY;
+  if (!cmcKey || cmcKey === 'MY_CMC_API_KEY') {
+    throw new Error('CMC_API_KEY not configured');
+  }
+  const resp = await fetch(
+    'https://pro-api.coinmarketcap.com/v2/cryptocurrency/quotes/latest?symbol=SOL&convert=USD',
+    {
+      headers: { Accept: 'application/json', 'X-CMC_PRO_API_KEY': cmcKey },
+      signal: AbortSignal.timeout(5000),
+    }
+  );
+  if (!resp.ok) throw new Error(`CoinMarketCap SOL HTTP ${resp.status}`);
+  const json = (await resp.json()) as {
+    data?: { SOL?: Array<{ quote?: { USD?: { price?: unknown; last_updated?: string } } }> };
+  };
+  const now = Date.now();
+  const solQuote = json?.data?.SOL?.[0]?.quote?.USD;
+  const solUsd = assertValidPositivePrice(solQuote?.price, 'SOL');
+  const solUpdatedAtMs = solQuote?.last_updated ? Date.parse(solQuote.last_updated) || now : now;
+  return { solUsd, solUpdatedAtMs, fetchedAtMs: now, provider: 'CoinMarketCap' };
+}
+
+async function fetchSolFromCoinbase(): Promise<ExternalSolSnapshot> {
+  const resp = await fetch('https://api.coinbase.com/v2/prices/SOL-USD/spot', {
+    signal: AbortSignal.timeout(4500),
+  });
+  if (!resp.ok) throw new Error(`Coinbase SOL HTTP ${resp.status}`);
+  const json = (await resp.json()) as { data?: { amount?: unknown } };
+  const now = Date.now();
+  const solUsd = assertValidPositivePrice(json?.data?.amount, 'SOL');
+  return { solUsd, solUpdatedAtMs: now, fetchedAtMs: now, provider: 'Coinbase Spot' };
+}
+
+async function fetchSolFromKraken(): Promise<ExternalSolSnapshot> {
+  const resp = await fetch('https://api.kraken.com/0/public/Ticker?pair=SOLUSD', {
+    signal: AbortSignal.timeout(4500),
+  });
+  if (!resp.ok) throw new Error(`Kraken SOL HTTP ${resp.status}`);
+  const json = (await resp.json()) as {
+    error?: string[];
+    result?: Record<string, { c?: [string, string] }>;
+  };
+  if (Array.isArray(json.error) && json.error.length > 0) {
+    throw new Error(json.error.join(', '));
+  }
+  const entry = json?.result?.SOLUSD || Object.values(json?.result || {})[0];
+  const now = Date.now();
+  const solUsd = assertValidPositivePrice(entry?.c?.[0], 'SOL');
+  return { solUsd, solUpdatedAtMs: now, fetchedAtMs: now, provider: 'Kraken Spot' };
+}
+
+async function fetchSolFromBinance(): Promise<ExternalSolSnapshot> {
+  const resp = await fetch('https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT', {
+    signal: AbortSignal.timeout(4500),
+  });
+  if (!resp.ok) throw new Error(`Binance SOL HTTP ${resp.status}`);
+  const row = (await resp.json()) as { price?: unknown };
+  const now = Date.now();
+  const solUsd = assertValidPositivePrice(row?.price, 'SOL');
+  return { solUsd, solUpdatedAtMs: now, fetchedAtMs: now, provider: 'Binance Spot' };
+}
+
+export async function fetchLiveSolPrice(bypassCache = false): Promise<ExternalSolSnapshot> {
+  const now = Date.now();
+  if (!bypassCache && lastCachedSolPrice && now - lastCachedSolPrice.fetchedAtMs < CACHE_TTL_MS) {
+    return lastCachedSolPrice;
+  }
+  const errors: string[] = [];
+  const providers: Array<() => Promise<ExternalSolSnapshot>> = [
+    fetchSolFromCoinbase,
+    fetchSolFromCoinGecko,
+    fetchSolFromKraken,
+    fetchSolFromBinance,
+    fetchSolFromCoinMarketCap,
+  ];
+  for (const fetcher of providers) {
+    try {
+      const result = await fetcher();
+      lastCachedSolPrice = result;
+      return result;
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  throw new Error(`Live SOL/USD price feeds unavailable (${errors.slice(0, 3).join('; ')})`);
+}
+
 /**
- * Fetches live BTC/USD market prices and reads the Admin-Configured SOL/USD rate
- * directly from Firestore. NEVER hardcodes or silently substitutes a fallback SOL rate.
+ * Fetches live BTC/USD and live SOL/USD market prices, plus the Admin-Configured SOL/USD rate
+ * from Firestore for legacy admin quotes.
  */
 export async function fetchLiveCryptoPrices(options?: {
   bypassCache?: boolean;
@@ -444,24 +541,30 @@ export async function fetchLiveCryptoPrices(options?: {
   coin?: SupportedDepositCoin;
 }): Promise<LiveCryptoPricesResult> {
   const now = Date.now();
-  const adminSol = await fetchAdminSolConfigFromFirestore(options?.authHeader).catch(() => ({
-    solUsdRate: null,
-    solRateUpdatedAtMs: null,
-    solRateUpdatedBy: '',
-  }));
+  const [adminSol, liveSol] = await Promise.all([
+    fetchAdminSolConfigFromFirestore(options?.authHeader).catch(() => ({
+      solUsdRate: null,
+      solRateUpdatedAtMs: null,
+      solRateUpdatedBy: '',
+    })),
+    fetchLiveSolPrice(Boolean(options?.bypassCache)).catch(() => null),
+  ]);
   const solConfigured = adminSol.solUsdRate !== null && adminSol.solUsdRate > 0;
 
   if (options?.coin === 'SOL') {
     return {
       btcUsd: lastCachedBtcPrice?.btcUsd ?? null,
       solUsd: solConfigured ? adminSol.solUsdRate : null,
+      liveSolUsd: liveSol?.solUsd ?? null,
+      liveSolUpdatedAtMs: liveSol?.solUpdatedAtMs ?? null,
+      liveSolProvider: liveSol?.provider ?? '',
       solConfigured,
       solRateSource: 'Admin Configured Rate',
       solRateUpdatedBy: adminSol.solRateUpdatedBy,
       btcUpdatedAtMs: lastCachedBtcPrice?.btcUpdatedAtMs ?? null,
       solUpdatedAtMs: solConfigured ? adminSol.solRateUpdatedAtMs : null,
-      fetchedAtMs: now,
-      provider: 'Admin Configured Rate',
+      fetchedAtMs: liveSol?.fetchedAtMs ?? now,
+      provider: liveSol?.provider || 'Admin Configured Rate',
       stale: false,
     };
   }
@@ -471,19 +574,22 @@ export async function fetchLiveCryptoPrices(options?: {
     if (options?.coin === 'BTC') {
       throw new Error(`Live BTC market price feeds unavailable (${errors.slice(0, 3).join('; ')})`);
     }
-    if (!solConfigured && !options?.authHeader) {
+    if (!solConfigured && !liveSol && !options?.authHeader) {
       throw new Error(`Live market price feeds unavailable (${errors.slice(0, 3).join('; ')})`);
     }
     return {
       btcUsd: null,
       solUsd: solConfigured ? adminSol.solUsdRate : null,
+      liveSolUsd: liveSol?.solUsd ?? null,
+      liveSolUpdatedAtMs: liveSol?.solUpdatedAtMs ?? null,
+      liveSolProvider: liveSol?.provider ?? '',
       solConfigured,
       solRateSource: 'Admin Configured Rate',
       solRateUpdatedBy: adminSol.solRateUpdatedBy,
       btcUpdatedAtMs: null,
       solUpdatedAtMs: solConfigured ? adminSol.solRateUpdatedAtMs : null,
       fetchedAtMs: now,
-      provider: solConfigured ? 'Admin Configured Rate' : 'Unavailable',
+      provider: liveSol?.provider || (solConfigured ? 'Admin Configured Rate' : 'Unavailable'),
       stale: false,
     };
   }
@@ -491,6 +597,9 @@ export async function fetchLiveCryptoPrices(options?: {
   return {
     btcUsd: btcSnapshot.btcUsd,
     solUsd: solConfigured ? adminSol.solUsdRate : null,
+    liveSolUsd: liveSol?.solUsd ?? null,
+    liveSolUpdatedAtMs: liveSol?.solUpdatedAtMs ?? null,
+    liveSolProvider: liveSol?.provider ?? '',
     solConfigured,
     solRateSource: 'Admin Configured Rate',
     solRateUpdatedBy: adminSol.solRateUpdatedBy,

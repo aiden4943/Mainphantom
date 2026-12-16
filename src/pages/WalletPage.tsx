@@ -25,6 +25,7 @@ import { useToast } from '../components/Toast';
 import { TransferReceiptModal } from '../components/TransferReceiptModal';
 import { useAuth } from '../hooks/useAuth';
 import { useLiveCryptoPrices } from '../hooks/useLiveCryptoPrices';
+import { usePhantomWallet } from '../hooks/usePhantomWallet';
 import { callApi } from '../lib/apiClient';
 import {
   lookupRecipient,
@@ -92,6 +93,10 @@ export const WalletPage: React.FC = () => {
   const { user, profile, wallet, walletLoading, settings } = useAuth();
   const { showToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
+  const phantom = usePhantomWallet();
+  const [depositMethod, setDepositMethod] = useState<'phantom' | 'btc'>('phantom');
+  const [solTransferAmt, setSolTransferAmt] = useState('0.1');
+  const [copiedTradeAddr, setCopiedTradeAddr] = useState(false);
 
   const rawTab = searchParams.get('tab') as WalletTab | null;
   const activeTab: WalletTab =
@@ -104,12 +109,13 @@ export const WalletPage: React.FC = () => {
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRequest[]>([]);
 
-  // Deposit rate feeds (SOL uses Admin Configured Rate from Firestore; BTC uses live market feeds)
-  const activeDepositCoin: DepositCryptoCoin = settings.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
+  // Deposit rate feeds (SOL uses live market feeds for Phantom; BTC uses live BTC market feeds)
+  const activeDepositCoin: DepositCryptoCoin =
+    depositMethod === 'btc' ? 'BTC' : settings.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
   const livePrices = useLiveCryptoPrices(
     settings.priceRefreshSeconds,
-    activeDepositCoin,
-    activeDepositCoin === 'BTC'
+    activeTab === 'deposit' && depositMethod === 'phantom' ? 'SOL' : activeDepositCoin,
+    true
   );
   const activeReceivingAddress = String(
     activeDepositCoin === 'SOL'
@@ -613,6 +619,47 @@ export const WalletPage: React.FC = () => {
     }
   };
 
+  const handlePhantomDepositTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!phantom.connected) {
+      showToast('Please connect your Phantom wallet first.', 'error');
+      return;
+    }
+    if (!phantom.tradeWalletConfigured) {
+      showToast(
+        'Site Trade Wallet address (TRADE_WALLET_ADDRESS) is not configured yet.',
+        'error'
+      );
+      return;
+    }
+    if (settings.maintenanceMode) {
+      showToast('Deposits are currently paused for maintenance.', 'error');
+      return;
+    }
+    const amtSol = Number(solTransferAmt);
+    if (!Number.isFinite(amtSol) || amtSol <= 0) {
+      showToast('Enter a positive SOL transfer amount.', 'error');
+      return;
+    }
+    const maxTransferable = Math.max(0, (phantom.solBalance ?? 0) - phantom.estimatedFeeSol);
+    if (phantom.solBalance !== null && amtSol > maxTransferable) {
+      showToast(
+        `Amount exceeds your SOL balance after network fee (~${phantom.estimatedFeeSol.toFixed(6)} SOL). Max: ${maxTransferable.toFixed(6)} SOL.`,
+        'error'
+      );
+      return;
+    }
+    const res = await phantom.transferAndVerifyDeposit(amtSol, {
+      returnPath: '/wallet?tab=deposit',
+    });
+    if (res?.ok) {
+      showToast(
+        `Credited +${formatUsd(res.usdCredited)} (${res.amountSol.toFixed(6)} SOL) to Main Balance!`,
+        'success'
+      );
+    }
+  };
+
   const openPendingDeposits = deposits.filter(
     (d) => (d.status === 'pending' || d.status === 'under_review') && !String(d.txHash || '').trim()
   );
@@ -628,7 +675,7 @@ export const WalletPage: React.FC = () => {
     {
       id: 'deposit',
       label: 'Deposit',
-      subtitle: activeDepositCoin === 'SOL' ? 'SOL deposit' : 'BTC live rate',
+      subtitle: 'Phantom SOL / BTC',
       icon: ArrowDownToLine,
       accent: true,
     },
@@ -659,7 +706,7 @@ export const WalletPage: React.FC = () => {
 
       {/* Balances */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-2">
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-2.5">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span>Main Balance (Trading &amp; Transfers)</span>
             <Wallet className="w-4 h-4 text-[#AB9FF2]" />
@@ -673,6 +720,51 @@ export const WalletPage: React.FC = () => {
           )}
           <div className="text-xs text-zinc-500">
             Confirmed Deposits {formatUsd(wallet?.totalDeposited ?? 0)} · Withdrawals {formatUsd(wallet?.totalWithdrawn ?? 0)}
+          </div>
+
+          {/* Main Account Phantom Wallet Strip */}
+          <div className="pt-2.5 border-t border-[#23232F] flex flex-wrap items-center justify-between gap-2">
+            {phantom.connected ? (
+              <>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-[11px] font-medium text-zinc-400">Main Account:</span>
+                  <span className="text-xs font-mono-tabular text-white">{phantom.shortAddress}</span>
+                  <span className="text-xs font-bold font-mono-tabular text-[#AB9FF2]">
+                    {phantom.solBalance !== null ? `${phantom.solBalance.toFixed(4)} SOL` : '...'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void phantom.refreshBalance()}
+                    disabled={phantom.balanceLoading}
+                    className="min-h-[28px] px-2 rounded-lg bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${phantom.balanceLoading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void phantom.disconnect()}
+                    className="min-h-[28px] px-2 rounded-lg bg-[#1C1C26] border border-[#2C2C3D] hover:border-red-500/40 text-[11px] font-semibold text-zinc-400 hover:text-red-300"
+                  >
+                    Disconnect
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="text-[11px] text-zinc-400">Main Account · Phantom SOL</span>
+                <button
+                  type="button"
+                  onClick={() => void phantom.connect(activeTab === 'deposit' ? '/wallet?tab=deposit' : '/wallet')}
+                  disabled={phantom.connecting}
+                  className="min-h-[30px] px-3 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold disabled:opacity-60"
+                >
+                  {phantom.connecting ? 'Connecting...' : 'Connect Phantom'}
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -736,9 +828,247 @@ export const WalletPage: React.FC = () => {
         })}
       </div>
 
-      {/* Deposit View (Live Market Rates + Server-Signed Quote + Blockchain Verification Flow) */}
+      {/* Deposit View (Primary Phantom SOL Transfer + Secondary BTC Option) */}
       {activeTab === 'deposit' && (
         <div className="space-y-5">
+          {/* Deposit Method Selector */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setDepositMethod('phantom')}
+              className={`min-h-[46px] rounded-2xl border px-4 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+                depositMethod === 'phantom'
+                  ? 'bg-[#AB9FF2] border-[#AB9FF2] text-[#0B0B0F]'
+                  : 'bg-[#14141B] border-[#23232F] text-zinc-300 hover:border-[#AB9FF2]/50'
+              }`}
+            >
+              <Wallet className="w-4 h-4" />
+              <span>Phantom (SOL Instant)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDepositMethod('btc')}
+              className={`min-h-[46px] rounded-2xl border px-4 text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+                depositMethod === 'btc'
+                  ? 'bg-[#AB9FF2] border-[#AB9FF2] text-[#0B0B0F]'
+                  : 'bg-[#14141B] border-[#23232F] text-zinc-300 hover:border-[#AB9FF2]/50'
+              }`}
+            >
+              <ArrowDownToLine className="w-4 h-4" />
+              <span>Bitcoin (BTC)</span>
+            </button>
+          </div>
+
+          {depositMethod === 'phantom' && (
+            <form
+              onSubmit={(e) => void handlePhantomDepositTransfer(e)}
+              className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-lg font-bold">Deposit via Phantom Wallet (SOL)</h2>
+                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#AB9FF2]/15 text-[#AB9FF2] uppercase">
+                      {phantom.cluster}
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Transfer SOL from your Main Account to the receiving Trade Wallet. On-chain confirmation credits your USD Main Balance automatically.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    void phantom.refreshBalance();
+                    void livePrices.refresh(true);
+                  }}
+                  disabled={phantom.balanceLoading || livePrices.loading}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${phantom.balanceLoading || livePrices.loading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
+                  <span>Refresh Balances</span>
+                </button>
+              </div>
+
+              {/* Connected Main Account + Live SOL Rate Strip */}
+              <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <div className="text-[11px] text-zinc-400">Main Account (Phantom)</div>
+                  {phantom.connected ? (
+                    <div className="mt-0.5 space-y-0.5">
+                      <div className="text-sm font-bold font-mono-tabular text-white">
+                        {phantom.shortAddress}
+                      </div>
+                      <div className="text-xs font-mono-tabular text-[#AB9FF2]">
+                        {phantom.solBalance !== null ? `${phantom.solBalance.toFixed(6)} SOL` : 'Loading...'}
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void phantom.connect('/wallet?tab=deposit')}
+                      disabled={phantom.connecting}
+                      className="mt-1.5 min-h-[34px] px-3 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] text-xs font-bold disabled:opacity-60"
+                    >
+                      {phantom.connecting ? 'Connecting...' : 'Connect Phantom'}
+                    </button>
+                  )}
+                </div>
+
+                <div>
+                  <div className="text-[11px] text-zinc-400">Live SOL / USD Rate</div>
+                  <div className="text-lg font-bold font-mono-tabular text-white mt-0.5">
+                    {livePrices.liveSolUsd ? `1 SOL = ${formatUsd(livePrices.liveSolUsd)}` : 'Fetching...'}
+                  </div>
+                  {livePrices.liveSolProvider && (
+                    <div className="text-[10px] text-zinc-500">Source: {livePrices.liveSolProvider}</div>
+                  )}
+                </div>
+
+                <div>
+                  <div className="text-[11px] text-zinc-400">Estimated USD Credit</div>
+                  <div className="text-lg font-bold font-mono-tabular text-[#22C55E] mt-0.5">
+                    {livePrices.liveSolUsd && Number(solTransferAmt) > 0
+                      ? formatUsd(Number(solTransferAmt) * livePrices.liveSolUsd)
+                      : '—'}
+                  </div>
+                  <div className="text-[10px] text-zinc-500">Captured on-chain at verification</div>
+                </div>
+              </div>
+
+              {/* Receiving Trade Wallet Address for User Verification */}
+              <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-zinc-400">Receiving Trade Wallet Address (Verify before sending)</span>
+                  <span className="text-[11px] text-amber-300">Solana ({phantom.cluster})</span>
+                </div>
+                {phantom.tradeWalletConfigured ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <code className="text-xs sm:text-sm font-mono-tabular text-[#AB9FF2] break-all">
+                      {phantom.tradeWalletAddress}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(
+                          phantom.tradeWalletAddress,
+                          () => {
+                            setCopiedTradeAddr(true);
+                            setTimeout(() => setCopiedTradeAddr(false), 2000);
+                          },
+                          'Trade wallet address'
+                        )
+                      }
+                      className="min-h-[36px] px-3 rounded-xl bg-[#23232F] hover:bg-[#2F2F40] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                    >
+                      {copiedTradeAddr ? <Check className="w-3.5 h-3.5 text-[#22C55E]" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedTradeAddr ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-xs text-amber-300">
+                    Receiving address placeholder detected ({phantom.tradeWalletAddress}). Replace <code className="text-white">TRADE_WALLET_ADDRESS</code> in <code className="text-white">src/lib/solanaConfig.ts</code> or env before accepting deposits.
+                  </div>
+                )}
+              </div>
+
+              {/* Amount Input & Transfer Submit */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-zinc-400">SOL Transfer Amount</label>
+                  {phantom.connected && phantom.solBalance !== null && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const max = Math.max(0, phantom.solBalance! - phantom.estimatedFeeSol);
+                        setSolTransferAmt(max > 0 ? max.toFixed(6) : '0');
+                      }}
+                      className="text-[11px] font-mono-tabular text-[#AB9FF2] hover:underline"
+                    >
+                      Max: {Math.max(0, phantom.solBalance - phantom.estimatedFeeSol).toFixed(6)} SOL
+                    </button>
+                  )}
+                </div>
+
+                <input
+                  type="number"
+                  step="any"
+                  min="0.0001"
+                  value={solTransferAmt}
+                  onChange={(e) => setSolTransferAmt(e.target.value)}
+                  placeholder="0.10"
+                  className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white font-mono-tabular focus:outline-none focus:border-[#AB9FF2]"
+                  required
+                />
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {['0.05', '0.1', '0.25', '0.5', '1'].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setSolTransferAmt(preset)}
+                      className="px-3 py-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-mono-tabular text-zinc-300"
+                    >
+                      {preset} SOL
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {phantom.error && (
+                <div className="rounded-2xl bg-red-500/10 border border-red-500/30 p-3.5 text-xs text-red-200 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-[#EF4444] shrink-0 mt-0.5" />
+                  <span>{phantom.error}</span>
+                </div>
+              )}
+
+              {phantom.statusMessage && !phantom.error && (
+                <div className="rounded-2xl bg-[#22C55E]/10 border border-[#22C55E]/30 p-3.5 text-xs text-[#4ADE80] space-y-1">
+                  <div className="font-semibold">{phantom.statusMessage}</div>
+                  {phantom.lastDepositResult?.explorerUrl && (
+                    <a
+                      href={phantom.lastDepositResult.explorerUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 underline"
+                    >
+                      <span>View verified transaction</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {!phantom.connected ? (
+                <button
+                  type="button"
+                  onClick={() => void phantom.connect('/wallet?tab=deposit')}
+                  disabled={phantom.connecting}
+                  className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50"
+                >
+                  {phantom.connecting ? 'Connecting Phantom...' : 'Connect Phantom Wallet'}
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={
+                    phantom.transferring ||
+                    !phantom.tradeWalletConfigured ||
+                    settings.maintenanceMode ||
+                    !(Number(solTransferAmt) > 0)
+                  }
+                  className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {phantom.transferring
+                    ? 'Confirming in Phantom & Verifying On-Chain...'
+                    : `Transfer ${solTransferAmt || '0'} SOL`}
+                </button>
+              )}
+            </form>
+          )}
+
+          {depositMethod === 'btc' && (
           <form
             onSubmit={handleSubmitDeposit}
             className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-5"
@@ -1036,6 +1366,7 @@ export const WalletPage: React.FC = () => {
                   : 'Submit Deposit'}
             </button>
           </form>
+          )}
 
           {/* Active Deposit Under Review Notice */}
           {deposits.some((d) => d.status === 'pending' || d.status === 'under_review') && (

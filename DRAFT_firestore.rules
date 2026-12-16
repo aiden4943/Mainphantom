@@ -35,17 +35,14 @@ service cloud.firestore {
     function isSiteOwnerEmail() {
       return isVerified()
         && ('email' in request.auth.token)
-        && request.auth.token.email is string
-        && request.auth.token.email.lower() in ['janny.will19@gmail.com', 'goal51510@gmail.com'];
+        && request.auth.token.email == 'goal51510@gmail.com';
     }
 
     function isAdmin() {
       return isVerified() && (
-        (
-          ('email' in request.auth.token)
-          && request.auth.token.email is string
-          && request.auth.token.email.lower() in ['janny.will19@gmail.com', 'goal51510@gmail.com']
-        ) ||
+        isSiteOwnerEmail() ||
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('role', 'user') in ['admin', 'owner'] ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         (
           exists(/databases/$(database)/documents/users/$(request.auth.uid))
@@ -110,6 +107,20 @@ service cloud.firestore {
         && (!('totalWithdrawn' in data) || (data.totalWithdrawn is number && data.totalWithdrawn >= 0))
         && (!('btcDepositAddress' in data) || (data.btcDepositAddress is string && data.btcDepositAddress.size() <= 128))
         && (!('solDepositAddress' in data) || (data.solDepositAddress is string && data.solDepositAddress.size() <= 128));
+    }
+
+    function isValidAdminRecord(data, uid) {
+      return data.keys().hasAll(['uid', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'username', 'role',
+          'addedByUid', 'addedByUsername', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == uid
+        && data.role in ['admin', 'owner']
+        && (!('email' in data) || (data.email is string && data.email.size() <= 128))
+        && (!('username' in data) || (data.username is string && data.username.size() <= 48))
+        && (!('addedByUid' in data) || (data.addedByUid is string && data.addedByUid.size() <= 128))
+        && (!('addedByUsername' in data) || (data.addedByUsername is string && data.addedByUsername.size() <= 48));
     }
 
     function isValidNotification(data) {
@@ -380,6 +391,41 @@ service cloud.firestore {
         );
     }
 
+    function isValidPhantomDepositLinkedDocs(uid, claimId, claimAfter) {
+      let depPath = /databases/$(database)/documents/deposits/$(claimAfter.depositId);
+      let depAfter = getAfter(depPath).data;
+      return claimAfter.uid == uid
+        && claimAfter.coin == 'SOL'
+        && ('usdAmount' in claimAfter) && claimAfter.usdAmount is number
+        && claimAfter.usdAmount >= 0.01 && claimAfter.usdAmount <= 100000
+        && isValidId(claimAfter.depositId)
+        && !exists(depPath)
+        && existsAfter(depPath)
+        && depAfter.uid == uid
+        && depAfter.status == 'confirmed'
+        && depAfter.txClaimId == claimId
+        && approxEq(depAfter.amount, claimAfter.usdAmount)
+        && incoming().mainBalance >= 0
+        && approxEq(incoming().mainBalance - existing().get('mainBalance', 0), claimAfter.usdAmount)
+        && approxEq(incoming().get('totalDeposited', 0) - existing().get('totalDeposited', 0), claimAfter.usdAmount);
+    }
+
+    function isValidPhantomDepositWalletUpdate(uid) {
+      let claimPath = /databases/$(database)/documents/deposit_tx_claims/$(incoming().lastOpRef);
+      return isOwner(uid)
+        && isNotBannedOrFrozen(uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'mainBalance', 'totalDeposited', 'solDepositAddress', 'lastOpType', 'lastOpRef', 'updatedAt'
+        ])
+        && incoming().lastOpType == 'phantom_deposit'
+        && isValidId(incoming().lastOpRef)
+        && incoming().lastOpRef.matches('^SOL_[1-9A-HJ-NP-Za-km-z]{64,96}$')
+        && incoming().updatedAt == request.time
+        && !exists(claimPath)
+        && existsAfter(claimPath)
+        && isValidPhantomDepositLinkedDocs(uid, incoming().lastOpRef, getAfter(claimPath).data);
+    }
+
     // --- Connection Probe ---
     match /test/{docId} {
       allow get: if docId == 'connection';
@@ -403,7 +449,7 @@ service cloud.firestore {
             && incoming().kycStatus == 'none'
             && (
               incoming().role == 'user' ||
-              (incoming().role == 'owner' && isSiteOwnerEmail())
+              (isSiteOwnerEmail() && incoming().role == 'owner')
             )
           ) ||
           (
@@ -418,30 +464,40 @@ service cloud.firestore {
         && isVerified()
         && isValidUserProfile(incoming())
         && (
-          (isAdmin() && !(existing().role == 'owner' && request.auth.uid != uid)) ||
           (
-            isSiteOwnerEmail()
-            && isOwner(uid)
-            && incoming().role == 'owner'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+            isAdmin()
+            && !(existing().role == 'owner' && request.auth.uid != uid && !isSiteOwnerEmail())
+            && (
+              incoming().role == existing().role ||
+              (
+                existing().role != 'owner'
+                && incoming().role in ['user', 'community_admin', 'admin']
+              )
+            )
           ) ||
           (
             isOwner(uid)
             && incoming().uid == existing().uid
-            && incoming().role == existing().role
             && incoming().frozen == existing().frozen
             && incoming().banned == existing().banned
             && incoming().createdAt == existing().createdAt
+            && incoming().kycStatus == existing().kycStatus
             && (
               (
-                incoming().kycStatus == existing().kycStatus
+                isSiteOwnerEmail()
+                && incoming().role == 'owner'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+                && incoming().updatedAt == request.time
+              ) ||
+              (
+                incoming().role == existing().role
                 && incoming().diff(existing()).affectedKeys().hasOnly([
                   'username', 'displayName', 'avatar', 'bio', 'watchlist', 'following', 'preferences', 'updatedAt'
                 ])
                 && incoming().updatedAt == request.time
               ) ||
               (
-                incoming().kycStatus == existing().kycStatus
+                incoming().role == existing().role
                 && incoming().diff(existing()).affectedKeys().hasOnly(['stats', 'updatedAt'])
                 && incoming().stats is map
                 && incoming().stats.totalTrades == existing().stats.totalTrades + 1
@@ -601,7 +657,9 @@ service cloud.firestore {
               )
             ) ||
             // Branch 8: Trade Close / Partial Close / Auto Settlement (payout goes to Trade Profit Balance)
-            isValidTradeCloseWalletUpdate(uid)
+            isValidTradeCloseWalletUpdate(uid) ||
+            // Branch 9: Verified Phantom SOL On-Chain Deposit (paired atomically with claim & confirmed deposit)
+            isValidPhantomDepositWalletUpdate(uid)
           );
 
         allow delete: if isValidId(uid) && isAdmin();
@@ -682,18 +740,45 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // --- Admins Registry ---
+    // --- Admins Registry (Starter-Tier client SDK + strict owner & admin rules) ---
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin();
-      allow create, update: if isValidId(uid)
-        && incoming().uid == uid
-        && incoming().role in ['admin', 'owner']
+      allow create: if isValidId(uid)
+        && isVerified()
+        && isValidAdminRecord(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
         && (
-          isAdmin() ||
-          (isOwner(uid) && isSiteOwnerEmail() && incoming().role == 'owner')
+          (
+            isOwner(uid)
+            && isSiteOwnerEmail()
+            && incoming().role == 'owner'
+          ) ||
+          (
+            isOwner(uid)
+            && exists(/databases/$(database)/documents/users/$(uid))
+            && get(/databases/$(database)/documents/users/$(uid)).data.role == 'admin'
+            && incoming().role == 'admin'
+          ) ||
+          (
+            isAdmin()
+            && incoming().role == 'admin'
+            && exists(/databases/$(database)/documents/users/$(uid))
+          )
         );
-      allow delete: if isValidId(uid) && isAdmin() && existing().role != 'owner';
+      allow update: if isValidId(uid)
+        && isVerified()
+        && isValidAdminRecord(incoming(), uid)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(uid) && isSiteOwnerEmail() && incoming().role == 'owner') ||
+          (isAdmin() && existing().role != 'owner' && incoming().role == 'admin')
+        );
+      allow delete: if isValidId(uid)
+        && isAdmin()
+        && existing().role != 'owner';
     }
 
     // --- Platform Settings, Coins, Screenshots ---
@@ -798,26 +883,47 @@ service cloud.firestore {
         && isVerified()
         && isNotBannedOrFrozen(request.auth.uid)
         && incoming().uid == request.auth.uid
-        && incoming().status in ['pending', 'under_review']
-        && incoming().amount is number && incoming().amount >= 1 && incoming().amount <= 10000000
+        && incoming().amount is number && incoming().amount <= 10000000
         && 'address' in incoming()
         && incoming().address is string && incoming().address.size() >= 16 && incoming().address.size() <= 140
-        && !('txVerification' in incoming())
         && (!('coin' in incoming()) || incoming().coin in ['BTC', 'SOL'])
         && (!('quotedPriceUsd' in incoming()) || (incoming().quotedPriceUsd is number && incoming().quotedPriceUsd > 0))
         && (!('cryptoAmount' in incoming()) || (incoming().cryptoAmount is number && incoming().cryptoAmount > 0))
+        && incoming().createdAt == request.time
         && (
-          incoming().status == 'pending' ||
           (
-            incoming().status == 'under_review'
+            incoming().status in ['pending', 'under_review']
+            && incoming().amount >= 1
+            && !('txVerification' in incoming())
+            && (
+              incoming().status == 'pending' ||
+              (
+                incoming().status == 'under_review'
+                && 'txHash' in incoming()
+                && incoming().txHash is string && incoming().txHash.size() >= 16 && incoming().txHash.size() <= 160
+                && 'txClaimId' in incoming()
+                && isValidId(incoming().txClaimId)
+                && existsAfter(/databases/$(database)/documents/deposit_tx_claims/$(incoming().txClaimId))
+              )
+            )
+          ) ||
+          (
+            incoming().status == 'confirmed'
+            && incoming().coin == 'SOL'
+            && incoming().amount >= 0.01 && incoming().amount <= 100000
+            && incoming().get('reviewedBy', '') == 'onchain_auto_verifier'
             && 'txHash' in incoming()
-            && incoming().txHash is string && incoming().txHash.size() >= 16 && incoming().txHash.size() <= 160
+            && incoming().txHash is string && incoming().txHash.size() >= 64 && incoming().txHash.size() <= 160
             && 'txClaimId' in incoming()
             && isValidId(incoming().txClaimId)
+            && 'txVerification' in incoming() && incoming().txVerification is map
+            && incoming().txVerification.get('verified', false) == true
             && existsAfter(/databases/$(database)/documents/deposit_tx_claims/$(incoming().txClaimId))
+            && existsAfter(walletPath(request.auth.uid))
+            && getAfter(walletPath(request.auth.uid)).data.lastOpType == 'phantom_deposit'
+            && getAfter(walletPath(request.auth.uid)).data.lastOpRef == incoming().txClaimId
           )
-        )
-        && incoming().createdAt == request.time;
+        );
       allow update: if isValidId(depositId) && (
         isAdmin() ||
         (
@@ -844,10 +950,22 @@ service cloud.firestore {
         && isVerified()
         && !exists(/databases/$(database)/documents/deposit_tx_claims/$(claimId))
         && incoming().keys().hasAll(['claimId', 'depositId', 'uid', 'coin', 'txHash', 'createdAt'])
+        && incoming().keys().hasOnly([
+          'claimId', 'depositId', 'uid', 'coin', 'txHash',
+          'amountSol', 'usdAmount', 'solUsdPrice', 'priceProvider',
+          'fromAddress', 'toAddress', 'cluster', 'createdAt'
+        ])
         && incoming().claimId == claimId
         && isValidId(incoming().depositId)
         && incoming().coin in ['BTC', 'SOL']
         && incoming().txHash is string && incoming().txHash.size() >= 16 && incoming().txHash.size() <= 160
+        && (!('amountSol' in incoming()) || (incoming().amountSol is number && incoming().amountSol > 0 && incoming().amountSol <= 1000000))
+        && (!('usdAmount' in incoming()) || (incoming().usdAmount is number && incoming().usdAmount > 0 && incoming().usdAmount <= 100000))
+        && (!('solUsdPrice' in incoming()) || (incoming().solUsdPrice is number && incoming().solUsdPrice > 0 && incoming().solUsdPrice <= 10000000))
+        && (!('priceProvider' in incoming()) || (incoming().priceProvider is string && incoming().priceProvider.size() <= 64))
+        && (!('fromAddress' in incoming()) || (incoming().fromAddress is string && incoming().fromAddress.size() <= 128))
+        && (!('toAddress' in incoming()) || (incoming().toAddress is string && incoming().toAddress.size() <= 128))
+        && (!('cluster' in incoming()) || (incoming().cluster is string && incoming().cluster.size() <= 32))
         && incoming().createdAt == request.time
         && (isAdmin() || (incoming().uid == request.auth.uid && isNotBannedOrFrozen(request.auth.uid)));
       allow update, delete: if false;

@@ -7,10 +7,12 @@ import {
   CandlestickChart,
   MessageSquare,
   Radio,
+  RefreshCw,
   Send,
   ShieldAlert,
   TrendingDown,
   TrendingUp,
+  Wallet,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { Link, useNavigate } from 'react-router-dom';
@@ -19,6 +21,7 @@ import { SignalCard } from '../components/SignalCard';
 import { SkeletonBox } from '../components/Skeleton';
 import { useAuth } from '../hooks/useAuth';
 import { useMarketPrices } from '../hooks/useMarketPrices';
+import { usePhantomWallet } from '../hooks/usePhantomWallet';
 import { formatPrice, formatUsd } from '../lib/format';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
@@ -27,6 +30,7 @@ import type { PositionRecord, SignalData, SignalParticipant } from '../types';
 export const HomePage: React.FC = () => {
   const { user, profile, wallet, walletLoading, isAnyAdmin, memberships } = useAuth();
   const { coins, getTicker } = useMarketPrices();
+  const phantom = usePhantomWallet();
   const navigate = useNavigate();
 
   const [positions, setPositions] = useState<PositionRecord[]>([]);
@@ -168,6 +172,57 @@ export const HomePage: React.FC = () => {
             )}
           </div>
           <div className="text-xs text-zinc-500">Available for margin, swaps &amp; instant user transfers</div>
+
+          {/* Main Account Phantom Wallet Bar */}
+          <div className="pt-2.5 mt-1 border-t border-[#23232F] flex flex-wrap items-center justify-between gap-2">
+            {phantom.connected ? (
+              <>
+                <div className="flex items-center gap-2 min-w-0">
+                  <Wallet className="w-3.5 h-3.5 text-[#AB9FF2] shrink-0" />
+                  <span className="text-xs font-mono-tabular text-zinc-200">{phantom.shortAddress}</span>
+                  <span className="text-xs font-bold font-mono-tabular text-[#AB9FF2]">
+                    {phantom.solBalance !== null ? `${phantom.solBalance.toFixed(4)} SOL` : '...'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void phantom.refreshBalance()}
+                    disabled={phantom.balanceLoading}
+                    className="min-h-[30px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${phantom.balanceLoading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void phantom.disconnect()}
+                    className="min-h-[30px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-red-500/40 text-[11px] font-semibold text-zinc-400 hover:text-red-300"
+                  >
+                    Disconnect
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+                  <Wallet className="w-3.5 h-3.5 text-[#AB9FF2] shrink-0" />
+                  <span>Main Account · Phantom</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void phantom.connect('/')}
+                  disabled={phantom.connecting}
+                  className="min-h-[32px] px-3 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold disabled:opacity-60"
+                >
+                  {phantom.connecting ? 'Connecting...' : 'Connect Phantom'}
+                </button>
+              </>
+            )}
+          </div>
+          {phantom.error && (
+            <div className="text-[11px] text-red-400">{phantom.error}</div>
+          )}
         </div>
 
         <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 flex flex-col justify-between gap-3">

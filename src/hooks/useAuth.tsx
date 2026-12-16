@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { collection, doc, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { bootstrapUser } from '../lib/actions/authActions';
-import { auth, db, googleProvider } from '../lib/firebase';
+import { auth, db, googleProvider, isFirebaseConfigured } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { DEFAULT_PLATFORM_SETTINGS, normalizePlatformSettings } from '../lib/actions/common';
 import type { NotificationItem, PlatformSettings, UserMembership, UserProfile, UserWallet } from '../types';
@@ -29,14 +29,6 @@ interface AuthContextValue {
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
-
-function getConfiguredOwnerEmails(): string[] {
-  const raw = import.meta.env.VITE_OWNER_EMAIL || 'janny.will19@gmail.com,goal51510@gmail.com';
-  return String(raw)
-    .split(',')
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean);
-}
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [authReady, setAuthReady] = useState(false);
@@ -83,6 +75,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   useEffect(() => {
+    if (!isFirebaseConfigured) {
+      setAuthReady(true);
+      setProfileLoading(false);
+      setWalletLoading(false);
+      return;
+    }
     const unsub = onAuthStateChanged(auth, (fbUser) => {
       setUser(fbUser);
       setAuthReady(true);
@@ -248,9 +246,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const isOwner = useMemo(() => {
-    const email = (user?.email || '').toLowerCase();
-    return profile?.role === 'owner' || getConfiguredOwnerEmails().includes(email);
-  }, [user?.email, profile?.role]);
+    return profile?.role === 'owner';
+  }, [profile?.role]);
 
   const isSiteAdmin = useMemo(
     () => isOwner || profile?.role === 'admin',

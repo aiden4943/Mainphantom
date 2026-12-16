@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Ban, CheckCircle2, DollarSign, Edit3, KeyRound, Lock, Search, Shield, Trash2, Unlock } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Ban, CheckCircle2, DollarSign, Edit3, History, KeyRound, Lock, Search, Shield, ShieldPlus, Trash2, Unlock, UserMinus } from 'lucide-react';
 import { doc, getDoc } from 'firebase/firestore';
 import { UserAvatar } from '../Avatar';
 import { useToast } from '../Toast';
@@ -7,10 +7,15 @@ import {
   adjustBalance,
   adminAssignUserDepositAddress,
   adminUpdateUsername,
+  grantSiteAdmin,
+  listSiteAdmins,
+  revokeSiteAdmin,
   updateUserStatus,
+  type AdminRoleAuditItem,
+  type SiteAdminEntry,
 } from '../../lib/actions/adminActions';
 import { db } from '../../lib/firebase';
-import { formatUsd } from '../../lib/format';
+import { formatDateTime, formatUsd } from '../../lib/format';
 import type { UserProfile, UserWallet } from '../../types';
 
 interface AdminUsersPanelProps {
@@ -41,6 +46,28 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
   const [solAddrDraft, setSolAddrDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
+  const [siteAdmins, setSiteAdmins] = useState<SiteAdminEntry[]>([]);
+  const [adminRoleLogs, setAdminRoleLogs] = useState<AdminRoleAuditItem[]>([]);
+  const [loadingAdmins, setLoadingAdmins] = useState(false);
+  const [newAdminIdentifier, setNewAdminIdentifier] = useState('');
+  const [adminActionBusy, setAdminActionBusy] = useState(false);
+
+  const loadSiteAdmins = useCallback(async () => {
+    setLoadingAdmins(true);
+    try {
+      const data = await listSiteAdmins();
+      setSiteAdmins(data.admins);
+      setAdminRoleLogs(data.logs);
+    } catch {
+      // Fall back quietly if backend Firebase Admin is not yet configured
+    } finally {
+      setLoadingAdmins(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSiteAdmins();
+  }, [loadSiteAdmins]);
 
   const selectedUser = useMemo(
     () => (selectedUid ? users.find((u) => u.uid === selectedUid) || null : null),
@@ -221,6 +248,9 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
       if (subAction === 'delete' && selectedUser?.uid === u.uid) {
         setSelectedUid(null);
       }
+      if (subAction === 'set_role') {
+        await loadSiteAdmins();
+      }
       showToast(
         subAction === 'set_role'
           ? `Role updated to ${role === 'admin' ? 'Site Admin' : 'Standard User'}.`
@@ -234,8 +264,164 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
     }
   };
 
+  const handleAddSiteAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newAdminIdentifier.trim();
+    if (!cleaned) {
+      showToast('Enter an email address or @username.', 'error');
+      return;
+    }
+    setAdminActionBusy(true);
+    try {
+      const target = await grantSiteAdmin(cleaned);
+      setNewAdminIdentifier('');
+      await loadSiteAdmins();
+      showToast(
+        target.alreadyAdmin
+          ? `@${target.username} already has full Site Admin access.`
+          : `Granted full Site Admin access to @${target.username}.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to add site admin.', 'error');
+    } finally {
+      setAdminActionBusy(false);
+    }
+  };
+
+  const handleRemoveSiteAdmin = async (adminEntry: SiteAdminEntry) => {
+    if (siteAdmins.length <= 1) {
+      showToast('The last remaining site admin cannot be removed.', 'error');
+      return;
+    }
+    setAdminActionBusy(true);
+    try {
+      await revokeSiteAdmin(adminEntry.uid);
+      await loadSiteAdmins();
+      showToast(`Removed Site Admin access from @${adminEntry.username}.`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to remove site admin.', 'error');
+    } finally {
+      setAdminActionBusy(false);
+    }
+  };
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+    <div className="space-y-6">
+      {/* Server-Enforced Site Admin Management */}
+      <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldPlus className="w-4 h-4 text-[#AB9FF2]" />
+            <h3 className="text-sm font-bold">Site Admin Access Management</h3>
+          </div>
+          <span className="text-[11px] text-zinc-400">
+            {loadingAdmins ? 'Refreshing...' : `${siteAdmins.length} active site admin(s)`}
+          </span>
+        </div>
+
+        <form onSubmit={(e) => void handleAddSiteAdmin(e)} className="flex flex-col sm:flex-row gap-2.5">
+          <input
+            type="text"
+            value={newAdminIdentifier}
+            onChange={(e) => setNewAdminIdentifier(e.target.value)}
+            placeholder="Add admin by email or @username..."
+            className="flex-1 min-h-[42px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-sm text-white focus:outline-none focus:border-[#AB9FF2]"
+          />
+          <button
+            type="submit"
+            disabled={adminActionBusy || !newAdminIdentifier.trim()}
+            className="min-h-[42px] px-4 rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold shrink-0 disabled:opacity-50"
+          >
+            {adminActionBusy ? 'Updating...' : 'Add Site Admin'}
+          </button>
+        </form>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-zinc-400">Active Site Admins</div>
+            {siteAdmins.length === 0 ? (
+              <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-3 text-xs text-zinc-500">
+                {loadingAdmins
+                  ? 'Loading site admins...'
+                  : 'No active site admins found yet.'}
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
+                {siteAdmins.map((adminEntry) => {
+                  const isLastAdmin = siteAdmins.length <= 1;
+                  return (
+                    <div
+                      key={adminEntry.uid}
+                      className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 py-2.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white truncate">
+                          @{adminEntry.username}{' '}
+                          <span className="text-[10px] uppercase text-[#AB9FF2] ml-1">
+                            {adminEntry.role}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400 truncate">
+                          {adminEntry.email || adminEntry.uid}
+                        </div>
+                        {adminEntry.addedByUsername && (
+                          <div className="text-[10px] text-zinc-500 truncate">
+                            Added by @{adminEntry.addedByUsername}
+                            {adminEntry.createdAtMs ? ` · ${formatDateTime(adminEntry.createdAtMs)}` : ''}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={adminActionBusy || isLastAdmin}
+                        title={
+                          isLastAdmin
+                            ? 'The last remaining admin can never be removed'
+                            : 'Remove admin access'
+                        }
+                        onClick={() => void handleRemoveSiteAdmin(adminEntry)}
+                        className="min-h-[32px] px-2.5 rounded-xl bg-red-500/15 border border-red-500/30 text-red-300 text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <UserMinus className="w-3 h-3" />
+                        <span>Remove</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-semibold text-zinc-400 flex items-center gap-1.5">
+              <History className="w-3.5 h-3.5 text-[#AB9FF2]" />
+              <span>Admin Role Audit Log</span>
+            </div>
+            {adminRoleLogs.length === 0 ? (
+              <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-3 text-xs text-zinc-500">
+                No admin additions or removals logged yet.
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
+                {adminRoleLogs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-3.5 py-2 text-[11px]"
+                  >
+                    <div className="text-zinc-200">{log.details}</div>
+                    <div className="text-[10px] text-zinc-500 mt-0.5">
+                      {log.createdAtMs ? formatDateTime(log.createdAtMs) : 'Just now'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
       {/* User Directory */}
       <div className="lg:col-span-2 rounded-3xl bg-[#14141B] border border-[#23232F] p-4 space-y-3">
         <div className="flex items-center justify-between px-1">
@@ -583,6 +769,7 @@ export const AdminUsersPanel: React.FC<AdminUsersPanelProps> = ({
             )}
           </>
         )}
+      </div>
       </div>
     </div>
   );

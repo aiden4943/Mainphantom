@@ -1,6 +1,11 @@
-import {createRoot} from 'react-dom/client';
+import { Buffer } from 'buffer';
+import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+
+if (typeof globalThis !== 'undefined' && !('Buffer' in globalThis)) {
+  (globalThis as { Buffer?: typeof Buffer }).Buffer = Buffer;
+}
 
 // Remove any stale Vite dev service worker registrations so dynamic ES modules never fail to fetch
 if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {

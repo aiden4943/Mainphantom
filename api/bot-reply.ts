@@ -1,8 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
+import { getFirebaseProjectIdFromEnv } from './_lib/firebaseAdmin.js';
 import {
   BOT_PERSONAS,
   normalizeLineKey,
@@ -21,16 +20,7 @@ let certsExpiresAt = 0;
 const roomLastReply = new Map<string, number>();
 
 function getFirebaseProjectId(): string {
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
-      if (parsed.projectId) return parsed.projectId;
-    }
-  } catch {
-    // fallback below
-  }
-  return process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '';
+  return getFirebaseProjectIdFromEnv();
 }
 
 async function getGooglePublicCerts(): Promise<Record<string, string>> {

@@ -883,3 +883,189 @@ export async function moveProfitBalance(params: {
     throw asActionError(err);
   }
 }
+
+export async function creditVerifiedPhantomDeposit(params: {
+  signature: string;
+  amountSol: number;
+  solUsdPrice: number;
+  usdCredited: number;
+  priceProvider: string;
+  priceUpdatedAtMs: number | null;
+  fromAddress: string;
+  toAddress: string;
+  cluster: string;
+  networkLabel: string;
+  explorerUrl: string;
+}): Promise<{
+  alreadyCredited: boolean;
+  depositId: string;
+  newMainBalance: number;
+  usdCredited: number;
+  amountSol: number;
+  solUsdPrice: number;
+}> {
+  try {
+    const user = requireAuthUser();
+    const cleanSig = assertValidDepositTxHash('SOL', params.signature);
+    const claimId = buildTxClaimId('SOL', cleanSig);
+
+    const usdCredited = Number(safeNum(params.usdCredited, 0.01, 100000, 'USD deposit credit').toFixed(2));
+    const amountSol = Number(safeNum(params.amountSol, 0.00000001, 1000000, 'SOL amount').toFixed(9));
+    const solUsdPrice = Number(safeNum(params.solUsdPrice, 0.01, 10000000, 'SOL/USD price').toFixed(6));
+
+    const claimRef = doc(db, 'deposit_tx_claims', claimId);
+    const userRef = doc(db, 'users', user.uid);
+    const walletRef = doc(db, 'users', user.uid, 'private', 'wallet');
+    const depositRef = doc(collection(db, 'deposits'));
+    const txLedgerRef = doc(collection(db, 'transactions'));
+    const notifRef = doc(collection(db, 'notifications'));
+    const feedRef = doc(collection(db, 'admin_feed'));
+
+    const txResult = await runTransaction(db, async (tx) => {
+      const [claimSnap, userSnap, walletSnap] = await Promise.all([
+        tx.get(claimRef),
+        tx.get(userRef),
+        tx.get(walletRef),
+      ]);
+
+      if (claimSnap.exists()) {
+        const existing = claimSnap.data();
+        if (String(existing.uid || '') !== user.uid) {
+          throw new Error('This Solana transaction signature has already been credited to another account.');
+        }
+        return {
+          alreadyCredited: true,
+          depositId: String(existing.depositId || ''),
+          newMainBalance: Number(walletSnap.data()?.mainBalance || 0),
+          usdCredited: Number(existing.usdAmount || usdCredited),
+          amountSol: Number(existing.amountSol || amountSol),
+          solUsdPrice: Number(existing.solUsdPrice || solUsdPrice),
+        };
+      }
+
+      if (!userSnap.exists() || !walletSnap.exists()) {
+        throw new Error('Account profile or wallet is not initialized yet.');
+      }
+
+      const userData = userSnap.data();
+      if (userData.banned === true || userData.frozen === true) {
+        throw new Error('Your account is currently restricted from deposits.');
+      }
+
+      const walletData = walletSnap.data();
+      const username = String(userData.username || (user.email || '').split('@')[0] || 'trader');
+      const prevMain = Number(walletData.mainBalance || 0);
+      const prevDeposited = Number(walletData.totalDeposited || 0);
+      const newMainBalance = Number((prevMain + usdCredited).toFixed(2));
+      const newTotalDeposited = Number((prevDeposited + usdCredited).toFixed(2));
+      const nowMs = Date.now();
+
+      tx.set(claimRef, {
+        claimId,
+        depositId: depositRef.id,
+        uid: user.uid,
+        coin: 'SOL',
+        txHash: cleanSig,
+        amountSol,
+        usdAmount: usdCredited,
+        solUsdPrice,
+        priceProvider: sanitizeText(params.priceProvider, 64, 'Live Market Feed'),
+        fromAddress: sanitizeText(params.fromAddress, 128, ''),
+        toAddress: sanitizeText(params.toAddress, 128, ''),
+        cluster: sanitizeText(params.cluster, 32, 'mainnet-beta'),
+        createdAt: serverTimestamp(),
+      });
+
+      tx.set(depositRef, {
+        uid: user.uid,
+        username,
+        email: (user.email || '').toLowerCase(),
+        coin: 'SOL',
+        amount: usdCredited,
+        usdAmount: usdCredited,
+        cryptoAmount: amountSol,
+        quotedPriceUsd: solUsdPrice,
+        priceUpdatedAtMs: Number(params.priceUpdatedAtMs || nowMs),
+        priceProvider: sanitizeText(params.priceProvider, 64, 'Live Market Feed'),
+        network: sanitizeText(params.networkLabel, 64, 'Solana Mainnet (Phantom)'),
+        address: sanitizeText(params.toAddress, 140, ''),
+        fromAddress: sanitizeText(params.fromAddress, 140, ''),
+        txHash: cleanSig,
+        txClaimId: claimId,
+        txSubmittedAtMs: nowMs,
+        txVerification: {
+          verified: true,
+          recommendedStatus: 'confirmed',
+          confirmations: 1,
+          receivedCrypto: amountSol,
+          expectedCrypto: amountSol,
+          matchedAddress: true,
+          amountMatched: true,
+          provider: `${sanitizeText(params.priceProvider, 40, 'Live Feed')} + Solana RPC`,
+          explorerUrl: sanitizeText(params.explorerUrl, 240, ''),
+          checkedAtMs: nowMs,
+          note: `On-chain Phantom transfer verified: ${amountSol} SOL ($${usdCredited.toFixed(2)} @ $${solUsdPrice.toFixed(2)}/SOL).`,
+        },
+        status: 'confirmed',
+        reviewedBy: 'onchain_auto_verifier',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.update(walletRef, {
+        mainBalance: newMainBalance,
+        totalDeposited: newTotalDeposited,
+        solDepositAddress: sanitizeText(params.toAddress, 128, ''),
+        lastOpType: 'phantom_deposit',
+        lastOpRef: claimId,
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(txLedgerRef, {
+        uid: user.uid,
+        username,
+        type: 'deposit',
+        amount: usdCredited,
+        previousBalance: prevMain,
+        newBalance: newMainBalance,
+        balanceType: 'main',
+        status: 'completed',
+        note: `Phantom SOL deposit (${amountSol.toFixed(6)} SOL @ $${solUsdPrice.toFixed(2)})`,
+        opRef: claimId,
+        createdAt: serverTimestamp(),
+      });
+
+      tx.set(notifRef, {
+        uid: user.uid,
+        title: 'Phantom SOL Deposit Credited',
+        message: `${amountSol.toFixed(6)} SOL verified on-chain ($${usdCredited.toFixed(2)} USD at $${solUsdPrice.toFixed(2)}/SOL) and added to your Main Balance.`,
+        type: 'deposit',
+        read: false,
+        link: '/wallet',
+        opRef: claimId,
+        createdAt: serverTimestamp(),
+      });
+
+      tx.set(feedRef, {
+        category: 'deposit',
+        actorUid: user.uid,
+        actorUsername: username,
+        summary: `@${username} deposited ${amountSol.toFixed(4)} SOL ($${usdCredited.toFixed(2)} USD) via Phantom`,
+        createdAt: serverTimestamp(),
+      });
+
+      return {
+        alreadyCredited: false,
+        depositId: depositRef.id,
+        newMainBalance,
+        usdCredited,
+        amountSol,
+        solUsdPrice,
+      };
+    });
+
+    return txResult;
+  } catch (err) {
+    throw asActionError(err);
+  }
+}

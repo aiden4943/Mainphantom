@@ -5,6 +5,9 @@ import { auth } from '../lib/firebase';
 export interface LiveCryptoPricesState {
   btcUsd: number | null;
   solUsd: number | null;
+  liveSolUsd: number | null;
+  liveSolUpdatedAtMs: number | null;
+  liveSolProvider: string;
   solConfigured: boolean;
   solRateSource: string;
   solRateUpdatedBy: string;
@@ -69,6 +72,9 @@ export function useLiveCryptoPrices(
 ): LiveCryptoPricesState {
   const [btcUsd, setBtcUsd] = useState<number | null>(null);
   const [solUsd, setSolUsd] = useState<number | null>(null);
+  const [liveSolUsd, setLiveSolUsd] = useState<number | null>(null);
+  const [liveSolUpdatedAtMs, setLiveSolUpdatedAtMs] = useState<number | null>(null);
+  const [liveSolProvider, setLiveSolProvider] = useState<string>('');
   const [solConfigured, setSolConfigured] = useState<boolean>(false);
   const [solRateSource, setSolRateSource] = useState<string>('Admin Configured Rate');
   const [solRateUpdatedBy, setSolRateUpdatedBy] = useState<string>('');
@@ -118,6 +124,9 @@ export function useLiveCryptoPrices(
           error?: string;
           btcUsd?: unknown;
           solUsd?: unknown;
+          liveSolUsd?: unknown;
+          liveSolUpdatedAtMs?: unknown;
+          liveSolProvider?: unknown;
           solConfigured?: unknown;
           solRateSource?: unknown;
           solRateUpdatedBy?: unknown;
@@ -134,11 +143,19 @@ export function useLiveCryptoPrices(
         const nextBtc = Number.isFinite(rawBtc) && rawBtc > 0 ? rawBtc : null;
         const rawSol = data.solUsd !== null && data.solUsd !== undefined ? Number(data.solUsd) : NaN;
         const nextSol = Number.isFinite(rawSol) && rawSol > 0 ? rawSol : null;
+        const rawLiveSol =
+          data.liveSolUsd !== null && data.liveSolUsd !== undefined ? Number(data.liveSolUsd) : NaN;
+        const nextLiveSol = Number.isFinite(rawLiveSol) && rawLiveSol > 0 ? rawLiveSol : null;
 
         if (!mountedRef.current) return;
         const fetched = Number(data.fetchedAtMs || Date.now());
         setBtcUsd(nextBtc);
         setSolUsd(nextSol);
+        setLiveSolUsd(nextLiveSol);
+        setLiveSolUpdatedAtMs(
+          nextLiveSol !== null && data.liveSolUpdatedAtMs ? Number(data.liveSolUpdatedAtMs) : null
+        );
+        setLiveSolProvider(String(data.liveSolProvider || ''));
         setSolConfigured(Boolean(data.solConfigured && nextSol !== null));
         setSolRateSource(String(data.solRateSource || 'Admin Configured Rate'));
         setSolRateUpdatedBy(String(data.solRateUpdatedBy || ''));
@@ -153,6 +170,29 @@ export function useLiveCryptoPrices(
         setError(null);
         setNowTick(Date.now());
       } catch (err) {
+        if (preferredCoin === 'SOL') {
+          try {
+            const cbSol = await fetch('https://api.coinbase.com/v2/prices/SOL-USD/spot', {
+              signal: AbortSignal.timeout(4500),
+            });
+            if (cbSol.ok) {
+              const cbJson = (await cbSol.json()) as { data?: { amount?: unknown } };
+              const val = Number(cbJson?.data?.amount);
+              if (Number.isFinite(val) && val > 0 && mountedRef.current) {
+                const now = Date.now();
+                setLiveSolUsd(val);
+                setLiveSolUpdatedAtMs(now);
+                setLiveSolProvider('Coinbase Spot');
+                setFetchedAtMs(now);
+                setError(null);
+                setNowTick(now);
+                return;
+              }
+            }
+          } catch {
+            // fall through
+          }
+        }
         if (preferredCoin !== 'SOL') {
           try {
             const fallback = await fetchClientFallbackBtcPrice();
@@ -219,6 +259,9 @@ export function useLiveCryptoPrices(
   return {
     btcUsd,
     solUsd,
+    liveSolUsd,
+    liveSolUpdatedAtMs,
+    liveSolProvider,
     solConfigured,
     solRateSource,
     solRateUpdatedBy,

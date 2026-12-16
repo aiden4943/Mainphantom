@@ -93,8 +93,12 @@
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
         "email": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 48 },
         "role": { "type": "string", "enum": ["admin", "owner"] },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "addedByUid": { "type": "string", "maxLength": 128 },
+        "addedByUsername": { "type": "string", "maxLength": 48 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "role"]
     },
@@ -487,8 +491,12 @@
       "type": "object",
       "properties": {
         "adminUid": { "type": "string", "maxLength": 128 },
+        "adminUsername": { "type": "string", "maxLength": 48 },
         "action": { "type": "string", "maxLength": 80 },
         "targetId": { "type": "string", "maxLength": 128 },
+        "targetUsername": { "type": "string", "maxLength": 48 },
+        "targetEmail": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["adminUid", "action", "createdAt"]

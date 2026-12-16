@@ -8,6 +8,7 @@ import { SkeletonBox } from './components/Skeleton';
 import { ToastProvider } from './components/Toast';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { MarketProvider } from './hooks/useMarketPrices';
+import { isFirebaseConfigured } from './lib/firebase';
 
 import { HomePage } from './pages/HomePage';
 
@@ -93,6 +94,22 @@ const PageLoader: React.FC = () => (
 
 const AppShell: React.FC = () => {
   const { authReady, user, profile, logOut } = useAuth();
+
+  if (!isFirebaseConfigured) {
+    return (
+      <div className="min-h-dvh bg-[#0B0B0F] text-[#F4F4F8] flex items-center justify-center p-6">
+        <div className="max-w-md w-full rounded-3xl bg-[#14141B] border border-[#23232F] p-6 space-y-3">
+          <ShieldAlert className="w-9 h-9 text-amber-400" />
+          <h1 className="text-lg font-bold">Firebase Configuration Required</h1>
+          <p className="text-sm text-zinc-400">
+            Configure your new Firebase Web credentials in <code className="text-zinc-200">.env</code> using the{' '}
+            <code className="text-zinc-200">VITE_FIREBASE_*</code> variables listed in{' '}
+            <code className="text-zinc-200">.env.example</code>, then restart or redeploy.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (!authReady) {
     return (

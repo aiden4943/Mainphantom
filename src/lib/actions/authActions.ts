@@ -8,6 +8,7 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  setDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -34,7 +35,7 @@ export async function bootstrapUser(
 ): Promise<{ isNew: boolean; role: string; username: string }> {
   try {
     const email = (firebaseUser.email || '').toLowerCase();
-    const isOwner = isOwnerEmail(email);
+    const ownerMatch = isOwnerEmail(email);
     const refCodeInput = sanitizeText(refCodeRaw, 32, '').toUpperCase();
 
     // Read settings for referral bonus amount (fallback cleanly if unavailable)
@@ -43,32 +44,9 @@ export async function bootstrapUser(
       const settingsSnap = await getDoc(doc(db, 'settings', 'platform'));
       if (settingsSnap.exists()) {
         referralBonus = Number(settingsSnap.data().referralBonus ?? 15);
-      } else if (isOwner) {
-        await writeBatch(db)
-          .set(doc(db, 'settings', 'platform'), {
-            ...DEFAULT_PLATFORM_SETTINGS,
-            updatedAt: serverTimestamp(),
-          })
-          .commit()
-          .catch(() => {});
       }
     } catch {
       // Keep default
-    }
-
-    if (isOwner) {
-      try {
-        const coinsCheck = await getDocs(query(collection(db, 'coins'), limit(1)));
-        if (coinsCheck.empty) {
-          const batch = writeBatch(db);
-          for (const c of DEFAULT_COINS) {
-            batch.set(doc(db, 'coins', c.id), { ...c, updatedAt: serverTimestamp() });
-          }
-          await batch.commit();
-        }
-      } catch {
-        // Ignore non-fatal seed failure
-      }
     }
 
     // Lookup optional referrer outside transaction
@@ -107,82 +85,33 @@ export async function bootstrapUser(
       ]);
 
       const baseUsername = generateUsernameBase(firebaseUser.displayName || '', email, firebaseUser.uid);
-      const uniqueUsername =
-        email === 'janny.will19@gmail.com'
-          ? 'janny_will19'
-          : `${baseUsername}_${firebaseUser.uid.slice(0, 4).toLowerCase()}`;
+      const uniqueUsername = `${baseUsername}_${firebaseUser.uid.slice(0, 4).toLowerCase()}`;
       const myReferralCode = `TX${firebaseUser.uid.slice(0, 6).toUpperCase()}`;
 
-      // Existing user: repair legacy schema if needed and never overwrite balances
+      // Existing user: keep balances intact; auto-elevate Site Owner email if needed
       if (userSnap.exists()) {
         const userData = userSnap.data();
         const currentRole = String(userData.role || 'user');
-        const allowedKeys = new Set([
-          'uid', 'username', 'displayName', 'avatar', 'bio', 'role',
-          'kycStatus', 'frozen', 'banned', 'referralCode', 'referredBy',
-          'watchlist', 'following', 'stats', 'preferences', 'createdAt', 'updatedAt',
-        ]);
-        const hasExtraKeys = Object.keys(userData).some((k) => !allowedKeys.has(k));
-        const needsOwnerRepair =
-          isOwner &&
-          (currentRole !== 'owner' ||
-            typeof userData.frozen !== 'boolean' ||
-            typeof userData.banned !== 'boolean' ||
-            !userData.kycStatus ||
-            !userData.createdAt ||
-            hasExtraKeys);
+        const resolvedRole = ownerMatch ? 'owner' : currentRole;
+        const resolvedUsername = String(userData.username || uniqueUsername);
 
-        if (needsOwnerRepair) {
-          const validKyc = ['none', 'pending', 'approved', 'rejected'].includes(String(userData.kycStatus || ''))
-            ? String(userData.kycStatus)
-            : 'none';
-          const repairedUsername =
-            typeof userData.username === 'string' && userData.username.trim().length >= 2
-              ? userData.username.trim().slice(0, 32)
-              : uniqueUsername;
-          tx.set(userRef, {
-            uid: firebaseUser.uid,
-            username: repairedUsername,
-            displayName:
-              typeof userData.displayName === 'string' && userData.displayName.trim().length >= 1
-                ? userData.displayName.trim().slice(0, 64)
-                : firebaseUser.displayName || repairedUsername,
-            avatar: typeof userData.avatar === 'string' ? userData.avatar.slice(0, 120000) : firebaseUser.photoURL || '',
-            bio: typeof userData.bio === 'string' ? userData.bio.slice(0, 240) : '',
+        if (ownerMatch && currentRole !== 'owner') {
+          tx.update(userRef, {
             role: 'owner',
-            kycStatus: validKyc,
-            frozen: Boolean(userData.frozen),
-            banned: Boolean(userData.banned),
-            referralCode:
-              typeof userData.referralCode === 'string' && userData.referralCode.trim()
-                ? userData.referralCode.trim()
-                : myReferralCode,
-            referredBy: typeof userData.referredBy === 'string' ? userData.referredBy : '',
-            watchlist: Array.isArray(userData.watchlist)
-              ? userData.watchlist.filter((s: unknown) => typeof s === 'string').slice(0, 50)
-              : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSD'],
-            following: Array.isArray(userData.following)
-              ? userData.following.filter((s: unknown) => typeof s === 'string').slice(0, 50)
-              : [],
-            stats:
-              userData.stats && typeof userData.stats === 'object'
-                ? userData.stats
-                : { totalTrades: 0, winningTrades: 0, totalProfit: 0, bestTrade: 0 },
-            preferences:
-              userData.preferences && typeof userData.preferences === 'object'
-                ? userData.preferences
-                : { currency: 'USD', notifications: true, theme: 'dark', language: 'en' },
-            createdAt: userData.createdAt || serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         }
 
-        if ((isOwner || currentRole === 'admin' || currentRole === 'owner') && !adminSnap.exists()) {
+        if ((ownerMatch || resolvedRole === 'owner' || resolvedRole === 'admin') && !adminSnap.exists()) {
           tx.set(adminRef, {
             uid: firebaseUser.uid,
             email,
-            role: isOwner || currentRole === 'owner' ? 'owner' : 'admin',
+            username: resolvedUsername,
+            role: resolvedRole === 'owner' ? 'owner' : 'admin',
+            addedByUid: ownerMatch ? 'SYSTEM_OWNER' : firebaseUser.uid,
+            addedByUsername: ownerMatch ? 'SYSTEM_OWNER' : resolvedUsername,
             createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
           });
         }
 
@@ -230,13 +159,14 @@ export async function bootstrapUser(
 
           return {
             isNew: false,
-            role: isOwner ? 'owner' : currentRole,
-            username: String(userData.username || uniqueUsername),
+            role: resolvedRole,
+            username: resolvedUsername,
           };
         }
       }
 
       createdNewUser = !userSnap.exists();
+      const initialRole = ownerMatch ? 'owner' : 'user';
 
       if (!userSnap.exists()) {
         tx.set(userRef, {
@@ -245,7 +175,7 @@ export async function bootstrapUser(
           displayName: firebaseUser.displayName || uniqueUsername,
           avatar: firebaseUser.photoURL || '',
           bio: '',
-          role: isOwner ? 'owner' : 'user',
+          role: initialRole,
           kycStatus: 'none',
           frozen: false,
           banned: false,
@@ -268,6 +198,19 @@ export async function bootstrapUser(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+
+        if (ownerMatch) {
+          tx.set(adminRef, {
+            uid: firebaseUser.uid,
+            email,
+            username: uniqueUsername,
+            role: 'owner',
+            addedByUid: 'SYSTEM_OWNER',
+            addedByUsername: 'SYSTEM_OWNER',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
 
       if (!walletSnap.exists()) {
@@ -331,18 +274,9 @@ export async function bootstrapUser(
         }
       }
 
-      if (isOwner && !adminSnap?.exists()) {
-        tx.set(adminRef, {
-          uid: firebaseUser.uid,
-          email,
-          role: 'owner',
-          createdAt: serverTimestamp(),
-        });
-      }
-
       return {
         isNew: true,
-        role: isOwner ? 'owner' : 'user',
+        role: initialRole,
         username: uniqueUsername,
       };
     });
@@ -354,6 +288,34 @@ export async function bootstrapUser(
         actorUsername: result.username,
         summary: `New trader @${result.username} signed up`,
       });
+    }
+
+    // Ensure fresh Starter Tier database has default settings/platform and coins when owner/admin signs in
+    if (result.role === 'owner' || result.role === 'admin') {
+      try {
+        const [settingsSnap, coinsSnap] = await Promise.all([
+          getDoc(doc(db, 'settings', 'platform')),
+          getDocs(query(collection(db, 'coins'), limit(1))),
+        ]);
+        if (!settingsSnap.exists()) {
+          await setDoc(doc(db, 'settings', 'platform'), {
+            ...DEFAULT_PLATFORM_SETTINGS,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (coinsSnap.empty) {
+          const batch = writeBatch(db);
+          for (const coin of DEFAULT_COINS) {
+            batch.set(doc(db, 'coins', coin.id), {
+              ...coin,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        }
+      } catch {
+        // Non-fatal if already initialized or permission blocked
+      }
     }
 
     return result;

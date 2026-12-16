@@ -184,7 +184,10 @@ export const DEFAULT_COINS = [
 ];
 
 export function getOwnerEmails(): string[] {
-  const raw = import.meta.env.VITE_OWNER_EMAIL || 'janny.will19@gmail.com,goal51510@gmail.com';
+  const raw =
+    import.meta.env.VITE_OWNER_EMAIL ||
+    import.meta.env.VITE_FIRST_ADMIN_EMAIL ||
+    'goal51510@gmail.com';
   return String(raw)
     .split(',')
     .map((e) => e.trim().toLowerCase())
