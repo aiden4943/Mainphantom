@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { LAMPORTS_PER_SOL } from '@solana/web3.js';
 import {
+  fetchAdminSolConfigFromFirestore,
   fetchLiveSolPrice,
   normalizeTxHash,
   verifyFirebaseIdTokenLight,
@@ -9,8 +10,7 @@ import { getResilientSolanaConnection } from './_lib/solanaRpcProxy.js';
 import {
   getSolanaExplorerTxUrl,
   getSolanaNetwork,
-  getTradeWalletAddress,
-  isValidTradeWalletConfigured,
+  resolveTradeWalletAddress,
 } from '../src/lib/solanaConfig.js';
 
 const SOL_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
@@ -39,14 +39,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    if (!isValidTradeWalletConfigured()) {
+    let adminTradeAccountAddress = '';
+    try {
+      const adminCfg = await fetchAdminSolConfigFromFirestore(req.headers.authorization);
+      adminTradeAccountAddress = adminCfg.tradeAccountAddress || '';
+    } catch {
+      // Fallback safely to TRADE_WALLET_ADDRESS constant in solanaConfig.ts
+    }
+
+    const resolvedTradeWallet = resolveTradeWalletAddress(adminTradeAccountAddress);
+    if (!resolvedTradeWallet.configured) {
       res.status(503).json({
-        error: 'Site receiving wallet (TRADE_WALLET_ADDRESS) is not configured yet.',
+        error:
+          'Site Trade Account address is not configured yet. Set it in Admin Settings or solanaConfig.ts.',
       });
       return;
     }
 
-    const receivingAddress = getTradeWalletAddress();
+    const receivingAddress = resolvedTradeWallet.address;
     const cluster = getSolanaNetwork();
     const explorerUrl = getSolanaExplorerTxUrl(rawSig);
 

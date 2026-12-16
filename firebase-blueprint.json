@@ -126,6 +126,7 @@
         "depositCryptoActive": { "type": "boolean" },
         "btcDepositAddress": { "type": "string", "maxLength": 256 },
         "solDepositAddress": { "type": "string", "maxLength": 256 },
+        "tradeAccountAddress": { "type": "string", "maxLength": 128 },
         "solUsdRate": { "type": ["number", "null"] },
         "solRateUpdatedAtMs": { "type": ["number", "null"] },
         "solRateUpdatedBy": { "type": "string", "maxLength": 64 },

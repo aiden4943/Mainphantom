@@ -90,8 +90,14 @@ export const SignalCard: React.FC<SignalCardProps> = ({
     [signal.requiredBalanceUsd, requiredUnits, signal.entry]
   );
 
-  const mainBalance = Number(wallet?.mainBalance ?? 0);
-  const insufficientBalance = mainBalance < requiredBalanceUsd;
+  const tradeBalance = Number(wallet?.tradeProfitBalance ?? 0);
+  const insufficientBalance = tradeBalance < requiredBalanceUsd;
+  const shortfallUsd = Math.max(0, Number((requiredBalanceUsd - tradeBalance).toFixed(2)));
+  const internalMainBalance = Number(wallet?.mainBalance ?? 0);
+  const transferLink =
+    internalMainBalance >= shortfallUsd && shortfallUsd > 0
+      ? '/wallet?tab=profit'
+      : `/wallet?tab=deposit&usd=${shortfallUsd.toFixed(2)}`;
 
   const outcome = signal.scenarioOutcome === 'loss' ? 'loss' : 'profit';
   const scenarioPct = Number(signal.scenarioPct ?? 20);
@@ -563,15 +569,16 @@ export const SignalCard: React.FC<SignalCardProps> = ({
                   <span className="flex items-center gap-1.5">
                     <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                     <span>
-                      Need {formatUsd(requiredBalanceUsd)} in Main Balance (have{' '}
-                      {formatUsd(mainBalance)}). Profit Balance cannot open trades.
+                      {tradeBalance > 0
+                        ? `Trade Account has ${formatUsd(tradeBalance)} (needs ${formatUsd(requiredBalanceUsd)}). Transfer ${formatUsd(shortfallUsd)} from Main Account.`
+                        : `Need ${formatUsd(requiredBalanceUsd)} in Trade Account. Transfer ${formatUsd(shortfallUsd)} from Main Account to join.`}
                     </span>
                   </span>
                   <Link
-                    to="/wallet?tab=deposit"
+                    to={transferLink}
                     className="font-bold text-[#AB9FF2] underline shrink-0"
                   >
-                    Top up
+                    Transfer {formatUsd(shortfallUsd)}
                   </Link>
                 </div>
               )}
@@ -582,7 +589,7 @@ export const SignalCard: React.FC<SignalCardProps> = ({
                 onClick={() => setShowConfirm(true)}
                 className="w-full min-h-[42px] rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] disabled:bg-[#1C1C26] disabled:text-zinc-500 text-[#0B0B0F] text-xs font-bold transition-colors"
               >
-                {insufficientBalance ? 'Main Balance Too Low' : 'Trade this signal'}
+                {insufficientBalance ? `Transfer ${formatUsd(shortfallUsd)} to Trade` : 'Trade this signal'}
               </button>
             </div>
           )}
@@ -602,7 +609,7 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <span className="text-[11px] text-[#AB9FF2] font-semibold">
-                  Timed signal · Main Balance
+                  Timed signal · Trade Account Balance
                 </span>
                 <h3 className="text-lg font-bold text-white">Confirm Signal Entry</h3>
               </div>
@@ -635,14 +642,14 @@ export const SignalCard: React.FC<SignalCardProps> = ({
                 <span className="text-[#22C55E] font-bold">{formatCountdown(remainingMs)}</span>
               </div>
               <div className="flex justify-between font-mono-tabular">
-                <span className="text-zinc-400">Required Main Balance</span>
+                <span className="text-zinc-400">Required Trade Balance</span>
                 <span className="text-white font-bold">
                   {requiredUnits} × ${signal.entry} = {formatUsd(requiredBalanceUsd)}
                 </span>
               </div>
               <div className="flex justify-between font-mono-tabular">
-                <span className="text-zinc-400">Available Main Balance</span>
-                <span className="text-zinc-200 font-semibold">{formatUsd(mainBalance)}</span>
+                <span className="text-zinc-400">Available Trade Balance</span>
+                <span className="text-zinc-200 font-semibold">{formatUsd(tradeBalance)}</span>
               </div>
               <div className="flex justify-between font-mono-tabular">
                 <span className="text-zinc-400">Expected Result</span>
@@ -678,10 +685,9 @@ export const SignalCard: React.FC<SignalCardProps> = ({
             </div>
 
             <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Stake is deducted from your <strong className="text-zinc-200">Main Balance only</strong>{' '}
-              (Trade Profit Balance cannot be used). One entry per trader. When the countdown ends,
-              your remaining stake plus any profit moves to{' '}
-              <strong className="text-zinc-200">Trade Profit Balance</strong>.
+              Stake is deducted from your <strong className="text-zinc-200">Trade Account Balance</strong>.
+              One entry per trader. When the countdown ends, your remaining stake plus any profit
+              returns to your <strong className="text-zinc-200">Trade Account Balance</strong>.
             </p>
 
             <div className="flex gap-2">

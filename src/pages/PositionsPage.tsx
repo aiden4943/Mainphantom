@@ -120,7 +120,7 @@ export const PositionsPage: React.FC = () => {
 
   const marginUsedTotal = positions.reduce((s, p) => s + p.marginUsed, 0);
   const unrealizedTotal = positions.reduce((s, p) => s + calcUnrealized(p), 0);
-  const freeMargin = wallet?.mainBalance ?? 0;
+  const freeMargin = wallet?.tradeProfitBalance ?? 0;
   const equity = freeMargin + marginUsedTotal + unrealizedTotal;
   const marginLevel = marginUsedTotal > 0 ? (equity / marginUsedTotal) * 100 : 999;
 

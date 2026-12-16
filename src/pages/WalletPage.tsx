@@ -95,7 +95,9 @@ export const WalletPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const phantom = usePhantomWallet();
   const [depositMethod, setDepositMethod] = useState<'phantom' | 'btc'>('phantom');
-  const [solTransferAmt, setSolTransferAmt] = useState('0.1');
+  const [transferUnit, setTransferUnit] = useState<'usd' | 'sol'>('usd');
+  const [usdTransferAmt, setUsdTransferAmt] = useState('100');
+  const [solTransferAmt, setSolTransferAmt] = useState('0.5');
   const [copiedTradeAddr, setCopiedTradeAddr] = useState(false);
 
   const rawTab = searchParams.get('tab') as WalletTab | null;
@@ -104,6 +106,17 @@ export const WalletPage: React.FC = () => {
       ? rawTab
       : 'overview';
   const setTab = (tab: WalletTab) => setSearchParams(tab === 'overview' ? {} : { tab });
+
+  const paramUsd = searchParams.get('usd');
+  useEffect(() => {
+    if (!paramUsd) return;
+    const parsed = Number(paramUsd);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      setDepositMethod('phantom');
+      setTransferUnit('usd');
+      setUsdTransferAmt(parsed.toFixed(2));
+    }
+  }, [paramUsd]);
 
   const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
   const [deposits, setDeposits] = useState<DepositRequest[]>([]);
@@ -204,7 +217,29 @@ export const WalletPage: React.FC = () => {
   }, [user]);
 
   const mainBalance = Number(wallet?.mainBalance ?? 0);
+  const effectiveMainBalance = Number((mainBalance + phantom.phantomUsdBalance).toFixed(2));
   const profitBalance = Number(wallet?.tradeProfitBalance ?? 0);
+  const activeSolUsdRate = livePrices.liveSolUsd ?? phantom.solUsdPrice;
+  const computedSolToSend = useMemo(() => {
+    if (transferUnit === 'sol') {
+      const val = Number(solTransferAmt);
+      return Number.isFinite(val) && val > 0 ? val : 0;
+    }
+    const usdVal = Number(usdTransferAmt);
+    if (!Number.isFinite(usdVal) || usdVal <= 0 || !activeSolUsdRate || activeSolUsdRate <= 0) {
+      return 0;
+    }
+    return Number((usdVal / activeSolUsdRate).toFixed(6));
+  }, [transferUnit, solTransferAmt, usdTransferAmt, activeSolUsdRate]);
+  const estimatedUsdToTransfer = useMemo(() => {
+    if (transferUnit === 'usd') {
+      const val = Number(usdTransferAmt);
+      return Number.isFinite(val) && val > 0 ? val : 0;
+    }
+    if (!activeSolUsdRate || activeSolUsdRate <= 0) return 0;
+    const val = Number(solTransferAmt);
+    return Number.isFinite(val) && val > 0 ? Number((val * activeSolUsdRate).toFixed(2)) : 0;
+  }, [transferUnit, usdTransferAmt, solTransferAmt, activeSolUsdRate]);
   const gasFee = Number(Math.max(0, Number(settings.gasFee ?? 1.5)).toFixed(2));
   const swapFeePct = Number(Math.max(0, Number(settings.swapFeePct ?? 5)).toFixed(2));
 
@@ -627,7 +662,7 @@ export const WalletPage: React.FC = () => {
     }
     if (!phantom.tradeWalletConfigured) {
       showToast(
-        'Site Trade Wallet address (TRADE_WALLET_ADDRESS) is not configured yet.',
+        'Trade Account Solana address is not configured yet. Ask an admin to set it in Settings or set TRADE_WALLET_ADDRESS in solanaConfig.ts.',
         'error'
       );
       return;
@@ -636,15 +671,20 @@ export const WalletPage: React.FC = () => {
       showToast('Deposits are currently paused for maintenance.', 'error');
       return;
     }
-    const amtSol = Number(solTransferAmt);
+    const amtSol = computedSolToSend;
     if (!Number.isFinite(amtSol) || amtSol <= 0) {
-      showToast('Enter a positive SOL transfer amount.', 'error');
+      showToast(
+        transferUnit === 'usd'
+          ? 'Enter a positive USD amount (wait for live SOL price if still loading).'
+          : 'Enter a positive SOL transfer amount.',
+        'error'
+      );
       return;
     }
     const maxTransferable = Math.max(0, (phantom.solBalance ?? 0) - phantom.estimatedFeeSol);
     if (phantom.solBalance !== null && amtSol > maxTransferable) {
       showToast(
-        `Amount exceeds your SOL balance after network fee (~${phantom.estimatedFeeSol.toFixed(6)} SOL). Max: ${maxTransferable.toFixed(6)} SOL.`,
+        `Amount exceeds your Phantom Main Account balance after network fee (~${phantom.estimatedFeeSol.toFixed(6)} SOL). Max: ${maxTransferable.toFixed(6)} SOL.`,
         'error'
       );
       return;
@@ -654,7 +694,7 @@ export const WalletPage: React.FC = () => {
     });
     if (res?.ok) {
       showToast(
-        `Credited +${formatUsd(res.usdCredited)} (${res.amountSol.toFixed(6)} SOL) to Main Balance!`,
+        `Transferred +${formatUsd(res.usdCredited)} (${res.amountSol.toFixed(6)} SOL) from Main Account to Trade Account!`,
         'success'
       );
     }
@@ -692,7 +732,7 @@ export const WalletPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Wallet</h1>
           <p className="text-sm text-zinc-400">
-            Manage Main Balance, Trade Profit Balance, live crypto deposits &amp; peer transfers
+            Manage Main Balance, Trade Account Balance, live crypto deposits &amp; peer transfers
           </p>
         </div>
         <Link
@@ -708,18 +748,22 @@ export const WalletPage: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-2.5">
           <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Main Balance (Trading &amp; Transfers)</span>
+            <span>Main Balance {phantom.connected ? '(Phantom Connected)' : '(Deposits & Transfers)'}</span>
             <Wallet className="w-4 h-4 text-[#AB9FF2]" />
           </div>
           {walletLoading ? (
             <SkeletonBox className="h-9 w-36" />
           ) : (
             <div className="text-3xl sm:text-4xl font-bold font-mono-tabular text-white">
-              {formatUsd(mainBalance)}
+              {formatUsd(effectiveMainBalance)}
             </div>
           )}
           <div className="text-xs text-zinc-500">
-            Confirmed Deposits {formatUsd(wallet?.totalDeposited ?? 0)} · Withdrawals {formatUsd(wallet?.totalWithdrawn ?? 0)}
+            {phantom.connected && mainBalance > 0
+              ? `Phantom ${formatUsd(phantom.phantomUsdBalance)} · App Main ${formatUsd(mainBalance)}`
+              : phantom.connected
+                ? `Live Phantom wallet value · Total Transferred ${formatUsd(wallet?.totalDeposited ?? 0)}`
+                : `Confirmed Deposits ${formatUsd(wallet?.totalDeposited ?? 0)} · Withdrawals ${formatUsd(wallet?.totalWithdrawn ?? 0)}`}
           </div>
 
           {/* Main Account Phantom Wallet Strip */}
@@ -730,7 +774,9 @@ export const WalletPage: React.FC = () => {
                   <span className="text-[11px] font-medium text-zinc-400">Main Account:</span>
                   <span className="text-xs font-mono-tabular text-white">{phantom.shortAddress}</span>
                   <span className="text-xs font-bold font-mono-tabular text-[#AB9FF2]">
-                    {phantom.solBalance !== null ? `${phantom.solBalance.toFixed(4)} SOL` : '...'}
+                    {phantom.solBalance !== null
+                      ? `${phantom.solBalance.toFixed(4)} SOL (${formatUsd(phantom.phantomUsdBalance)})`
+                      : '...'}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -768,9 +814,9 @@ export const WalletPage: React.FC = () => {
           </div>
         </div>
 
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-2">
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 space-y-2.5">
           <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Trade Profit Balance</span>
+            <span>Trade Account (USD Figure &amp; P&amp;L)</span>
             <ArrowLeftRight className="w-4 h-4 text-[#22C55E]" />
           </div>
           {walletLoading ? (
@@ -785,7 +831,49 @@ export const WalletPage: React.FC = () => {
             </div>
           )}
           <div className="text-xs text-zinc-500">
-            Settled P&amp;L · swap to Main Balance to trade or withdraw
+            Used for margin &amp; settled P&amp;L · real Trade Wallet only changes on real transfers
+          </div>
+
+          {/* Trade Account Solana Wallet Strip (Read-Only RPC, No Manual Connect) */}
+          <div className="pt-2.5 border-t border-[#23232F] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[11px] font-medium text-zinc-400">Real Trade Wallet:</span>
+              <span className="text-xs font-mono-tabular text-white">
+                {phantom.tradeWalletConfigured ? phantom.tradeShortAddress : 'Not Set'}
+              </span>
+              <span className="text-xs font-bold font-mono-tabular text-[#22C55E]">
+                {phantom.tradeWalletConfigured
+                  ? phantom.tradeSolBalance !== null
+                    ? `${phantom.tradeSolBalance.toFixed(4)} SOL (${formatUsd(phantom.tradeWalletUsdBalance)})`
+                    : '...'
+                  : '—'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {phantom.tradeWalletConfigured && (
+                <button
+                  type="button"
+                  onClick={() => void phantom.refreshTradeBalance()}
+                  disabled={phantom.tradeBalanceLoading}
+                  className="min-h-[28px] px-2 rounded-lg bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#22C55E] text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1 disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${phantom.tradeBalanceLoading ? 'animate-spin text-[#22C55E]' : ''}`}
+                  />
+                  <span>Refresh</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setDepositMethod('phantom');
+                  setTab('deposit');
+                }}
+                className="min-h-[28px] px-2.5 rounded-lg bg-[#22C55E] hover:bg-[#1EB355] text-[#0B0B0F] text-[11px] font-bold"
+              >
+                Transfer
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -867,13 +955,13 @@ export const WalletPage: React.FC = () => {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <div className="flex items-center gap-2">
-                    <h2 className="text-lg font-bold">Deposit via Phantom Wallet (SOL)</h2>
+                    <h2 className="text-lg font-bold">Transfer SOL to Trade Account</h2>
                     <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#AB9FF2]/15 text-[#AB9FF2] uppercase">
                       {phantom.cluster}
                     </span>
                   </div>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    Transfer SOL from your Main Account to the receiving Trade Wallet. On-chain confirmation credits your USD Main Balance automatically.
+                    Transfer real SOL from your connected Phantom Main Account directly to the Trade Account wallet. Your Trade Account balance updates in real time once confirmed.
                   </p>
                 </div>
 
@@ -883,25 +971,27 @@ export const WalletPage: React.FC = () => {
                     void phantom.refreshBalance();
                     void livePrices.refresh(true);
                   }}
-                  disabled={phantom.balanceLoading || livePrices.loading}
+                  disabled={phantom.balanceLoading || phantom.tradeBalanceLoading || livePrices.loading}
                   className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-zinc-200 flex items-center gap-1.5 disabled:opacity-60"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${phantom.balanceLoading || livePrices.loading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${phantom.balanceLoading || phantom.tradeBalanceLoading || livePrices.loading ? 'animate-spin text-[#AB9FF2]' : ''}`}
+                  />
                   <span>Refresh Balances</span>
                 </button>
               </div>
 
-              {/* Connected Main Account + Live SOL Rate Strip */}
-              <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Main Account + Trade Account + Live SOL Rate Strip */}
+              <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <div className="text-[11px] text-zinc-400">Main Account (Phantom)</div>
                   {phantom.connected ? (
                     <div className="mt-0.5 space-y-0.5">
                       <div className="text-sm font-bold font-mono-tabular text-white">
-                        {phantom.shortAddress}
+                        {formatUsd(phantom.phantomUsdBalance)}
                       </div>
                       <div className="text-xs font-mono-tabular text-[#AB9FF2]">
-                        {phantom.solBalance !== null ? `${phantom.solBalance.toFixed(6)} SOL` : 'Loading...'}
+                        {phantom.solBalance !== null ? `${phantom.solBalance.toFixed(4)} SOL` : 'Loading...'} · {phantom.shortAddress}
                       </div>
                     </div>
                   ) : (
@@ -917,9 +1007,25 @@ export const WalletPage: React.FC = () => {
                 </div>
 
                 <div>
+                  <div className="text-[11px] text-zinc-400">Real Trade Wallet (On-Chain)</div>
+                  <div className="mt-0.5 space-y-0.5">
+                    <div className="text-sm font-bold font-mono-tabular text-white">
+                      {phantom.tradeWalletConfigured ? formatUsd(phantom.tradeWalletUsdBalance) : 'Not Configured'}
+                    </div>
+                    <div className="text-xs font-mono-tabular text-[#22C55E]">
+                      {phantom.tradeWalletConfigured
+                        ? phantom.tradeSolBalance !== null
+                          ? `${phantom.tradeSolBalance.toFixed(4)} SOL`
+                          : 'Loading...'
+                        : 'Set address'} · {phantom.tradeShortAddress}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
                   <div className="text-[11px] text-zinc-400">Live SOL / USD Rate</div>
                   <div className="text-lg font-bold font-mono-tabular text-white mt-0.5">
-                    {livePrices.liveSolUsd ? `1 SOL = ${formatUsd(livePrices.liveSolUsd)}` : 'Fetching...'}
+                    {activeSolUsdRate ? `1 SOL = ${formatUsd(activeSolUsdRate)}` : 'Fetching...'}
                   </div>
                   {livePrices.liveSolProvider && (
                     <div className="text-[10px] text-zinc-500">Source: {livePrices.liveSolProvider}</div>
@@ -927,21 +1033,25 @@ export const WalletPage: React.FC = () => {
                 </div>
 
                 <div>
-                  <div className="text-[11px] text-zinc-400">Estimated USD Credit</div>
+                  <div className="text-[11px] text-zinc-400">Added to Trade Account</div>
                   <div className="text-lg font-bold font-mono-tabular text-[#22C55E] mt-0.5">
-                    {livePrices.liveSolUsd && Number(solTransferAmt) > 0
-                      ? formatUsd(Number(solTransferAmt) * livePrices.liveSolUsd)
-                      : '—'}
+                    {estimatedUsdToTransfer > 0 ? `+${formatUsd(estimatedUsdToTransfer)}` : '—'}
                   </div>
-                  <div className="text-[10px] text-zinc-500">Captured on-chain at verification</div>
+                  <div className="text-[10px] text-zinc-500">
+                    {computedSolToSend > 0 ? `${computedSolToSend.toFixed(6)} SOL sent via Phantom` : 'Enter amount below'}
+                  </div>
                 </div>
               </div>
 
-              {/* Receiving Trade Wallet Address for User Verification */}
+              {/* Receiving Trade Account Address */}
               <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-4 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="text-zinc-400">Receiving Trade Wallet Address (Verify before sending)</span>
-                  <span className="text-[11px] text-amber-300">Solana ({phantom.cluster})</span>
+                  <span className="text-zinc-400">
+                    Trade Account Solana Address (Auto-Transfer Destination)
+                  </span>
+                  <span className="text-[11px] text-amber-300">
+                    {phantom.tradeWalletSource === 'admin' ? 'Admin Configured' : 'Code Config'} · Solana ({phantom.cluster})
+                  </span>
                 </div>
                 {phantom.tradeWalletConfigured ? (
                   <div className="flex items-center justify-between gap-2">
@@ -957,7 +1067,7 @@ export const WalletPage: React.FC = () => {
                             setCopiedTradeAddr(true);
                             setTimeout(() => setCopiedTradeAddr(false), 2000);
                           },
-                          'Trade wallet address'
+                          'Trade Account address'
                         )
                       }
                       className="min-h-[36px] px-3 rounded-xl bg-[#23232F] hover:bg-[#2F2F40] text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
@@ -968,51 +1078,99 @@ export const WalletPage: React.FC = () => {
                   </div>
                 ) : (
                   <div className="text-xs text-amber-300">
-                    Receiving address placeholder detected ({phantom.tradeWalletAddress}). Replace <code className="text-white">TRADE_WALLET_ADDRESS</code> in <code className="text-white">src/lib/solanaConfig.ts</code> or env before accepting deposits.
+                    Receiving address placeholder detected ({phantom.tradeWalletAddress}). Set the Trade Account Solana address in Admin Panel → Settings or replace <code className="text-white">TRADE_WALLET_ADDRESS</code> in <code className="text-white">src/lib/solanaConfig.ts</code>.
                   </div>
                 )}
               </div>
 
-              {/* Amount Input & Transfer Submit */}
+              {/* Amount Input (USD or SOL) & Transfer Submit */}
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-medium text-zinc-400">SOL Transfer Amount</label>
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs font-medium text-zinc-400">
+                      Transfer Amount ({transferUnit === 'usd' ? 'USD' : 'SOL'})
+                    </label>
+                    <div className="inline-flex rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-0.5">
+                      {(['usd', 'sol'] as const).map((unit) => (
+                        <button
+                          key={unit}
+                          type="button"
+                          onClick={() => setTransferUnit(unit)}
+                          className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase transition-colors ${
+                            transferUnit === unit
+                              ? 'bg-[#AB9FF2] text-[#0B0B0F]'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {unit}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   {phantom.connected && phantom.solBalance !== null && (
                     <button
                       type="button"
                       onClick={() => {
-                        const max = Math.max(0, phantom.solBalance! - phantom.estimatedFeeSol);
-                        setSolTransferAmt(max > 0 ? max.toFixed(6) : '0');
+                        const maxSol = Math.max(0, phantom.solBalance! - phantom.estimatedFeeSol);
+                        if (transferUnit === 'usd' && activeSolUsdRate && activeSolUsdRate > 0) {
+                          setUsdTransferAmt((maxSol * activeSolUsdRate).toFixed(2));
+                        } else {
+                          setSolTransferAmt(maxSol > 0 ? maxSol.toFixed(6) : '0');
+                        }
                       }}
                       className="text-[11px] font-mono-tabular text-[#AB9FF2] hover:underline"
                     >
-                      Max: {Math.max(0, phantom.solBalance - phantom.estimatedFeeSol).toFixed(6)} SOL
+                      Max: {formatUsd(phantom.phantomUsdBalance)} ({Math.max(0, phantom.solBalance - phantom.estimatedFeeSol).toFixed(4)} SOL)
                     </button>
                   )}
                 </div>
 
-                <input
-                  type="number"
-                  step="any"
-                  min="0.0001"
-                  value={solTransferAmt}
-                  onChange={(e) => setSolTransferAmt(e.target.value)}
-                  placeholder="0.10"
-                  className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white font-mono-tabular focus:outline-none focus:border-[#AB9FF2]"
-                  required
-                />
+                {transferUnit === 'usd' ? (
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="1"
+                    value={usdTransferAmt}
+                    onChange={(e) => setUsdTransferAmt(e.target.value)}
+                    placeholder="100.00"
+                    className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white font-mono-tabular focus:outline-none focus:border-[#AB9FF2]"
+                    required
+                  />
+                ) : (
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.0001"
+                    value={solTransferAmt}
+                    onChange={(e) => setSolTransferAmt(e.target.value)}
+                    placeholder="0.50"
+                    className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white font-mono-tabular focus:outline-none focus:border-[#AB9FF2]"
+                    required
+                  />
+                )}
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {['0.05', '0.1', '0.25', '0.5', '1'].map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setSolTransferAmt(preset)}
-                      className="px-3 py-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-mono-tabular text-zinc-300"
-                    >
-                      {preset} SOL
-                    </button>
-                  ))}
+                  {transferUnit === 'usd'
+                    ? ['50', '100', '200', '500', '1000'].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setUsdTransferAmt(preset)}
+                          className="px-3 py-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-mono-tabular text-zinc-300"
+                        >
+                          ${preset}
+                        </button>
+                      ))
+                    : ['0.05', '0.1', '0.25', '0.5', '1'].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setSolTransferAmt(preset)}
+                          className="px-3 py-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-mono-tabular text-zinc-300"
+                        >
+                          {preset} SOL
+                        </button>
+                      ))}
                 </div>
               </div>
 
@@ -1056,13 +1214,15 @@ export const WalletPage: React.FC = () => {
                     phantom.transferring ||
                     !phantom.tradeWalletConfigured ||
                     settings.maintenanceMode ||
-                    !(Number(solTransferAmt) > 0)
+                    computedSolToSend <= 0
                   }
                   className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {phantom.transferring
                     ? 'Confirming in Phantom & Verifying On-Chain...'
-                    : `Transfer ${solTransferAmt || '0'} SOL`}
+                    : transferUnit === 'usd'
+                      ? `Transfer ${formatUsd(estimatedUsdToTransfer)} (${computedSolToSend.toFixed(4)} SOL) to Trade Account`
+                      : `Transfer ${computedSolToSend.toFixed(4)} SOL (${formatUsd(estimatedUsdToTransfer)}) to Trade Account`}
                 </button>
               )}
             </form>

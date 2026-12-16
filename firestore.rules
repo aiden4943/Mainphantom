@@ -405,8 +405,8 @@ service cloud.firestore {
         && depAfter.status == 'confirmed'
         && depAfter.txClaimId == claimId
         && approxEq(depAfter.amount, claimAfter.usdAmount)
-        && incoming().mainBalance >= 0
-        && approxEq(incoming().mainBalance - existing().get('mainBalance', 0), claimAfter.usdAmount)
+        && incoming().tradeProfitBalance >= 0
+        && approxEq(incoming().tradeProfitBalance - existing().get('tradeProfitBalance', 0), claimAfter.usdAmount)
         && approxEq(incoming().get('totalDeposited', 0) - existing().get('totalDeposited', 0), claimAfter.usdAmount);
     }
 
@@ -415,7 +415,7 @@ service cloud.firestore {
       return isOwner(uid)
         && isNotBannedOrFrozen(uid)
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'mainBalance', 'totalDeposited', 'solDepositAddress', 'lastOpType', 'lastOpRef', 'updatedAt'
+          'tradeProfitBalance', 'totalDeposited', 'solDepositAddress', 'lastOpType', 'lastOpRef', 'updatedAt'
         ])
         && incoming().lastOpType == 'phantom_deposit'
         && isValidId(incoming().lastOpRef)
@@ -621,11 +621,11 @@ service cloud.firestore {
               )
               && incoming().mainBalance >= 0
             ) ||
-            // Branch 6: Trade Open (paired with newly opened/pending position)
+            // Branch 6: Trade Open (paired with newly opened/pending position; debits Trade Account Balance)
             (
               isOwner(uid)
               && isNotBannedOrFrozen(uid)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['mainBalance', 'lastOpType', 'lastOpRef', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['tradeProfitBalance', 'lastOpType', 'lastOpRef', 'updatedAt'])
               && incoming().lastOpType == 'trade_open'
               && isValidId(incoming().lastOpRef)
               && !exists(/databases/$(database)/documents/positions/$(incoming().lastOpRef))
@@ -633,17 +633,17 @@ service cloud.firestore {
               && getAfter(/databases/$(database)/documents/positions/$(incoming().lastOpRef)).data.uid == uid
               && getAfter(/databases/$(database)/documents/positions/$(incoming().lastOpRef)).data.status in ['open', 'pending_limit']
               && approxEq(
-                existing().mainBalance - incoming().mainBalance,
+                existing().tradeProfitBalance - incoming().tradeProfitBalance,
                 getAfter(/databases/$(database)/documents/positions/$(incoming().lastOpRef)).data.marginUsed
                   + getAfter(/databases/$(database)/documents/positions/$(incoming().lastOpRef)).data.fee
               )
-              && incoming().mainBalance >= 0
+              && incoming().tradeProfitBalance >= 0
             ) ||
-            // Branch 7: Cancel Pending Limit Order (full margin + fee refund)
+            // Branch 7: Cancel Pending Limit Order (full margin + fee refund back to Trade Account Balance)
             (
               isOwner(uid)
               && isNotBannedOrFrozen(uid)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['mainBalance', 'lastOpType', 'lastOpRef', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['tradeProfitBalance', 'lastOpType', 'lastOpRef', 'updatedAt'])
               && incoming().lastOpType == 'trade_cancel'
               && isValidId(incoming().lastOpRef)
               && exists(/databases/$(database)/documents/positions/$(incoming().lastOpRef))
@@ -651,7 +651,7 @@ service cloud.firestore {
               && get(/databases/$(database)/documents/positions/$(incoming().lastOpRef)).data.status == 'pending_limit'
               && getAfter(/databases/$(database)/documents/positions/$(incoming().lastOpRef)).data.status == 'closed'
               && approxEq(
-                incoming().mainBalance - existing().mainBalance,
+                incoming().tradeProfitBalance - existing().tradeProfitBalance,
                 get(/databases/$(database)/documents/positions/$(incoming().lastOpRef)).data.marginUsed
                   + get(/databases/$(database)/documents/positions/$(incoming().lastOpRef)).data.fee
               )
@@ -800,7 +800,8 @@ service cloud.firestore {
         && (!('solRateUpdatedAtMs' in incoming()) || incoming().solRateUpdatedAtMs == null || (incoming().solRateUpdatedAtMs is number && incoming().solRateUpdatedAtMs >= 0))
         && (!('solRateUpdatedBy' in incoming()) || (incoming().solRateUpdatedBy is string && incoming().solRateUpdatedBy.size() <= 64))
         && (!('btcDepositAddress' in incoming()) || (incoming().btcDepositAddress is string && incoming().btcDepositAddress.size() <= 128))
-        && (!('solDepositAddress' in incoming()) || (incoming().solDepositAddress is string && incoming().solDepositAddress.size() <= 128));
+        && (!('solDepositAddress' in incoming()) || (incoming().solDepositAddress is string && incoming().solDepositAddress.size() <= 128))
+        && (!('tradeAccountAddress' in incoming()) || (incoming().tradeAccountAddress is string && incoming().tradeAccountAddress.size() <= 128));
       allow delete: if isValidId(docId) && isAdmin();
     }
 

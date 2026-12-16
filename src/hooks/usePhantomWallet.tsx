@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { callApi } from '../lib/apiClient';
 import { creditVerifiedPhantomDeposit } from '../lib/actions/walletActions';
 import {
@@ -17,10 +17,12 @@ import {
   type PhantomSession,
 } from '../lib/phantomWallet';
 import {
-  getTradeWalletAddress,
-  isValidTradeWalletConfigured,
+  resolveTradeWalletAddress,
   shortenSolanaAddress,
 } from '../lib/solanaConfig';
+import { useAuth } from './useAuth';
+import { useMarketPrices } from './useMarketPrices';
+import { auth } from '../lib/firebase';
 
 export interface PhantomDepositVerifyResult {
   ok: boolean;
@@ -29,7 +31,7 @@ export interface PhantomDepositVerifyResult {
   amountSol: number;
   solUsdPrice: number;
   usdCredited: number;
-  newMainBalance?: number;
+  newTradeBalance?: number;
   explorerUrl?: string;
 }
 
@@ -39,19 +41,28 @@ export interface UsePhantomWalletReturn {
   publicKey: string;
   shortAddress: string;
   solBalance: number | null;
+  solUsdPrice: number | null;
+  phantomUsdBalance: number;
   estimatedFeeSol: number;
   balanceLoading: boolean;
+  tradeSolBalance: number | null;
+  tradeWalletUsdBalance: number;
+  tradeBalanceLoading: boolean;
+  tradeBalanceError: string | null;
+  tradeWalletAddress: string;
+  tradeShortAddress: string;
+  tradeWalletSource: 'admin' | 'code';
+  tradeWalletConfigured: boolean;
   connecting: boolean;
   transferring: boolean;
   error: string | null;
   statusMessage: string | null;
   lastDepositResult: PhantomDepositVerifyResult | null;
-  tradeWalletAddress: string;
-  tradeWalletConfigured: boolean;
   cluster: string;
   connect: (returnPath?: string) => Promise<void>;
   disconnect: () => Promise<void>;
   refreshBalance: () => Promise<void>;
+  refreshTradeBalance: () => Promise<void>;
   transferAndVerifyDeposit: (
     amountSol: number,
     options?: { returnPath?: string }
@@ -61,11 +72,64 @@ export interface UsePhantomWalletReturn {
 
 const REFRESH_INTERVAL_MS = 30_000;
 
-export function usePhantomWallet(): UsePhantomWalletReturn {
+const PhantomContext = createContext<UsePhantomWalletReturn | null>(null);
+
+async function fetchLiveSolUsdRate(): Promise<number | null> {
+  try {
+    const headers: Record<string, string> = {};
+    if (auth.currentUser) {
+      try {
+        const token = await auth.currentUser.getIdToken();
+        if (token) headers.Authorization = `Bearer ${token}`;
+      } catch {
+        // Ignore auth token race
+      }
+    }
+    const resp = await fetch('/api/crypto-prices?coin=SOL', { cache: 'no-store', headers });
+    if (resp.ok) {
+      const data = (await resp.json().catch(() => ({}))) as { liveSolUsd?: unknown; solUsd?: unknown };
+      const val = Number(data.liveSolUsd ?? data.solUsd);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  } catch {
+    // Fall back to Coinbase Spot below
+  }
+
+  try {
+    const cbResp = await fetch('https://api.coinbase.com/v2/prices/SOL-USD/spot', {
+      signal: AbortSignal.timeout(4500),
+    });
+    if (cbResp.ok) {
+      const cbJson = (await cbResp.json()) as { data?: { amount?: unknown } };
+      const val = Number(cbJson?.data?.amount);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  } catch {
+    // Fall back to market ticker in provider
+  }
+
+  return null;
+}
+
+export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user, settings } = useAuth();
+  const { getTicker } = useMarketPrices();
+
+  const resolvedTradeWallet = useMemo(
+    () => resolveTradeWalletAddress(settings.tradeAccountAddress),
+    [settings.tradeAccountAddress]
+  );
+
   const [session, setSession] = useState<PhantomSession | null>(null);
   const [solBalance, setSolBalance] = useState<number | null>(null);
+  const [apiSolUsd, setApiSolUsd] = useState<number | null>(null);
   const [estimatedFeeSol, setEstimatedFeeSol] = useState<number>(0.000005);
   const [balanceLoading, setBalanceLoading] = useState<boolean>(false);
+
+  const [tradeSolBalance, setTradeSolBalance] = useState<number | null>(null);
+  const [tradeBalanceLoading, setTradeBalanceLoading] = useState<boolean>(false);
+  const [tradeBalanceError, setTradeBalanceError] = useState<string | null>(null);
+
   const [connecting, setConnecting] = useState<boolean>(false);
   const [transferring, setTransferring] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,37 +140,77 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
   const mountedRef = useRef(true);
   const handledCallbackRef = useRef(false);
 
-  const refreshBalanceFor = useCallback(async (pubkey: string) => {
-    if (!pubkey) return;
-    setBalanceLoading(true);
-    try {
-      const [bal, fee] = await Promise.all([
-        fetchSolBalance(pubkey),
-        estimateSolTransferFeeSol(),
-      ]);
-      if (!mountedRef.current) return;
-      setError(null);
-      setSolBalance(bal);
-      setEstimatedFeeSol(fee);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(normalizePhantomError(err));
-    } finally {
-      if (mountedRef.current) {
-        setBalanceLoading(false);
-      }
+  const refreshSolRate = useCallback(async () => {
+    const rate = await fetchLiveSolUsdRate();
+    if (mountedRef.current && rate !== null && rate > 0) {
+      setApiSolUsd(rate);
     }
   }, []);
 
+  const refreshBalanceFor = useCallback(
+    async (pubkey: string) => {
+      if (!pubkey) return;
+      setBalanceLoading(true);
+      try {
+        const [bal, fee] = await Promise.all([
+          fetchSolBalance(pubkey),
+          estimateSolTransferFeeSol(),
+          refreshSolRate(),
+        ]);
+        if (!mountedRef.current) return;
+        setError(null);
+        setSolBalance(bal);
+        setEstimatedFeeSol(fee);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setError(normalizePhantomError(err));
+      } finally {
+        if (mountedRef.current) {
+          setBalanceLoading(false);
+        }
+      }
+    },
+    [refreshSolRate]
+  );
+
+  const refreshTradeBalance = useCallback(async () => {
+    if (!user || !resolvedTradeWallet.configured) {
+      if (mountedRef.current) {
+        setTradeSolBalance(null);
+        setTradeBalanceError(null);
+      }
+      return;
+    }
+    setTradeBalanceLoading(true);
+    try {
+      const [bal] = await Promise.all([
+        fetchSolBalance(resolvedTradeWallet.address),
+        refreshSolRate(),
+      ]);
+      if (!mountedRef.current) return;
+      setTradeBalanceError(null);
+      setTradeSolBalance(bal);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setTradeBalanceError(normalizePhantomError(err));
+    } finally {
+      if (mountedRef.current) {
+        setTradeBalanceLoading(false);
+      }
+    }
+  }, [user, resolvedTradeWallet.configured, resolvedTradeWallet.address, refreshSolRate]);
+
   const refreshBalance = useCallback(async () => {
-    if (!session?.publicKey) return;
-    await refreshBalanceFor(session.publicKey);
-  }, [session?.publicKey, refreshBalanceFor]);
+    const tasks: Array<Promise<void>> = [refreshTradeBalance(), refreshSolRate()];
+    if (session?.publicKey) {
+      tasks.push(refreshBalanceFor(session.publicKey));
+    }
+    await Promise.all(tasks);
+  }, [session?.publicKey, refreshBalanceFor, refreshTradeBalance, refreshSolRate]);
 
   const verifyDepositSignature = useCallback(
     async (signature: string, pubkey?: string): Promise<PhantomDepositVerifyResult> => {
       const conn = getSolanaConnection();
-      // Poll briefly in case deep-link return arrived milliseconds before RPC confirmation
       for (let i = 0; i < 6; i++) {
         try {
           const status = await conn.getSignatureStatus(signature);
@@ -159,7 +263,7 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
         amountSol: credited.amountSol,
         solUsdPrice: credited.solUsdPrice,
         usdCredited: credited.usdCredited,
-        newMainBalance: credited.newMainBalance,
+        newTradeBalance: credited.newTradeBalance,
         explorerUrl: verifiedOnChain.explorerUrl,
       };
 
@@ -167,8 +271,8 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
         setLastDepositResult(result);
         setStatusMessage(
           result.alreadyCredited
-            ? `Deposit already credited: ${result.amountSol.toFixed(6)} SOL ($${result.usdCredited.toFixed(2)}).`
-            : `Deposit confirmed! +$${result.usdCredited.toFixed(2)} USD (${result.amountSol.toFixed(6)} SOL @ $${result.solUsdPrice.toFixed(2)}) credited to Main Balance.`
+            ? `Transfer already credited: ${result.amountSol.toFixed(6)} SOL ($${result.usdCredited.toFixed(2)}).`
+            : `Transferred ${result.amountSol.toFixed(6)} SOL (+$${result.usdCredited.toFixed(2)} USD @ $${result.solUsdPrice.toFixed(2)}) to Trade Account.`
         );
       }
       return result;
@@ -182,6 +286,7 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
     let active = true;
 
     const init = async () => {
+      void refreshSolRate();
       let callbackOutcome = null;
       if (!handledCallbackRef.current) {
         handledCallbackRef.current = true;
@@ -214,6 +319,7 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
           if (restored?.publicKey) {
             void refreshBalanceFor(restored.publicKey);
           }
+          void refreshTradeBalance();
         } catch (err) {
           if (active) setError(normalizePhantomError(err));
         } finally {
@@ -224,7 +330,6 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
 
     void init();
 
-    // Listen to injected wallet account/disconnect events
     const provider = getInjectedPhantomProvider();
     const handleAccountChanged = (newKey: unknown) => {
       if (!mountedRef.current) return;
@@ -261,9 +366,19 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
       provider?.off?.('accountChanged', handleAccountChanged);
       provider?.off?.('disconnect', handleDisconnect);
     };
-  }, [refreshBalanceFor, verifyDepositSignature]);
+  }, [refreshBalanceFor, refreshTradeBalance, refreshSolRate, verifyDepositSignature]);
 
-  // Auto-refresh balance every 30 seconds while connected
+  // Read-only RPC sync for Trade Account wallet address (no manual Phantom connection required)
+  useEffect(() => {
+    void refreshTradeBalance();
+    if (!user || !resolvedTradeWallet.configured) return;
+    const id = setInterval(() => {
+      void refreshTradeBalance();
+    }, REFRESH_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, [user, resolvedTradeWallet.configured, resolvedTradeWallet.address, refreshTradeBalance]);
+
+  // Auto-refresh connected Main Account SOL balance every 30 seconds
   useEffect(() => {
     if (!session?.publicKey) return;
     const id = setInterval(() => {
@@ -323,13 +438,14 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
         const txRes = await sendSolToTradeWallet({
           session,
           amountSol,
+          toAddress: resolvedTradeWallet.address,
           returnPath: options?.returnPath,
         });
         if (txRes.status === 'redirecting') {
           return null;
         }
         const verified = await verifyDepositSignature(txRes.signature, session.publicKey);
-        await refreshBalanceFor(session.publicKey);
+        await Promise.all([refreshBalanceFor(session.publicKey), refreshTradeBalance()]);
         return verified;
       } catch (err) {
         if (mountedRef.current) {
@@ -342,7 +458,13 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
         }
       }
     },
-    [session, verifyDepositSignature, refreshBalanceFor]
+    [
+      session,
+      resolvedTradeWallet.address,
+      verifyDepositSignature,
+      refreshBalanceFor,
+      refreshTradeBalance,
+    ]
   );
 
   const clearMessages = useCallback(() => {
@@ -350,26 +472,95 @@ export function usePhantomWallet(): UsePhantomWalletReturn {
     setStatusMessage(null);
   }, []);
 
-  return {
-    session,
-    connected: Boolean(session?.publicKey),
-    publicKey: session?.publicKey || '',
-    shortAddress: shortenSolanaAddress(session?.publicKey || '', 4),
-    solBalance,
-    estimatedFeeSol,
-    balanceLoading,
-    connecting,
-    transferring,
-    error,
-    statusMessage,
-    lastDepositResult,
-    tradeWalletAddress: getTradeWalletAddress(),
-    tradeWalletConfigured: isValidTradeWalletConfigured(),
-    cluster: getSolanaNetwork(),
-    connect,
-    disconnect,
-    refreshBalance,
-    transferAndVerifyDeposit,
-    clearMessages,
-  };
+  const solTicker = getTicker('SOLUSDT');
+  const solUsdPrice = useMemo(() => {
+    if (apiSolUsd !== null && apiSolUsd > 0) return apiSolUsd;
+    if (solTicker?.price && solTicker.price > 0) return solTicker.price;
+    if (typeof settings.solUsdRate === 'number' && settings.solUsdRate > 0) {
+      return settings.solUsdRate;
+    }
+    return null;
+  }, [apiSolUsd, solTicker?.price, settings.solUsdRate]);
+
+  const phantomUsdBalance = useMemo(() => {
+    if (!session?.publicKey || solBalance === null || !solUsdPrice || solUsdPrice <= 0) return 0;
+    return Number((solBalance * solUsdPrice).toFixed(2));
+  }, [session?.publicKey, solBalance, solUsdPrice]);
+
+  const tradeWalletUsdBalance = useMemo(() => {
+    if (!resolvedTradeWallet.configured || tradeSolBalance === null || !solUsdPrice || solUsdPrice <= 0) {
+      return 0;
+    }
+    return Number((tradeSolBalance * solUsdPrice).toFixed(2));
+  }, [resolvedTradeWallet.configured, tradeSolBalance, solUsdPrice]);
+
+  const value = useMemo<UsePhantomWalletReturn>(
+    () => ({
+      session,
+      connected: Boolean(session?.publicKey),
+      publicKey: session?.publicKey || '',
+      shortAddress: shortenSolanaAddress(session?.publicKey || '', 4),
+      solBalance,
+      solUsdPrice,
+      phantomUsdBalance,
+      estimatedFeeSol,
+      balanceLoading,
+      tradeSolBalance,
+      tradeWalletUsdBalance,
+      tradeBalanceLoading,
+      tradeBalanceError,
+      tradeWalletAddress: resolvedTradeWallet.address,
+      tradeShortAddress: shortenSolanaAddress(resolvedTradeWallet.address, 4),
+      tradeWalletSource: resolvedTradeWallet.source,
+      tradeWalletConfigured: resolvedTradeWallet.configured,
+      connecting,
+      transferring,
+      error,
+      statusMessage,
+      lastDepositResult,
+      cluster: getSolanaNetwork(),
+      connect,
+      disconnect,
+      refreshBalance,
+      refreshTradeBalance,
+      transferAndVerifyDeposit,
+      clearMessages,
+    }),
+    [
+      session,
+      solBalance,
+      solUsdPrice,
+      phantomUsdBalance,
+      estimatedFeeSol,
+      balanceLoading,
+      tradeSolBalance,
+      tradeWalletUsdBalance,
+      tradeBalanceLoading,
+      tradeBalanceError,
+      resolvedTradeWallet.address,
+      resolvedTradeWallet.source,
+      resolvedTradeWallet.configured,
+      connecting,
+      transferring,
+      error,
+      statusMessage,
+      lastDepositResult,
+      connect,
+      disconnect,
+      refreshBalance,
+      refreshTradeBalance,
+      transferAndVerifyDeposit,
+      clearMessages,
+    ]
+  );
+
+  return <PhantomContext.Provider value={value}>{children}</PhantomContext.Provider>;
+};
+
+export function usePhantomWallet(): UsePhantomWalletReturn {
+  const ctx = useContext(PhantomContext);
+  if (!ctx) {
+    throw new Error('usePhantomWallet must be used inside PhantomProvider');
+  }
+  return ctx;
 }

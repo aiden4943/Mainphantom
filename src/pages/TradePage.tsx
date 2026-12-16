@@ -17,6 +17,7 @@ import { SkeletonBox } from '../components/Skeleton';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../hooks/useAuth';
 import { useMarketPrices } from '../hooks/useMarketPrices';
+import { usePhantomWallet } from '../hooks/usePhantomWallet';
 import { openOrder } from '../lib/actions/tradeActions';
 import { db } from '../lib/firebase';
 import { formatCompactNumber, formatPrice, formatUsd } from '../lib/format';
@@ -32,6 +33,7 @@ import type { PositionRecord, SignalData, SignalParticipant } from '../types';
 export const TradePage: React.FC = () => {
   const { user, wallet, walletLoading } = useAuth();
   const { coins, getTicker } = useMarketPrices();
+  const phantom = usePhantomWallet();
   const { showToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -201,7 +203,7 @@ export const TradePage: React.FC = () => {
       : 0;
 
   const applyAllocationPct = (pct: number) => {
-    const avail = Math.max(0, wallet?.mainBalance ?? 0);
+    const avail = Math.max(0, wallet?.tradeProfitBalance ?? 0);
     const maxNotional = (avail * pct * leverage) / (1 + leverage * 0.0008);
     const clampedNotional = Math.max(0, Math.floor(maxNotional * 100) / 100);
     if (sizeUnit === 'usd') {
@@ -227,9 +229,9 @@ export const TradePage: React.FC = () => {
       showToast('Enter a valid Limit Price.', 'error');
       return;
     }
-    if (!walletLoading && wallet && wallet.mainBalance < marginRequired + feeEst) {
+    if (!walletLoading && wallet && wallet.tradeProfitBalance < marginRequired + feeEst) {
       showToast(
-        `Insufficient Main Balance. Needed ${formatUsd(marginRequired + feeEst)}, available ${formatUsd(wallet.mainBalance)}.`,
+        `Insufficient Trade Account Balance. Needed ${formatUsd(marginRequired + feeEst)}, available ${formatUsd(wallet.tradeProfitBalance)}.`,
         'error'
       );
       return;
@@ -430,7 +432,7 @@ export const TradePage: React.FC = () => {
           <div className="space-y-3.5">
             <div className="text-[11px] text-zinc-400 flex items-center justify-between">
               <span className="font-semibold text-zinc-300">Live Market Order</span>
-              <span>Main Balance only</span>
+              <span>Trade Account Balance</span>
             </div>
 
             {/* Buy / Sell Segmented Toggle */}
@@ -592,17 +594,17 @@ export const TradePage: React.FC = () => {
             {/* Live Margin, Fee, Spread Summary */}
             <div className="rounded-2xl bg-[#0E0E14] border border-[#23232F] p-3 space-y-1 text-xs">
               <div className="flex justify-between">
-                <span className="text-zinc-400">Main Balance</span>
+                <span className="text-zinc-400">Main Balance {phantom.connected ? '(Phantom)' : ''}</span>
                 {walletLoading ? (
                   <SkeletonBox className="h-4 w-16" />
                 ) : (
                   <span className="font-mono-tabular text-white font-semibold">
-                    {formatUsd(wallet?.mainBalance ?? 0)}
+                    {formatUsd((wallet?.mainBalance ?? 0) + phantom.phantomUsdBalance)}
                   </span>
                 )}
               </div>
               <div className="flex justify-between">
-                <span className="text-zinc-400">Trade Profit Balance</span>
+                <span className="text-zinc-400">Trade Account Balance</span>
                 {walletLoading ? (
                   <SkeletonBox className="h-4 w-16" />
                 ) : (
@@ -631,9 +633,23 @@ export const TradePage: React.FC = () => {
                   ${formatPrice(estLiqPrice, selectedCoin.decimals)}
                 </span>
               </div>
-              <div className="text-[10px] text-zinc-500 pt-1 border-t border-[#23232F]">
-                Trade Profit Balance cannot open trades. Swap profits in Wallet to trade with them.
-              </div>
+              {!walletLoading && wallet && wallet.tradeProfitBalance < marginRequired + feeEst ? (
+                <div className="text-[10px] text-amber-300 pt-1 border-t border-[#23232F] flex items-center justify-between gap-2">
+                  <span>
+                    Shortfall {formatUsd(Math.max(0.01, marginRequired + feeEst - wallet.tradeProfitBalance))} in Trade Account
+                  </span>
+                  <Link
+                    to={`/wallet?tab=deposit&usd=${Math.max(0.01, marginRequired + feeEst - wallet.tradeProfitBalance).toFixed(2)}`}
+                    className="font-bold text-[#AB9FF2] underline shrink-0"
+                  >
+                    Transfer
+                  </Link>
+                </div>
+              ) : (
+                <div className="text-[10px] text-zinc-500 pt-1 border-t border-[#23232F]">
+                  Orders debit directly from Trade Account without touching your real Phantom wallet.
+                </div>
+              )}
             </div>
 
             <button

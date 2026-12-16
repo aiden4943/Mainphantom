@@ -8,6 +8,7 @@ import { SkeletonBox } from './components/Skeleton';
 import { ToastProvider } from './components/Toast';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { MarketProvider } from './hooks/useMarketPrices';
+import { PhantomProvider } from './hooks/usePhantomWallet';
 import { isFirebaseConfigured } from './lib/firebase';
 
 import { HomePage } from './pages/HomePage';
@@ -153,32 +154,34 @@ const AppShell: React.FC = () => {
 
   return (
     <MarketProvider>
-      <SignalAutoSettler />
-      <AppLayout>
-        <Suspense fallback={<PageLoader />}>
-          <Routes>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/markets" element={<MarketsPage />} />
-            <Route path="/trade" element={<TradePage />} />
-            <Route path="/positions" element={<PositionsPage />} />
-            <Route path="/wallet" element={<WalletPage />} />
-            <Route path="/transactions" element={<TransactionsPage />} />
-            <Route path="/communities" element={<CommunitiesPage />} />
-            <Route path="/communities/:communityId" element={<CommunityRoomPage />} />
-            <Route path="/signals" element={<SignalsPage />} />
-            <Route path="/how-it-works" element={<HowItWorksPage />} />
-            <Route path="/kyc" element={<Navigate to="/communities" replace />} />
-            <Route path="/leaderboard" element={<LeaderboardPage />} />
-            <Route path="/referrals" element={<ReferralsPage />} />
-            <Route path="/notifications" element={<NotificationsPage />} />
-            <Route path="/profile" element={<ProfilePage />} />
-            <Route path="/support" element={<SupportPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="/admin" element={<AdminPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
-      </AppLayout>
+      <PhantomProvider>
+        <SignalAutoSettler />
+        <AppLayout>
+          <Suspense fallback={<PageLoader />}>
+            <Routes>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/markets" element={<MarketsPage />} />
+              <Route path="/trade" element={<TradePage />} />
+              <Route path="/positions" element={<PositionsPage />} />
+              <Route path="/wallet" element={<WalletPage />} />
+              <Route path="/transactions" element={<TransactionsPage />} />
+              <Route path="/communities" element={<CommunitiesPage />} />
+              <Route path="/communities/:communityId" element={<CommunityRoomPage />} />
+              <Route path="/signals" element={<SignalsPage />} />
+              <Route path="/how-it-works" element={<HowItWorksPage />} />
+              <Route path="/kyc" element={<Navigate to="/communities" replace />} />
+              <Route path="/leaderboard" element={<LeaderboardPage />} />
+              <Route path="/referrals" element={<ReferralsPage />} />
+              <Route path="/notifications" element={<NotificationsPage />} />
+              <Route path="/profile" element={<ProfilePage />} />
+              <Route path="/support" element={<SupportPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/admin" element={<AdminPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </AppLayout>
+      </PhantomProvider>
     </MarketProvider>
   );
 };

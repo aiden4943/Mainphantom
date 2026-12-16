@@ -31,21 +31,22 @@ export const HowItWorksPage: React.FC = () => {
           <div className="w-10 h-10 rounded-2xl bg-[#AB9FF2]/15 text-[#AB9FF2] flex items-center justify-center">
             <Wallet className="w-5 h-5" />
           </div>
-          <h2 className="text-base font-bold text-white">1. Main Balance vs. Trade Profit Balance</h2>
+          <h2 className="text-base font-bold text-white">1. Main Account (Phantom) vs. Trade Account</h2>
           <p className="text-xs text-zinc-400 leading-relaxed">
-            Your wallet separates trading capital from realized outcomes:
+            Your portfolio connects your live Phantom wallet with your platform Trade Account:
           </p>
           <ul className="space-y-2 text-xs text-zinc-300">
             <li className="rounded-xl bg-[#1C1C26] p-3">
-              <strong className="text-white block mb-0.5">Main Balance (Trading Capital)</strong>
-              Used to open market/limit orders and join timed room signals. Trade Profit Balance
-              cannot be used to open new trades, and staked funds do not return directly to Main
-              Balance when a trade closes.
+              <strong className="text-white block mb-0.5">Main Account (Connected Phantom Wallet)</strong>
+              Displays your live Phantom wallet balance. When a trade or signal asks for more than
+              your current Trade Account balance, transfer only the shortfall from Main Account to
+              Trade Account on-chain via Phantom.
             </li>
             <li className="rounded-xl bg-[#1C1C26] p-3">
-              <strong className="text-white block mb-0.5">Trade Profit Balance (Settled Payouts)</strong>
-              Receives your remaining stake plus any profit once a trade or timed signal settles.
-              Swap funds back to Main Balance anytime from Wallet &rarr; Swap.
+              <strong className="text-white block mb-0.5">Trade Account (Trading &amp; Profits)</strong>
+              Receives your transferred deposits and trading profits. When your Trade Account already
+              covers a trade, opening orders debits your Trade Account balance directly without
+              requiring a real wallet deposit.
             </li>
           </ul>
         </section>
@@ -54,10 +55,11 @@ export const HowItWorksPage: React.FC = () => {
           <div className="w-10 h-10 rounded-2xl bg-[#22C55E]/15 text-[#22C55E] flex items-center justify-center">
             <ArrowLeftRight className="w-5 h-5" />
           </div>
-          <h2 className="text-base font-bold text-white">2. Swapping Profits &amp; Gas Fee</h2>
+          <h2 className="text-base font-bold text-white">2. Shortfall Transfers &amp; Profit Swaps</h2>
           <p className="text-xs text-zinc-400 leading-relaxed">
-            You can move funds from <strong className="text-zinc-200">Trade Profit Balance</strong>{' '}
-            to <strong className="text-zinc-200">Main Balance</strong> in Wallet &rarr; Swap.
+            Only transfer the missing amount when a trade exceeds your{' '}
+            <strong className="text-zinc-200">Trade Account</strong>. You can also swap internal
+            app balances in Wallet &rarr; Swap Balances.
           </p>
           <div className="rounded-xl bg-[#1C1C26] p-3 space-y-1.5 text-xs text-zinc-300">
             <div className="flex justify-between font-mono-tabular">
@@ -69,9 +71,9 @@ export const HowItWorksPage: React.FC = () => {
               <span className="text-white font-bold">{settings.swapFeePct}%</span>
             </div>
             <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Both the gas fee and swap fee are deducted from your{' '}
-              <strong className="text-zinc-200">Main Balance</strong> at the time of transfer. If your
-              Main Balance is lower than the required fee, submit a deposit request first.
+              Swapping from Trade Account back to internal{' '}
+              <strong className="text-zinc-200">Main Balance</strong> deducts the gas &amp; swap
+              fee from your internal Main Balance at swap time.
             </p>
           </div>
         </section>
@@ -89,11 +91,11 @@ export const HowItWorksPage: React.FC = () => {
             <li>Each signal has a live synced countdown timer. Once expired, it closes for everyone.</li>
             <li>
               Entry requires <strong className="text-white">units &times; entry price</strong> in
-              your Main Balance (for example, 5 SOL &times; $60 = $300).
+              your Trade Account (if short, transfer only the difference from Phantom Main Account).
             </li>
             <li>Each trader can enter a signal once while active.</li>
             <li>
-              During the timer, price action develops and settles automatically at expiry.
+              During the timer, price action develops and settles profits directly into your Trade Account.
             </li>
           </ul>
         </section>

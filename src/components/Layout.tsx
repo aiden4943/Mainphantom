@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
+import { usePhantomWallet } from '../hooks/usePhantomWallet';
 import { formatUsd } from '../lib/format';
 import { UserAvatar } from './Avatar';
 import { OfflineBanner, PWAInstallButton } from './PWAInstallButton';
@@ -156,6 +157,7 @@ export const SignInScreen: React.FC = () => {
 
 export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { profile, wallet, walletLoading, unreadCount, isAnyAdmin, bootstrapError, retryBootstrap, logOut } = useAuth();
+  const phantom = usePhantomWallet();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
@@ -342,12 +344,14 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
               <Menu className="w-5 h-5" />
             </button>
             <Link to="/wallet" className="flex flex-col min-w-0">
-              <span className="text-[11px] text-zinc-400 leading-none">Main Balance</span>
+              <span className="text-[11px] text-zinc-400 leading-none">
+                {phantom.connected ? 'Main Balance · Phantom' : 'Main Balance'}
+              </span>
               {walletLoading ? (
                 <SkeletonBox className="h-4 w-20 mt-1" />
               ) : (
                 <span className="text-sm font-bold font-mono-tabular text-white truncate">
-                  {formatUsd(wallet?.mainBalance ?? 0)}
+                  {formatUsd((wallet?.mainBalance ?? 0) + phantom.phantomUsdBalance)}
                 </span>
               )}
             </Link>

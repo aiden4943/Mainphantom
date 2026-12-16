@@ -80,6 +80,27 @@ export function isValidTradeWalletConfigured(): boolean {
   return isValidSolanaAddress(getTradeWalletAddress());
 }
 
+export function resolveTradeWalletAddress(overrideAddress?: string | null): {
+  address: string;
+  source: 'admin' | 'code';
+  configured: boolean;
+} {
+  const cleanOverride = String(overrideAddress || '').trim();
+  if (cleanOverride && isValidSolanaAddress(cleanOverride)) {
+    return {
+      address: cleanOverride,
+      source: 'admin',
+      configured: true,
+    };
+  }
+  const fallback = getTradeWalletAddress();
+  return {
+    address: fallback,
+    source: 'code',
+    configured: isValidSolanaAddress(fallback),
+  };
+}
+
 export function shortenSolanaAddress(address: string, chars = 4): string {
   const clean = String(address || '').trim();
   if (!clean) return '';

@@ -32,6 +32,7 @@ export interface AdminSolRateConfig {
   solUsdRate: number | null;
   solRateUpdatedAtMs: number | null;
   solRateUpdatedBy: string;
+  tradeAccountAddress: string;
 }
 
 export interface SignedDepositQuote {
@@ -190,11 +191,21 @@ export async function fetchAdminSolConfigFromFirestore(
 ): Promise<AdminSolRateConfig> {
   const match = (authHeader || '').match(/^Bearer\s+(.+)$/i);
   if (!match) {
-    return { solUsdRate: null, solRateUpdatedAtMs: null, solRateUpdatedBy: '' };
+    return {
+      solUsdRate: null,
+      solRateUpdatedAtMs: null,
+      solRateUpdatedBy: '',
+      tradeAccountAddress: '',
+    };
   }
   const { projectId, databaseId } = getFirebaseAppletConfig();
   if (!projectId) {
-    return { solUsdRate: null, solRateUpdatedAtMs: null, solRateUpdatedBy: '' };
+    return {
+      solUsdRate: null,
+      solRateUpdatedAtMs: null,
+      solRateUpdatedBy: '',
+      tradeAccountAddress: '',
+    };
   }
 
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/settings/platform`;
@@ -207,7 +218,12 @@ export async function fetchAdminSolConfigFromFirestore(
   });
 
   if (resp.status === 404) {
-    return { solUsdRate: null, solRateUpdatedAtMs: null, solRateUpdatedBy: '' };
+    return {
+      solUsdRate: null,
+      solRateUpdatedAtMs: null,
+      solRateUpdatedBy: '',
+      tradeAccountAddress: '',
+    };
   }
   if (!resp.ok) {
     throw new Error(`Unable to read platform SOL/USD rate (${resp.status}).`);
@@ -229,11 +245,16 @@ export async function fetchAdminSolConfigFromFirestore(
     solUsdRate !== null && typeof fields.solRateUpdatedBy?.stringValue === 'string'
       ? fields.solRateUpdatedBy.stringValue.trim().slice(0, 64)
       : '';
+  const tradeAccountAddress =
+    typeof fields.tradeAccountAddress?.stringValue === 'string'
+      ? fields.tradeAccountAddress.stringValue.trim().slice(0, 128)
+      : '';
 
   return {
     solUsdRate,
     solRateUpdatedAtMs,
     solRateUpdatedBy,
+    tradeAccountAddress,
   };
 }
 

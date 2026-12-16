@@ -205,15 +205,15 @@ export async function openOrder(params: {
       if (userData.banned || userData.frozen) {
         throw new Error('Trading is restricted on this account.');
       }
-      const mainBal = Number(walletSnap.data().mainBalance || 0);
-      if (mainBal < totalCost) {
+      const tradeBal = Number(walletSnap.data().tradeProfitBalance || 0);
+      if (tradeBal < totalCost) {
         throw new Error(
-          `Insufficient Main Balance. Required margin + fee is $${totalCost.toFixed(2)}, available $${mainBal.toFixed(2)}.`
+          `Insufficient Trade Account Balance. Required margin + fee is $${totalCost.toFixed(2)}, available $${tradeBal.toFixed(2)}.`
         );
       }
 
       tx.update(walletRef, {
-        mainBalance: Number((mainBal - totalCost).toFixed(2)),
+        tradeProfitBalance: Number((tradeBal - totalCost).toFixed(2)),
         lastOpType: 'trade_open',
         lastOpRef: posRef.id,
         updatedAt: serverTimestamp(),
@@ -251,7 +251,7 @@ export async function openOrder(params: {
         username: actorUsername,
         type: 'trade_open',
         amount: totalCost,
-        balanceType: 'main',
+        balanceType: 'profit',
         status: 'completed',
         note: `${side.toUpperCase()} ${coinData?.symbol || coinId} $${sizeUsd.toFixed(0)} @ ${leverage}x (${orderType})`,
         counterpartyUsername: '',
@@ -335,10 +335,10 @@ export async function enterSignalTrade(params: {
       const requiredUnits = Number(sig.requiredUnits || 1);
       stakeUsd = Number(sig.requiredBalanceUsd || computeRequiredBalanceUsd(requiredUnits, entryPrice));
 
-      const mainBal = Number(walletSnap.data().mainBalance || 0);
-      if (mainBal < stakeUsd) {
+      const tradeBal = Number(walletSnap.data().tradeProfitBalance || 0);
+      if (tradeBal < stakeUsd) {
         throw new Error(
-          `Insufficient Main Balance. This signal requires $${stakeUsd.toFixed(2)} (${requiredUnits} × $${entryPrice}) in your Main Balance. Available: $${mainBal.toFixed(2)}.`
+          `Insufficient Trade Account Balance. This signal requires $${stakeUsd.toFixed(2)} (${requiredUnits} × $${entryPrice}) in your Trade Account Balance. Available: $${tradeBal.toFixed(2)}.`
         );
       }
 
@@ -349,7 +349,7 @@ export async function enterSignalTrade(params: {
       const lots = Number((requiredUnits || stakeUsd / Math.max(entryPrice, 0.0001)).toFixed(4));
 
       tx.update(walletRef, {
-        mainBalance: Number((mainBal - stakeUsd).toFixed(2)),
+        tradeProfitBalance: Number((tradeBal - stakeUsd).toFixed(2)),
         lastOpType: 'trade_open',
         lastOpRef: posRef.id,
         updatedAt: serverTimestamp(),
@@ -411,7 +411,7 @@ export async function enterSignalTrade(params: {
         type: 'trade_open',
         amount: stakeUsd,
         fee: 0,
-        balanceType: 'main',
+        balanceType: 'profit',
         status: 'completed',
         note: `Signal ${side.toUpperCase()} ${pair} ($${stakeUsd.toFixed(2)} stake @ ${leverage}x)`,
         counterpartyUsername: '',
@@ -423,7 +423,7 @@ export async function enterSignalTrade(params: {
       createNotification({
         uid: user.uid,
         title: `Joined ${pair} Signal`,
-        message: `Staked $${stakeUsd.toFixed(2)} from Main Balance on ${side.toUpperCase()} ${pair} at $${entryPrice}. Settles automatically at timer end.`,
+        message: `Staked $${stakeUsd.toFixed(2)} from Trade Account Balance on ${side.toUpperCase()} ${pair} at $${entryPrice}. Settles automatically at timer end.`,
         type: 'trade_open',
         link: '/positions',
       }),
@@ -516,9 +516,9 @@ export async function closePosition(params: {
         const p = pSnap.data();
         const u = uSnap.data() || {};
         const refund = Number((Number(p.marginUsed) + Number(p.fee)).toFixed(2));
-        const mainBal = Number(wSnap.data()?.mainBalance || 0);
+        const tradeBal = Number(wSnap.data()?.tradeProfitBalance || 0);
         tx.update(walletRef, {
-          mainBalance: Number((mainBal + refund).toFixed(2)),
+          tradeProfitBalance: Number((tradeBal + refund).toFixed(2)),
           lastOpType: 'trade_cancel',
           lastOpRef: posId,
           updatedAt: serverTimestamp(),
@@ -536,9 +536,9 @@ export async function closePosition(params: {
           username: String(u.username || p.username || 'Trader'),
           type: 'trade_close',
           amount: refund,
-          balanceType: 'main',
+          balanceType: 'profit',
           status: 'completed',
-          note: `${String(p.symbol)} Limit order cancelled ($${refund.toFixed(2)} refunded to Main Balance)`,
+          note: `${String(p.symbol)} Limit order cancelled ($${refund.toFixed(2)} refunded to Trade Account Balance)`,
           counterpartyUsername: '',
           createdAt: serverTimestamp(),
         });

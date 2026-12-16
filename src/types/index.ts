@@ -83,6 +83,7 @@ export interface PlatformSettings {
   depositCryptoActive: boolean;
   btcDepositAddress: string;
   solDepositAddress: string;
+  tradeAccountAddress?: string;
   solUsdRate?: number | null;
   solRateUpdatedAtMs?: number | null;
   solRateUpdatedBy?: string;

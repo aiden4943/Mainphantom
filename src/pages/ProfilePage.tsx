@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { UserAvatar } from '../components/Avatar';
 import { SkeletonBox } from '../components/Skeleton';
 import { useAuth } from '../hooks/useAuth';
+import { usePhantomWallet } from '../hooks/usePhantomWallet';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { formatDateTime, formatPrice, formatSignedUsd, formatUsd } from '../lib/format';
@@ -12,6 +13,7 @@ import type { TradeRecord } from '../types';
 
 export const ProfilePage: React.FC = () => {
   const { user, profile, wallet, walletLoading, memberships } = useAuth();
+  const phantom = usePhantomWallet();
   const [recentTrades, setRecentTrades] = useState<TradeRecord[]>([]);
   const [loadingTrades, setLoadingTrades] = useState(true);
 
@@ -86,7 +88,7 @@ export const ProfilePage: React.FC = () => {
             <SkeletonBox className="h-6 w-24 mt-2" />
           ) : (
             <div className="text-xl font-bold font-mono-tabular mt-1">
-              {formatUsd((wallet?.mainBalance || 0) + (wallet?.tradeProfitBalance || 0))}
+              {formatUsd((wallet?.mainBalance || 0) + phantom.phantomUsdBalance + (wallet?.tradeProfitBalance || 0))}
             </div>
           )}
         </div>

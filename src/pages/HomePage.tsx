@@ -86,7 +86,8 @@ export const HomePage: React.FC = () => {
   const pulseCoins = coins.slice(0, 8);
   const joinedCount = Object.values(memberships).filter((m) => m.status === 'approved').length;
 
-  const totalEquity = (wallet?.mainBalance ?? 0) + (wallet?.tradeProfitBalance ?? 0);
+  const effectiveMainBalance = Number(((wallet?.mainBalance ?? 0) + phantom.phantomUsdBalance).toFixed(2));
+  const totalEquity = Number((effectiveMainBalance + (wallet?.tradeProfitBalance ?? 0)).toFixed(2));
 
   return (
     <div className="max-w-7xl mx-auto p-4 lg:p-6 space-y-5">
@@ -160,18 +161,24 @@ export const HomePage: React.FC = () => {
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-zinc-400">Main Balance</span>
               <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#AB9FF2]/15 text-[#AB9FF2]">
-                Trading &amp; Transfers
+                Deposits &amp; Transfers
               </span>
             </div>
             {walletLoading ? (
               <SkeletonBox className="h-9 w-40" />
             ) : (
               <div className="text-3xl sm:text-4xl font-bold font-mono-tabular text-white">
-                {formatUsd(wallet?.mainBalance ?? 0)}
+                {formatUsd(effectiveMainBalance)}
               </div>
             )}
           </div>
-          <div className="text-xs text-zinc-500">Available for margin, swaps &amp; instant user transfers</div>
+          <div className="text-xs text-zinc-500">
+            {phantom.connected && (wallet?.mainBalance ?? 0) > 0
+              ? `Phantom ${formatUsd(phantom.phantomUsdBalance)} · App Main ${formatUsd(wallet?.mainBalance ?? 0)}`
+              : phantom.connected
+                ? 'Synced live from your connected Phantom wallet'
+                : 'Connect Phantom to display live balance & transfer to Trade Account'}
+          </div>
 
           {/* Main Account Phantom Wallet Bar */}
           <div className="pt-2.5 mt-1 border-t border-[#23232F] flex flex-wrap items-center justify-between gap-2">
@@ -181,7 +188,9 @@ export const HomePage: React.FC = () => {
                   <Wallet className="w-3.5 h-3.5 text-[#AB9FF2] shrink-0" />
                   <span className="text-xs font-mono-tabular text-zinc-200">{phantom.shortAddress}</span>
                   <span className="text-xs font-bold font-mono-tabular text-[#AB9FF2]">
-                    {phantom.solBalance !== null ? `${phantom.solBalance.toFixed(4)} SOL` : '...'}
+                    {phantom.solBalance !== null
+                      ? `${phantom.solBalance.toFixed(4)} SOL (${formatUsd(phantom.phantomUsdBalance)})`
+                      : '...'}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -228,7 +237,12 @@ export const HomePage: React.FC = () => {
         <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 flex flex-col justify-between gap-3">
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-zinc-400">Trade Profit Balance</span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium text-zinc-400">Trade Account</span>
+                <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#22C55E]/15 text-[#22C55E]">
+                  Auto-Synced
+                </span>
+              </div>
               <Link
                 to="/trade"
                 className="text-xs font-semibold text-[#22C55E] hover:underline inline-flex items-center gap-1"
@@ -249,7 +263,51 @@ export const HomePage: React.FC = () => {
               </div>
             )}
           </div>
-          <div className="text-xs text-zinc-500">Settled profit &amp; loss · swap to Main Balance anytime</div>
+          <div className="text-xs text-zinc-500">
+            Trading balance &amp; settled profits · real Trade Wallet stays untouched on app-only trades
+          </div>
+
+          {/* Trade Account On-Chain Wallet Bar (Read-Only RPC, No Manual Connect) */}
+          <div className="pt-2.5 mt-1 border-t border-[#23232F] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Wallet className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
+              <span className="text-xs font-mono-tabular text-zinc-200">
+                {phantom.tradeWalletConfigured ? phantom.tradeShortAddress : 'Address Not Set'}
+              </span>
+              <span className="text-xs font-bold font-mono-tabular text-[#22C55E]">
+                {phantom.tradeWalletConfigured
+                  ? phantom.tradeSolBalance !== null
+                    ? `${phantom.tradeSolBalance.toFixed(4)} SOL (${formatUsd(phantom.tradeWalletUsdBalance)})`
+                    : '...'
+                  : '—'}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {phantom.tradeWalletConfigured && (
+                <button
+                  type="button"
+                  onClick={() => void phantom.refreshTradeBalance()}
+                  disabled={phantom.tradeBalanceLoading}
+                  className="min-h-[30px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#22C55E] text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1 disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${phantom.tradeBalanceLoading ? 'animate-spin text-[#22C55E]' : ''}`}
+                  />
+                  <span>Refresh</span>
+                </button>
+              )}
+              <Link
+                to="/wallet?tab=deposit"
+                className="min-h-[30px] px-3 rounded-xl bg-[#22C55E] hover:bg-[#1EB355] text-[#0B0B0F] text-[11px] font-bold inline-flex items-center gap-1"
+              >
+                <ArrowDownToLine className="w-3 h-3" />
+                <span>Transfer</span>
+              </Link>
+            </div>
+          </div>
+          {phantom.tradeBalanceError && (
+            <div className="text-[11px] text-amber-300">{phantom.tradeBalanceError}</div>
+          )}
         </div>
       </div>
 
@@ -264,7 +322,7 @@ export const HomePage: React.FC = () => {
           </div>
           <div className="min-w-0">
             <div className="text-sm font-bold leading-tight">Deposit</div>
-            <div className="text-[11px] opacity-80 truncate">BTC / SOL live</div>
+            <div className="text-[11px] opacity-80 truncate">Phantom SOL / BTC</div>
           </div>
         </Link>
 

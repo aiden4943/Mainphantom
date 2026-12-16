@@ -17,6 +17,7 @@ import {
 import { BOT_PERSONAS, makeDefaultScreenshotDataUrl } from '../botContent';
 import { callApi } from '../apiClient';
 import { auth, db } from '../firebase';
+import { isValidSolanaAddress } from '../solanaConfig';
 import type {
   DepositCryptoCoin,
   DepositTxVerification,
@@ -1911,6 +1912,7 @@ export async function updatePlatformSettings(params: {
   depositCryptoActive?: boolean;
   btcDepositAddress?: string;
   solDepositAddress?: string;
+  tradeAccountAddress?: string;
   solUsdRate?: number | null;
   priceRefreshSeconds?: number;
   startingBonus: number;
@@ -1975,6 +1977,11 @@ export async function updatePlatformSettings(params: {
     const depositCryptoCoin: DepositCryptoCoin = params.depositCryptoCoin === 'SOL' ? 'SOL' : 'BTC';
     const btcDepositAddress = sanitizeText(params.btcDepositAddress, 256, '');
     const solDepositAddress = sanitizeText(params.solDepositAddress, 256, '');
+    const tradeAccountAddressRaw =
+      params.tradeAccountAddress !== undefined ? sanitizeText(params.tradeAccountAddress, 128, '') : undefined;
+    if (tradeAccountAddressRaw && !isValidSolanaAddress(tradeAccountAddressRaw)) {
+      throw new Error('Trade Account Solana address must be a valid Solana public key.');
+    }
     const depositCryptoActive = params.depositCryptoActive !== false;
     const priceRefreshSeconds = safeNum(
       params.priceRefreshSeconds ?? DEFAULT_PLATFORM_SETTINGS.priceRefreshSeconds,
@@ -2046,6 +2053,7 @@ export async function updatePlatformSettings(params: {
       depositCryptoActive,
       btcDepositAddress,
       solDepositAddress,
+      ...(tradeAccountAddressRaw !== undefined ? { tradeAccountAddress: tradeAccountAddressRaw } : {}),
       ...solRatePatch,
       priceRefreshSeconds: Math.round(priceRefreshSeconds),
       startingBonus: safeNum(params.startingBonus, 0, 10000, 'starting bonus'),
@@ -2146,6 +2154,53 @@ export async function updateSolDepositRate(params: {
       solRateUpdatedAtMs: nowMs,
       solRateUpdatedBy: adminUsername,
     };
+  } catch (err) {
+    throw asActionError(err);
+  }
+}
+
+export async function updateTradeAccountAddress(params: {
+  address: string;
+}): Promise<{ tradeAccountAddress: string }> {
+  try {
+    const user = requireAuthUser();
+    const { adminUsername } = await verifySiteAdminAccess(user.uid, user.email);
+    const clean = sanitizeText(params.address, 128, '');
+    if (clean && !isValidSolanaAddress(clean)) {
+      throw new Error('Enter a valid Solana public wallet address (never enter a private key).');
+    }
+
+    const settingsRef = doc(db, 'settings', 'platform');
+    await setDoc(
+      settingsRef,
+      {
+        tradeAccountAddress: clean,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    await Promise.all([
+      pushAuditLog({
+        adminUid: user.uid,
+        adminUsername,
+        action: 'update_trade_account_address',
+        targetId: 'platform',
+        details: clean
+          ? `Set Trade Account Solana transfer address to ${clean}`
+          : 'Reset Trade Account Solana transfer address to code default',
+      }),
+      pushAdminFeed({
+        category: 'settings',
+        actorUid: user.uid,
+        actorUsername: adminUsername,
+        summary: clean
+          ? `@${adminUsername} updated the Trade Account Solana transfer address`
+          : `@${adminUsername} reset the Trade Account address to code default`,
+      }),
+    ]);
+
+    return { tradeAccountAddress: clean };
   } catch (err) {
     throw asActionError(err);
   }

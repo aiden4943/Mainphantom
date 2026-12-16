@@ -14,8 +14,7 @@ import {
   DEFAULT_MAINNET_RPC_URL,
   getSolanaNetwork,
   getSolanaRpcUrl,
-  getTradeWalletAddress,
-  isValidTradeWalletConfigured,
+  resolveTradeWalletAddress,
 } from './solanaConfig';
 
 export { getSolanaNetwork };
@@ -408,12 +407,14 @@ export async function disconnectPhantomWallet(session: PhantomSession | null): P
 export async function sendSolToTradeWallet(params: {
   session: PhantomSession;
   amountSol: number;
+  toAddress?: string;
   returnPath?: string;
 }): Promise<{ status: 'sent'; signature: string } | { status: 'redirecting' }> {
-  const { session, amountSol, returnPath } = params;
-  if (!isValidTradeWalletConfigured()) {
+  const { session, amountSol, toAddress, returnPath } = params;
+  const resolved = resolveTradeWalletAddress(toAddress);
+  if (!resolved.configured) {
     throw new Error(
-      'Site Trade Wallet address is not configured yet. Set TRADE_WALLET_ADDRESS in solanaConfig.ts or env.'
+      'Site Trade Account address is not configured yet. Set it in Admin Settings or solanaConfig.ts.'
     );
   }
   if (!Number.isFinite(amountSol) || amountSol <= 0) {
@@ -426,7 +427,7 @@ export async function sendSolToTradeWallet(params: {
   }
 
   const fromPubkey = new PublicKey(session.publicKey);
-  const toPubkey = new PublicKey(getTradeWalletAddress());
+  const toPubkey = new PublicKey(resolved.address);
   const conn = getSolanaConnection();
 
   const [balanceLamportsRaw, latestBlockhash] = await Promise.all([

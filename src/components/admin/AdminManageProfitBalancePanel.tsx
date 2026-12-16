@@ -28,6 +28,7 @@ interface AdminManageProfitBalancePanelProps {
   walletsByUid: Record<string, UserWallet | null>;
   onWalletUpdated: (uid: string, wallet: UserWallet | null) => void;
   onUserDiscovered: (user: UserProfile, wallet: UserWallet | null) => void;
+  onOpenTradeSettings?: () => void;
 }
 
 function makeClientRequestId(): string {
@@ -56,6 +57,7 @@ export const AdminManageProfitBalancePanel: React.FC<AdminManageProfitBalancePan
   walletsByUid,
   onWalletUpdated,
   onUserDiscovered,
+  onOpenTradeSettings,
 }) => {
   const { showToast } = useToast();
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
@@ -247,12 +249,12 @@ export const AdminManageProfitBalancePanel: React.FC<AdminManageProfitBalancePan
       setReasonInput('');
       rotateRequestKey();
       showToast(
-        `Updated @${result.targetUsername}'s Trade Profit Balance (${formatSignedUsd(result.delta)} → ${formatUsd(result.newBalance)}).`,
+        `Updated @${result.targetUsername}'s Trade Account USD figure (${formatSignedUsd(result.delta)} → ${formatUsd(result.newBalance)}).`,
         'success'
       );
     } catch (err) {
       showToast(
-        err instanceof Error ? err.message : 'Unable to update Trade Profit Balance.',
+        err instanceof Error ? err.message : 'Unable to update Trade Account figure.',
         'error'
       );
     } finally {
@@ -262,7 +264,7 @@ export const AdminManageProfitBalancePanel: React.FC<AdminManageProfitBalancePan
   };
 
   const modeLabel = (m: AdminProfitAdjustMode) =>
-    m === 'add' ? 'Add to Trade Profit' : m === 'subtract' ? 'Subtract from Trade Profit' : 'Set Exact Balance';
+    m === 'add' ? 'Add to Trade Account' : m === 'subtract' ? 'Subtract from Trade Account' : 'Set Exact Trade Figure';
 
   return (
     <div className="space-y-5">
@@ -271,17 +273,28 @@ export const AdminManageProfitBalancePanel: React.FC<AdminManageProfitBalancePan
           <div className="flex items-center gap-2">
             <TrendingUp className="w-5 h-5 text-[#22C55E]" />
             <h2 className="text-lg font-bold tracking-tight text-white">
-              Manage Trade Profit Balance
+              Manage Trade Account Balance (USD Figure)
             </h2>
           </div>
           <p className="text-xs text-zinc-400">
-            Add, subtract, or set an exact Trade Profit Balance for any user without touching their Main Balance. Every change requires confirmation and creates an audit record.
+            Add, subtract, or set the Trade Account USD figure for any user without modifying their Main Balance.
           </p>
         </div>
-        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-[#22C55E]/15 border border-[#22C55E]/30 text-[#22C55E] text-xs font-semibold">
-          <ShieldCheck className="w-3.5 h-3.5" />
-          Profit Ledger Only
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenTradeSettings && (
+            <button
+              type="button"
+              onClick={onOpenTradeSettings}
+              className="min-h-[34px] px-3 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold"
+            >
+              Change Trade Account SOL Address &rarr;
+            </button>
+          )}
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-[#22C55E]/15 border border-[#22C55E]/30 text-[#22C55E] text-xs font-semibold">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            Trade Account Ledger
+          </span>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">

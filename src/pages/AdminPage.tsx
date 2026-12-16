@@ -66,8 +66,11 @@ import {
   syncBotUsersToDirectory,
   updatePlatformSettings,
   updateSolDepositRate,
+  updateTradeAccountAddress,
   verifyDepositOnChain,
 } from '../lib/actions/adminActions';
+import { fetchSolBalance } from '../lib/phantomWallet';
+import { isValidSolanaAddress, resolveTradeWalletAddress } from '../lib/solanaConfig';
 import { closeTicket, replyTicket } from '../lib/actions/kycSupportActions';
 import { COMMUNITY_CATALOG } from '../lib/communityCatalog';
 import { db } from '../lib/firebase';
@@ -230,6 +233,11 @@ export const AdminPage: React.FC = () => {
       ? String(settings.solUsdRate)
       : ''
   );
+  const [tradeAddressInput, setTradeAddressInput] = useState(() =>
+    String(settings.tradeAccountAddress || '')
+  );
+  const [tradeRpcBalance, setTradeRpcBalance] = useState<number | null>(null);
+  const [tradeRpcLoading, setTradeRpcLoading] = useState(false);
   const [solPreviewUsd, setSolPreviewUsd] = useState('70');
   const [pendingJoinRooms, setPendingJoinRooms] = useState<CommunityState[]>([]);
   const [verifiedPendingRooms, setVerifiedPendingRooms] = useState<
@@ -237,6 +245,27 @@ export const AdminPage: React.FC = () => {
   >([]);
   const liveRoomsRef = useRef<Record<string, CommunityState>>(liveRooms);
   liveRoomsRef.current = liveRooms;
+
+  const resolvedTradeWallet = useMemo(
+    () => resolveTradeWalletAddress(settings.tradeAccountAddress),
+    [settings.tradeAccountAddress]
+  );
+
+  const refreshAdminTradeSolBalance = useCallback(async () => {
+    if (!resolvedTradeWallet.configured) {
+      setTradeRpcBalance(null);
+      return;
+    }
+    setTradeRpcLoading(true);
+    try {
+      const bal = await fetchSolBalance(resolvedTradeWallet.address);
+      setTradeRpcBalance(bal);
+    } catch {
+      setTradeRpcBalance(null);
+    } finally {
+      setTradeRpcLoading(false);
+    }
+  }, [resolvedTradeWallet.configured, resolvedTradeWallet.address]);
 
   const shouldPollBtc =
     (tab === 'deposits' && settings.depositCryptoCoin === 'BTC') ||
@@ -251,8 +280,15 @@ export const AdminPage: React.FC = () => {
   useBodyScrollLock(Boolean(selectedSignalId));
 
   useEffect(() => {
+    if (tab === 'settings') {
+      void refreshAdminTradeSolBalance();
+    }
+  }, [tab, refreshAdminTradeSolBalance]);
+
+  useEffect(() => {
     setSettingsDraft(settings);
     setDurationsInput((settings.defaultSignalDurations || [5, 15, 30, 60]).join(', '));
+    setTradeAddressInput(String(settings.tradeAccountAddress || ''));
     setSolRateInput(
       typeof settings.solUsdRate === 'number' && settings.solUsdRate > 0
         ? String(settings.solUsdRate)
@@ -978,6 +1014,33 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const handleSaveTradeAddress = async (e?: React.FormEvent, resetToDefault = false) => {
+    e?.preventDefault();
+    const nextAddr = resetToDefault ? '' : tradeAddressInput.trim();
+    if (nextAddr && !isValidSolanaAddress(nextAddr)) {
+      showToast('Enter a valid Solana public wallet address (never a private key).', 'error');
+      return;
+    }
+    setBusyId('tradeAddr');
+    try {
+      const res = await updateTradeAccountAddress({ address: nextAddr });
+      setTradeAddressInput(res.tradeAccountAddress);
+      showToast(
+        res.tradeAccountAddress
+          ? 'Trade Account Solana transfer address updated for all users.'
+          : 'Trade Account address reset to TRADE_WALLET_ADDRESS in solanaConfig.ts.',
+        'success'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Unable to update Trade Account address.',
+        'error'
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleSeedDefaults = async () => {
     setBusyId('seed');
     try {
@@ -1037,7 +1100,7 @@ export const AdminPage: React.FC = () => {
           { id: 'overview', label: 'Overview', icon: LayoutDashboard },
           { id: 'users', label: 'Users', icon: Users, badge: users.length },
           { id: 'balance', label: 'Manage Main Balance', icon: DollarSign },
-          { id: 'profit_balance', label: 'Manage Trade Profit Balance', icon: TrendingUp },
+          { id: 'profit_balance', label: 'Manage Trade Account', icon: TrendingUp },
           { id: 'notify', label: 'Send Notification', icon: Bell },
           { id: 'deposits', label: 'Deposits', icon: Wallet, badge: pendingDeposits.length },
           { id: 'deposit_addresses', label: 'User Wallets', icon: KeyRound, badge: unassignedAddressCount },
@@ -1362,13 +1425,17 @@ export const AdminPage: React.FC = () => {
         />
       )}
 
-      {/* TAB: MANAGE TRADE PROFIT BALANCE */}
+      {/* TAB: MANAGE TRADE ACCOUNT */}
       {isSiteAdmin && tab === 'profit_balance' && user && (
         <AdminManageProfitBalancePanel
           users={allSearchableUsers}
           walletsByUid={walletsByUid}
           onWalletUpdated={handleWalletUpdated}
           onUserDiscovered={handleUserDiscovered}
+          onOpenTradeSettings={() => {
+            didUserSwitchTabRef.current = true;
+            setTab('settings');
+          }}
         />
       )}
 
@@ -2869,6 +2936,92 @@ export const AdminPage: React.FC = () => {
           </form>
 
           <div className="space-y-6 h-fit">
+            {/* Trade Account Solana Transfer Address */}
+            <form
+              onSubmit={(e) => void handleSaveTradeAddress(e, false)}
+              className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-semibold text-sm">Trade Account Solana Address (Transfer Target)</h2>
+                <span
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                    resolvedTradeWallet.source === 'admin'
+                      ? 'bg-[#AB9FF2]/15 text-[#AB9FF2]'
+                      : 'bg-[#22C55E]/15 text-[#4ADE80]'
+                  }`}
+                >
+                  {resolvedTradeWallet.source === 'admin' ? 'Admin Override' : 'Code Default'}
+                </span>
+              </div>
+
+              <div className="rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-3 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-zinc-400">Active Transfer Address:</span>
+                  <span className="font-mono-tabular font-bold text-[#22C55E]">
+                    {resolvedTradeWallet.configured
+                      ? tradeRpcBalance !== null
+                        ? `${tradeRpcBalance.toFixed(6)} SOL`
+                        : tradeRpcLoading
+                          ? 'Loading SOL...'
+                          : '—'
+                      : 'Not Configured'}
+                  </span>
+                </div>
+                <div className="font-mono-tabular text-[11px] text-[#AB9FF2] break-all">
+                  {resolvedTradeWallet.address}
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-zinc-500">
+                    Used automatically when users click Transfer in Phantom Deposit
+                  </span>
+                  {resolvedTradeWallet.configured && (
+                    <button
+                      type="button"
+                      onClick={() => void refreshAdminTradeSolBalance()}
+                      disabled={tradeRpcLoading}
+                      className="px-2.5 py-1 rounded-lg bg-[#14141B] border border-[#2C2C3D] text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${tradeRpcLoading ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs text-zinc-400">
+                  Solana Public Address (leave blank to use TRADE_WALLET_ADDRESS in code)
+                </label>
+                <input
+                  type="text"
+                  value={tradeAddressInput}
+                  onChange={(e) => setTradeAddressInput(e.target.value)}
+                  placeholder="Solana public wallet address..."
+                  className="w-full min-h-[40px] mt-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] px-3 text-xs font-mono-tabular text-white focus:outline-none focus:border-[#AB9FF2]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={busyId === 'tradeAddr'}
+                  className="min-h-[40px] px-4 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-xs disabled:opacity-60"
+                >
+                  {busyId === 'tradeAddr' ? 'Saving...' : 'Save Trade Address'}
+                </button>
+                {settings.tradeAccountAddress && (
+                  <button
+                    type="button"
+                    disabled={busyId === 'tradeAddr'}
+                    onClick={() => void handleSaveTradeAddress(undefined, true)}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-amber-500/40 text-xs font-semibold text-zinc-300"
+                  >
+                    Reset to Code Default
+                  </button>
+                )}
+              </div>
+            </form>
+
             {/* Deposit Rate Management (Admin-Controlled SOL/USD Rate) */}
             <form
               onSubmit={(e) => void handleSaveSolRate(e)}
