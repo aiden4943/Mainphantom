@@ -1,10 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
   CandlestickChart,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Fuel,
   MessageSquare,
   Radio,
   RefreshCw,
@@ -13,29 +17,42 @@ import {
   TrendingDown,
   TrendingUp,
   Wallet,
+  X,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import { Link, useNavigate } from 'react-router-dom';
 import { CoinBadge } from '../components/Avatar';
 import { SignalCard } from '../components/SignalCard';
 import { SkeletonBox } from '../components/Skeleton';
+import { useToast } from '../components/Toast';
 import { useAuth } from '../hooks/useAuth';
 import { useMarketPrices } from '../hooks/useMarketPrices';
 import { usePhantomWallet } from '../hooks/usePhantomWallet';
 import { formatPrice, formatUsd } from '../lib/format';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type { PositionRecord, SignalData, SignalParticipant } from '../types';
 
 export const HomePage: React.FC = () => {
-  const { user, profile, wallet, walletLoading, isAnyAdmin, memberships } = useAuth();
+  const { user, profile, wallet, walletLoading, settings, isAnyAdmin, memberships } = useAuth();
   const { coins, getTicker } = useMarketPrices();
   const phantom = usePhantomWallet();
+  const { showToast } = useToast();
   const navigate = useNavigate();
 
   const [positions, setPositions] = useState<PositionRecord[]>([]);
   const [participantBySignal, setParticipantBySignal] = useState<Record<string, SignalParticipant>>({});
   const [signals, setSignals] = useState<SignalData[]>([]);
+  const [hideBalances, setHideBalances] = useState(false);
+
+  // Main -> Trade Transfer Modal state
+  const [transferModalOpen, setTransferModalOpen] = useState(false);
+  const [transferUnit, setTransferUnit] = useState<'usd' | 'sol'>('usd');
+  const [transferUsdInput, setTransferUsdInput] = useState('100');
+  const [transferSolInput, setTransferSolInput] = useState('1');
+
+  useBodyScrollLock(transferModalOpen);
 
   useEffect(() => {
     if (!user) return;
@@ -87,7 +104,72 @@ export const HomePage: React.FC = () => {
   const joinedCount = Object.values(memberships).filter((m) => m.status === 'approved').length;
 
   const effectiveMainBalance = Number(((wallet?.mainBalance ?? 0) + phantom.phantomUsdBalance).toFixed(2));
-  const totalEquity = Number((effectiveMainBalance + (wallet?.tradeProfitBalance ?? 0)).toFixed(2));
+  const tradeAccountBalance = Number((wallet?.tradeProfitBalance ?? 0).toFixed(2));
+  const totalEquity = Number((effectiveMainBalance + tradeAccountBalance).toFixed(2));
+
+  const solUsdRate = phantom.solUsdPrice ?? 0;
+  const networkGasSol = phantom.estimatedFeeSol;
+  const networkGasUsd = solUsdRate > 0 ? Number((networkGasSol * solUsdRate).toFixed(4)) : 0;
+
+  const modalTransferCalc = useMemo(() => {
+    const solAmt =
+      transferUnit === 'sol'
+        ? Math.max(0, Number(transferSolInput) || 0)
+        : solUsdRate > 0
+          ? Math.max(0, Number(((Number(transferUsdInput) || 0) / solUsdRate).toFixed(6)))
+          : 0;
+    const usdAmt =
+      transferUnit === 'usd'
+        ? Math.max(0, Number((Number(transferUsdInput) || 0).toFixed(2)))
+        : solUsdRate > 0
+          ? Math.max(0, Number((solAmt * solUsdRate).toFixed(2)))
+          : 0;
+    const totalSolDeducted = Number((solAmt + networkGasSol).toFixed(6));
+    const totalUsdDeducted = Number((usdAmt + networkGasUsd).toFixed(4));
+    return { solAmt, usdAmt, totalSolDeducted, totalUsdDeducted };
+  }, [transferUnit, transferUsdInput, transferSolInput, solUsdRate, networkGasSol, networkGasUsd]);
+
+  const handleOpenTransferModal = () => {
+    phantom.clearMessages();
+    setTransferModalOpen(true);
+  };
+
+  const handleProceedTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!phantom.connected) {
+      await phantom.connect('/');
+      return;
+    }
+    if (!phantom.tradeWalletConfigured) {
+      showToast('Trade Account address is not configured yet.', 'error');
+      return;
+    }
+    if (settings.maintenanceMode) {
+      showToast('Transfers are currently paused for maintenance.', 'error');
+      return;
+    }
+    const { solAmt } = modalTransferCalc;
+    if (!Number.isFinite(solAmt) || solAmt <= 0) {
+      showToast('Enter a valid amount to transfer.', 'error');
+      return;
+    }
+    const maxTransferable = Math.max(0, (phantom.solBalance ?? 0) - networkGasSol);
+    if (phantom.solBalance !== null && solAmt > maxTransferable) {
+      showToast(
+        `Insufficient SOL after network gas fee (~${networkGasSol.toFixed(6)} SOL). Max: ${maxTransferable.toFixed(6)} SOL.`,
+        'error'
+      );
+      return;
+    }
+    const res = await phantom.transferAndVerifyDeposit(solAmt, { returnPath: '/' });
+    if (res?.ok) {
+      showToast(
+        `Transferred +${formatUsd(res.usdCredited)} (${res.amountSol.toFixed(4)} SOL) to Trade Account!`,
+        'success'
+      );
+      setTransferModalOpen(false);
+    }
+  };
 
   return (
     <div className="max-w-7xl mx-auto p-4 lg:p-6 space-y-5">
@@ -126,11 +208,11 @@ export const HomePage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight truncate">
-            Welcome back, @{profile?.username || 'trader'}
+            Hi, @{profile?.username || 'trader'}
           </h1>
           <p className="text-xs sm:text-sm text-zinc-400 font-mono-tabular">
-            Net Equity {walletLoading ? '...' : formatUsd(totalEquity)} · {joinedCount} active desks ·{' '}
-            {positions.length} active orders
+            Net Equity {walletLoading ? '...' : hideBalances ? '••••••' : formatUsd(totalEquity)} · {joinedCount} desks ·{' '}
+            {positions.length} active
           </p>
         </div>
 
@@ -154,162 +236,358 @@ export const HomePage: React.FC = () => {
         </div>
       </div>
 
-      {/* Portfolio Balance Cards (Main Balance + Trade Profit Balance) */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 flex flex-col justify-between gap-3">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-zinc-400">Main Balance</span>
-              <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#AB9FF2]/15 text-[#AB9FF2]">
-                Deposits &amp; Transfers
-              </span>
-            </div>
-            {walletLoading ? (
-              <SkeletonBox className="h-9 w-40" />
-            ) : (
-              <div className="text-3xl sm:text-4xl font-bold font-mono-tabular text-white">
-                {formatUsd(effectiveMainBalance)}
+      {/* Twin Side-by-Side Account Cards + Centered Transfer Bar (OPay Form, Initial Dark Theme) */}
+      <div className="space-y-3">
+        <div className="grid grid-cols-2 gap-3 sm:gap-4">
+          {/* Main Account Card */}
+          <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-3.5 sm:p-5 flex flex-col justify-between gap-2.5 min-w-0">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-xs sm:text-sm font-medium text-zinc-300 truncate">Main Account</span>
+                <button
+                  type="button"
+                  onClick={() => setHideBalances((v) => !v)}
+                  aria-label={hideBalances ? 'Show balances' : 'Hide balances'}
+                  className="text-zinc-400 hover:text-white transition-colors shrink-0 p-0.5"
+                >
+                  {hideBalances ? <EyeOff className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
+                </button>
               </div>
-            )}
-          </div>
-          <div className="text-xs text-zinc-500">
-            {phantom.connected && (wallet?.mainBalance ?? 0) > 0
-              ? `Phantom ${formatUsd(phantom.phantomUsdBalance)} · App Main ${formatUsd(wallet?.mainBalance ?? 0)}`
-              : phantom.connected
-                ? 'Synced live from your connected Phantom wallet'
-                : 'Connect Phantom to display live balance & transfer to Trade Account'}
-          </div>
-
-          {/* Main Account Phantom Wallet Bar */}
-          <div className="pt-2.5 mt-1 border-t border-[#23232F] flex flex-wrap items-center justify-between gap-2">
-            {phantom.connected ? (
-              <>
-                <div className="flex items-center gap-2 min-w-0">
-                  <Wallet className="w-3.5 h-3.5 text-[#AB9FF2] shrink-0" />
-                  <span className="text-xs font-mono-tabular text-zinc-200">{phantom.shortAddress}</span>
-                  <span className="text-xs font-bold font-mono-tabular text-[#AB9FF2]">
-                    {phantom.solBalance !== null
-                      ? `${phantom.solBalance.toFixed(4)} SOL (${formatUsd(phantom.phantomUsdBalance)})`
-                      : '...'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void phantom.refreshBalance()}
-                    disabled={phantom.balanceLoading}
-                    className="min-h-[30px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1 disabled:opacity-60"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${phantom.balanceLoading ? 'animate-spin text-[#AB9FF2]' : ''}`} />
-                    <span>Refresh</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void phantom.disconnect()}
-                    className="min-h-[30px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-red-500/40 text-[11px] font-semibold text-zinc-400 hover:text-red-300"
-                  >
-                    Disconnect
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                  <Wallet className="w-3.5 h-3.5 text-[#AB9FF2] shrink-0" />
-                  <span>Main Account · Phantom</span>
-                </div>
+              {phantom.connected ? (
+                <button
+                  type="button"
+                  onClick={() => void phantom.refreshBalance()}
+                  disabled={phantom.balanceLoading}
+                  title="Refresh Phantom balance"
+                  className="text-[11px] font-mono-tabular text-[#AB9FF2] hover:text-white inline-flex items-center gap-1 shrink-0"
+                >
+                  <RefreshCw className={`w-3 h-3 ${phantom.balanceLoading ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">{phantom.shortAddress}</span>
+                </button>
+              ) : (
                 <button
                   type="button"
                   onClick={() => void phantom.connect('/')}
                   disabled={phantom.connecting}
-                  className="min-h-[32px] px-3 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold disabled:opacity-60"
+                  className="text-[11px] font-semibold text-[#AB9FF2] hover:underline shrink-0"
                 >
-                  {phantom.connecting ? 'Connecting...' : 'Connect Phantom'}
+                  {phantom.connecting ? '...' : 'Connect'}
                 </button>
-              </>
-            )}
-          </div>
-          {phantom.error && (
-            <div className="text-[11px] text-red-400">{phantom.error}</div>
-          )}
-        </div>
+              )}
+            </div>
 
-        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-5 sm:p-6 flex flex-col justify-between gap-3">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-medium text-zinc-400">Trade Account</span>
-                <span className="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-[#22C55E]/15 text-[#22C55E]">
-                  Auto-Synced
+            <Link to="/wallet" className="group flex items-center gap-1 min-w-0">
+              {walletLoading ? (
+                <SkeletonBox className="h-7 sm:h-9 w-28" />
+              ) : (
+                <span className="text-xl sm:text-3xl font-bold font-mono-tabular text-white truncate">
+                  {hideBalances ? '••••••' : formatUsd(effectiveMainBalance)}
                 </span>
-              </div>
-              <Link
-                to="/trade"
-                className="text-xs font-semibold text-[#22C55E] hover:underline inline-flex items-center gap-1"
-              >
-                <CandlestickChart className="w-3.5 h-3.5" />
-                <span>Open Terminal</span>
-              </Link>
+              )}
+              <ChevronRight className="w-4 h-4 sm:w-5 sm:h-5 text-zinc-400 group-hover:text-[#AB9FF2] transition-colors shrink-0" />
+            </Link>
+
+            <div className="pt-2 border-t border-[#23232F] flex items-center justify-between gap-1.5 text-[11px] sm:text-xs">
+              <span className="text-zinc-400 flex items-center gap-1 truncate">
+                <Fuel className="w-3 h-3 text-[#AB9FF2] shrink-0" />
+                <span className="truncate">Est. Gas Fee</span>
+              </span>
+              <span className="font-mono-tabular font-semibold text-zinc-200 shrink-0">
+                {solUsdRate > 0 ? `-$${networkGasUsd.toFixed(4)}` : `${networkGasSol.toFixed(5)} SOL`}
+              </span>
             </div>
-            {walletLoading ? (
-              <SkeletonBox className="h-9 w-40" />
-            ) : (
-              <div
-                className={`text-3xl sm:text-4xl font-bold font-mono-tabular ${
-                  (wallet?.tradeProfitBalance ?? 0) >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
-                }`}
-              >
-                {formatUsd(wallet?.tradeProfitBalance ?? 0)}
-              </div>
-            )}
-          </div>
-          <div className="text-xs text-zinc-500">
-            Trading balance &amp; settled profits · real Trade Wallet stays untouched on app-only trades
           </div>
 
-          {/* Trade Account On-Chain Wallet Bar (Read-Only RPC, No Manual Connect) */}
-          <div className="pt-2.5 mt-1 border-t border-[#23232F] flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <Wallet className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
-              <span className="text-xs font-mono-tabular text-zinc-200">
-                {phantom.tradeWalletConfigured ? phantom.tradeShortAddress : 'Address Not Set'}
-              </span>
-              <span className="text-xs font-bold font-mono-tabular text-[#22C55E]">
-                {phantom.tradeWalletConfigured
-                  ? phantom.tradeSolBalance !== null
-                    ? `${phantom.tradeSolBalance.toFixed(4)} SOL (${formatUsd(phantom.tradeWalletUsdBalance)})`
-                    : '...'
-                  : '—'}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
+          {/* Trade Account Card */}
+          <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-3.5 sm:p-5 flex flex-col justify-between gap-2.5 min-w-0">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-xs sm:text-sm font-medium text-zinc-300 truncate">Trade Account</span>
+                <button
+                  type="button"
+                  onClick={() => setHideBalances((v) => !v)}
+                  aria-label={hideBalances ? 'Show balances' : 'Hide balances'}
+                  className="text-zinc-400 hover:text-white transition-colors shrink-0 p-0.5"
+                >
+                  {hideBalances ? <EyeOff className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
+                </button>
+              </div>
               {phantom.tradeWalletConfigured && (
                 <button
                   type="button"
                   onClick={() => void phantom.refreshTradeBalance()}
                   disabled={phantom.tradeBalanceLoading}
-                  className="min-h-[30px] px-2.5 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#22C55E] text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1 disabled:opacity-60"
+                  title="Refresh on-chain Trade Wallet"
+                  className="text-[11px] font-mono-tabular text-[#22C55E] hover:text-white inline-flex items-center gap-1 shrink-0"
                 >
-                  <RefreshCw
-                    className={`w-3 h-3 ${phantom.tradeBalanceLoading ? 'animate-spin text-[#22C55E]' : ''}`}
-                  />
-                  <span>Refresh</span>
+                  <RefreshCw className={`w-3 h-3 ${phantom.tradeBalanceLoading ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">{phantom.tradeShortAddress}</span>
                 </button>
               )}
-              <Link
-                to="/wallet?tab=deposit"
-                className="min-h-[30px] px-3 rounded-xl bg-[#22C55E] hover:bg-[#1EB355] text-[#0B0B0F] text-[11px] font-bold inline-flex items-center gap-1"
-              >
-                <ArrowDownToLine className="w-3 h-3" />
-                <span>Transfer</span>
-              </Link>
+            </div>
+
+            <Link to="/trade" className="group flex items-center gap-1 min-w-0">
+              {walletLoading ? (
+                <SkeletonBox className="h-7 sm:h-9 w-28" />
+              ) : (
+                <span
+                  className={`text-xl sm:text-3xl font-bold font-mono-tabular truncate ${
+                    tradeAccountBalance >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                  }`}
+                >
+                  {hideBalances ? '••••••' : formatUsd(tradeAccountBalance)}
+                </span>
+              )}
+              <ChevronRight className="w-4 h-4 sm:w-5 sm:h-5 text-zinc-400 group-hover:text-[#22C55E] transition-colors shrink-0" />
+            </Link>
+
+            <div className="pt-2 border-t border-[#23232F] flex items-center justify-between gap-1.5 text-[11px] sm:text-xs">
+              <span className="text-zinc-400 truncate">On-Chain Wallet</span>
+              <span className="font-mono-tabular font-semibold text-[#22C55E] shrink-0">
+                {hideBalances
+                  ? '••••'
+                  : phantom.tradeWalletConfigured
+                    ? phantom.tradeSolBalance !== null
+                      ? formatUsd(phantom.tradeWalletUsdBalance)
+                      : '...'
+                    : '—'}
+              </span>
             </div>
           </div>
-          {phantom.tradeBalanceError && (
-            <div className="text-[11px] text-amber-300">{phantom.tradeBalanceError}</div>
-          )}
         </div>
+
+        {/* Centered Transfer Bar Under & Between the Two Cards */}
+        <div className="rounded-2xl bg-[#14141B] border border-[#23232F] px-3.5 py-2.5 sm:px-4 sm:py-3 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 min-w-0 text-xs text-zinc-300">
+            <Wallet className="w-4 h-4 text-[#AB9FF2] shrink-0" />
+            <span className="truncate">
+              {phantom.connected
+                ? `Phantom ${phantom.shortAddress} · ${phantom.solBalance !== null ? `${phantom.solBalance.toFixed(4)} SOL` : '...'}`
+                : 'Connect Phantom to move funds from Main to Trade'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-3 ml-auto">
+            <button
+              type="button"
+              onClick={handleOpenTransferModal}
+              className="min-h-[38px] px-4 rounded-xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold inline-flex items-center gap-1.5 transition-colors shrink-0"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+              <span>Move Main → Trade</span>
+            </button>
+            <Link
+              to="/transactions"
+              className="text-xs font-semibold text-zinc-300 hover:text-white inline-flex items-center gap-0.5 shrink-0"
+            >
+              <span>Transactions</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+        </div>
+
+        {phantom.error && (
+          <div className="text-xs text-red-400 px-1">{phantom.error}</div>
+        )}
       </div>
+
+      {/* Main -> Trade Transfer Pop-up Modal */}
+      {transferModalOpen && (
+        <div
+          onClick={() => !phantom.transferring && setTransferModalOpen(false)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overscroll-none"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleProceedTransfer(e)}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl bg-[#14141B] border border-[#23232F] p-5 pb-safe space-y-4 max-h-[90dvh] overflow-y-auto ios-scroll"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-semibold text-[#AB9FF2]">Phantom Real Transfer</div>
+                <h2 className="text-lg font-bold text-white">Move Main → Trade Account</h2>
+              </div>
+              <button
+                type="button"
+                disabled={phantom.transferring}
+                onClick={() => setTransferModalOpen(false)}
+                aria-label="Close transfer modal"
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-xl bg-[#1C1C26] text-zinc-400 hover:text-white disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Account Summary Strip */}
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-3">
+                <div className="text-zinc-400">Main (Phantom)</div>
+                <div className="text-sm font-bold font-mono-tabular text-white mt-0.5">
+                  {formatUsd(effectiveMainBalance)}
+                </div>
+                <div className="text-[10px] font-mono-tabular text-[#AB9FF2]">
+                  {phantom.connected && phantom.solBalance !== null
+                    ? `${phantom.solBalance.toFixed(4)} SOL`
+                    : 'Not connected'}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-3">
+                <div className="text-zinc-400">Trade Account</div>
+                <div className="text-sm font-bold font-mono-tabular text-[#22C55E] mt-0.5">
+                  {formatUsd(tradeAccountBalance)}
+                </div>
+                <div className="text-[10px] font-mono-tabular text-zinc-400">
+                  Real Wallet: {phantom.tradeSolBalance !== null ? formatUsd(phantom.tradeWalletUsdBalance) : '—'}
+                </div>
+              </div>
+            </div>
+
+            {/* Amount Input */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <label className="text-xs font-medium text-zinc-300">
+                    Amount ({transferUnit === 'usd' ? 'USD' : 'SOL'})
+                  </label>
+                  <div className="inline-flex rounded-xl bg-[#1C1C26] border border-[#2C2C3D] p-0.5">
+                    {(['usd', 'sol'] as const).map((unit) => (
+                      <button
+                        key={unit}
+                        type="button"
+                        onClick={() => setTransferUnit(unit)}
+                        className={`px-2.5 py-0.5 rounded-lg text-[11px] font-bold uppercase transition-colors ${
+                          transferUnit === unit
+                            ? 'bg-[#AB9FF2] text-[#0B0B0F]'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {unit}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {phantom.connected && phantom.solBalance !== null && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const maxSol = Math.max(0, phantom.solBalance! - networkGasSol);
+                      if (transferUnit === 'usd' && solUsdRate > 0) {
+                        setTransferUsdInput((maxSol * solUsdRate).toFixed(2));
+                      } else {
+                        setTransferSolInput(maxSol > 0 ? maxSol.toFixed(6) : '0');
+                      }
+                    }}
+                    className="text-[11px] font-mono-tabular text-[#AB9FF2] hover:underline"
+                  >
+                    Max: {formatUsd(phantom.phantomUsdBalance)}
+                  </button>
+                )}
+              </div>
+
+              {transferUnit === 'usd' ? (
+                <input
+                  type="number"
+                  step="0.01"
+                  min="1"
+                  value={transferUsdInput}
+                  onChange={(e) => setTransferUsdInput(e.target.value)}
+                  placeholder="100.00"
+                  className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white font-mono-tabular focus:outline-none focus:border-[#AB9FF2]"
+                  required
+                />
+              ) : (
+                <input
+                  type="number"
+                  step="any"
+                  min="0.0001"
+                  value={transferSolInput}
+                  onChange={(e) => setTransferSolInput(e.target.value)}
+                  placeholder="1.00"
+                  className="w-full min-h-[46px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] px-4 text-white font-mono-tabular focus:outline-none focus:border-[#AB9FF2]"
+                  required
+                />
+              )}
+
+              <div className="flex flex-wrap gap-1.5">
+                {(transferUnit === 'usd' ? ['50', '100', '200', '500'] : ['0.1', '0.5', '1', '2']).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() =>
+                      transferUnit === 'usd' ? setTransferUsdInput(preset) : setTransferSolInput(preset)
+                    }
+                    className="px-3 py-1 rounded-xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-mono-tabular text-zinc-300"
+                  >
+                    {transferUnit === 'usd' ? `$${preset}` : `${preset} SOL`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Gas Fee & Deduction Calculation Box */}
+            <div className="rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] p-3.5 space-y-1.5 text-xs">
+              <div className="flex justify-between font-mono-tabular">
+                <span className="text-zinc-400">Transfer to Trade Account</span>
+                <span className="text-[#22C55E] font-bold">
+                  +{formatUsd(modalTransferCalc.usdAmt)} ({modalTransferCalc.solAmt.toFixed(4)} SOL)
+                </span>
+              </div>
+              <div className="flex justify-between font-mono-tabular">
+                <span className="text-zinc-400">Gas Fee (deducted from Main)</span>
+                <span className="text-amber-300 font-semibold">
+                  {networkGasSol.toFixed(6)} SOL ({solUsdRate > 0 ? `$${networkGasUsd.toFixed(4)}` : '—'})
+                </span>
+              </div>
+              <div className="flex justify-between font-mono-tabular pt-1.5 border-t border-[#2C2C3D]">
+                <span className="text-zinc-200 font-semibold">Total Deducted from Main</span>
+                <span className="text-white font-bold">
+                  {modalTransferCalc.totalSolDeducted.toFixed(6)} SOL ({formatUsd(modalTransferCalc.totalUsdDeducted)})
+                </span>
+              </div>
+            </div>
+
+            {phantom.error && (
+              <div className="rounded-xl bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-200">
+                {phantom.error}
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={phantom.transferring}
+                onClick={() => setTransferModalOpen(false)}
+                className="flex-1 min-h-[44px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] text-xs font-semibold text-zinc-300 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              {!phantom.connected ? (
+                <button
+                  type="button"
+                  disabled={phantom.connecting}
+                  onClick={() => void phantom.connect('/')}
+                  className="flex-1 min-h-[44px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold disabled:opacity-50"
+                >
+                  {phantom.connecting ? 'Connecting...' : 'Connect Phantom'}
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={
+                    phantom.transferring ||
+                    !phantom.tradeWalletConfigured ||
+                    settings.maintenanceMode ||
+                    modalTransferCalc.solAmt <= 0
+                  }
+                  className="flex-1 min-h-[44px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold disabled:opacity-50"
+                >
+                  {phantom.transferring ? 'Confirming...' : 'Proceed'}
+                </button>
+              )}
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Prominent Wallet & Trading Action Grid (No hidden horizontal scroll) */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
