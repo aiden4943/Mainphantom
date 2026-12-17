@@ -1351,9 +1351,6 @@ async function resolveMessageManagePermission(params: {
   const isRoomAdmin =
     (memberSnap.exists() && memberData?.status === 'approved' && memberData?.role === 'admin') ||
     (membershipSnap.exists() && userMemData?.status === 'approved' && userMemData?.role === 'admin');
-  const isApprovedMember =
-    (memberSnap.exists() && memberData?.status === 'approved') ||
-    (membershipSnap.exists() && userMemData?.status === 'approved');
 
   if (params.msgData.isSystem) {
     throw new Error('System notices cannot be edited or deleted.');
@@ -1368,12 +1365,8 @@ async function resolveMessageManagePermission(params: {
     throw new Error('You can only edit or delete your own messages.');
   }
 
-  if (!isApprovedMember) {
-    throw new Error('Only approved community members can edit or delete messages.');
-  }
-
-  if (params.roomData?.locked) {
-    throw new Error('Group is locked by admin.');
+  if (userData?.banned) {
+    throw new Error('Your account is currently restricted.');
   }
 
   return { isManager: false, actorUsername };

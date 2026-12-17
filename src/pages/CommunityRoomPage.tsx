@@ -753,7 +753,7 @@ export const CommunityRoomPage: React.FC = () => {
   const canModifyMessage = (msg: CommunityMessage): boolean => {
     if (msg.optimistic || msg.isSystem) return false;
     if (isRoomAdmin) return true;
-    return Boolean(user) && msg.authorId === user?.uid && !msg.isBot && isApproved && !isMuted && !isLocked;
+    return Boolean(user) && msg.authorId === user?.uid && !msg.isBot;
   };
 
   const clearLongPressTimer = () => {
@@ -1926,8 +1926,8 @@ export const CommunityRoomPage: React.FC = () => {
                     <video
                       src={pendingMedia.src}
                       controls
-                      muted
                       playsInline
+                      preload="metadata"
                       className="h-24 max-w-[220px] rounded-xl object-cover"
                     />
                     <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/75 text-[10px] font-semibold text-white inline-flex items-center gap-1">
