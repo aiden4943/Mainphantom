@@ -44,6 +44,41 @@ function pickAudioVideoMime(hasAudio: boolean): string {
   return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
 }
 
+function toCleanDataUrlMime(mimeCandidate: string): string {
+  // Never include ";codecs=vp8,opus" in Blob.type for readAsDataURL because the comma breaks RFC 2397 data: URLs
+  if (mimeCandidate.toLowerCase().includes('mp4')) return 'video/mp4';
+  return 'video/webm';
+}
+
+async function verifyDataUrlPlayable(dataUrl: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const testVideo = document.createElement('video');
+    testVideo.preload = 'metadata';
+    testVideo.muted = true;
+    testVideo.playsInline = true;
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve(false);
+    }, 3_000);
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      testVideo.onloadedmetadata = null;
+      testVideo.onerror = null;
+      testVideo.removeAttribute('src');
+    };
+    testVideo.onloadedmetadata = () => {
+      const ok = testVideo.videoWidth > 0 && testVideo.videoHeight > 0;
+      cleanup();
+      resolve(ok);
+    };
+    testVideo.onerror = () => {
+      cleanup();
+      resolve(false);
+    };
+    testVideo.src = dataUrl;
+  });
+}
+
 async function runCompressionPass(
   file: File,
   opts: {
@@ -51,6 +86,8 @@ async function runCompressionPass(
     maxEdge: number;
     videoBitsPerSecond: number;
     audioBitsPerSecond: number;
+    includeAudio: boolean;
+    preUnlockedAudioCtx?: AudioContext | null;
     onProgress?: (pct: number) => void;
   }
 ): Promise<string> {
@@ -60,22 +97,28 @@ async function runCompressionPass(
 
   const objectUrl = URL.createObjectURL(file);
   const video = document.createElement('video');
-  video.muted = false;
+  video.muted = !opts.includeAudio;
   video.volume = 1;
   video.playsInline = true;
   video.preload = 'auto';
   video.src = objectUrl;
 
-  let audioCtx: AudioContext | null = null;
+  let localAudioCtx: AudioContext | null = null;
   let stream: MediaStream | null = null;
   let rafId = 0;
 
   try {
     await new Promise<void>((resolve, reject) => {
       const timeout = window.setTimeout(() => reject(new Error('Video load timed out.')), 10_000);
+      const onReady = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          window.clearTimeout(timeout);
+          resolve();
+        }
+      };
+      video.onloadeddata = onReady;
       video.onloadedmetadata = () => {
-        window.clearTimeout(timeout);
-        resolve();
+        if (video.readyState >= 2) onReady();
       };
       video.onerror = () => {
         window.clearTimeout(timeout);
@@ -102,31 +145,44 @@ async function runCompressionPass(
       throw new Error('Canvas video compression is not supported here.');
     }
 
+    // Paint initial frame immediately so stream is never empty
+    ctx.drawImage(video, 0, 0, width, height);
+
     const audioTracks: MediaStreamTrack[] = [];
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        audioCtx = new AudioCtx();
-        await audioCtx.resume().catch(() => {});
-        const mediaSource = audioCtx.createMediaElementSource(video);
-        const audioDest = audioCtx.createMediaStreamDestination();
-        // Route only to MediaStreamAudioDestinationNode so speakers stay silent during compression
-        mediaSource.connect(audioDest);
-        audioTracks.push(...audioDest.stream.getAudioTracks());
-      } else {
-        const capVideo = video as HTMLVideoElement & {
-          captureStream?: () => MediaStream;
-          mozCaptureStream?: () => MediaStream;
-        };
-        const vidStream = capVideo.captureStream?.() || capVideo.mozCaptureStream?.();
-        if (vidStream) {
-          audioTracks.push(...vidStream.getAudioTracks());
+    if (opts.includeAudio) {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        const activeCtx =
+          opts.preUnlockedAudioCtx && opts.preUnlockedAudioCtx.state !== 'closed'
+            ? opts.preUnlockedAudioCtx
+            : AudioCtx
+              ? new AudioCtx()
+              : null;
+        if (activeCtx) {
+          if (!opts.preUnlockedAudioCtx) localAudioCtx = activeCtx;
+          if (activeCtx.state === 'suspended') {
+            await activeCtx.resume().catch(() => {});
+          }
+          const mediaSource = activeCtx.createMediaElementSource(video);
+          const audioDest = activeCtx.createMediaStreamDestination();
+          // Route audio only to recorder destination so speakers remain silent during compression
+          mediaSource.connect(audioDest);
+          audioTracks.push(...audioDest.stream.getAudioTracks());
+        } else {
+          const capVideo = video as HTMLVideoElement & {
+            captureStream?: () => MediaStream;
+            mozCaptureStream?: () => MediaStream;
+          };
+          const vidStream = capVideo.captureStream?.() || capVideo.mozCaptureStream?.();
+          if (vidStream) {
+            audioTracks.push(...vidStream.getAudioTracks());
+          }
         }
+      } catch {
+        // Continue cleanly without audio track if browser blocks Web Audio routing
       }
-    } catch {
-      // Video may not contain an audio track or Web Audio may be restricted; continue cleanly
     }
 
     const canvasStream = canvas.captureStream(16);
@@ -137,6 +193,7 @@ async function runCompressionPass(
     stream = new MediaStream(combinedTracks);
 
     const mimeCandidate = pickAudioVideoMime(audioTracks.length > 0);
+    const cleanBlobMime = toCleanDataUrlMime(mimeCandidate);
     const recorderOptions: MediaRecorderOptions =
       audioTracks.length > 0
         ? {
@@ -158,7 +215,7 @@ async function runCompressionPass(
 
     const donePromise = new Promise<Blob>((resolve, reject) => {
       recorder.onstop = () => {
-        resolve(new Blob(chunks, { type: mimeCandidate || 'video/webm' }));
+        resolve(new Blob(chunks, { type: cleanBlobMime }));
       };
       recorder.onerror = () => reject(new Error('Video compression failed.'));
     });
@@ -167,21 +224,25 @@ async function runCompressionPass(
     try {
       await video.play();
     } catch {
-      // Fallback for strict mobile autoplay policies if unmuted play() is blocked
       video.muted = true;
       await video.play().catch(() => {});
     }
 
     recorder.start(250);
 
+    let framesDrawn = 0;
     const startTs = performance.now();
     const drawFrame = () => {
-      if (!video.paused && !video.ended) {
+      if (!video.paused && !video.ended && video.readyState >= 2) {
         ctx.drawImage(video, 0, 0, width, height);
+        framesDrawn += 1;
       }
       const elapsedSec = (performance.now() - startTs) / 1000;
       opts.onProgress?.(Math.min(92, Math.round((elapsedSec / maxDuration) * 90)));
       if (video.ended || elapsedSec >= maxDuration || video.currentTime >= maxDuration) {
+        if (video.readyState >= 2) {
+          ctx.drawImage(video, 0, 0, width, height);
+        }
         if (recorder.state !== 'inactive') {
           recorder.stop();
         }
@@ -194,8 +255,12 @@ async function runCompressionPass(
 
     const compressedBlob = await donePromise;
     cancelAnimationFrame(rafId);
-    opts.onProgress?.(100);
 
+    if (compressedBlob.size < 1500 || framesDrawn === 0) {
+      throw new Error('Compressed video output was empty.');
+    }
+
+    opts.onProgress?.(100);
     return await readFileAsDataUrl(compressedBlob);
   } finally {
     if (rafId) cancelAnimationFrame(rafId);
@@ -208,8 +273,8 @@ async function runCompressionPass(
         // ignore
       }
     });
-    if (audioCtx) {
-      await audioCtx.close().catch(() => {});
+    if (localAudioCtx) {
+      await localAudioCtx.close().catch(() => {});
     }
     URL.revokeObjectURL(objectUrl);
   }
@@ -217,34 +282,33 @@ async function runCompressionPass(
 
 async function compressVideoToDataUrl(
   file: File,
+  preUnlockedAudioCtx: AudioContext | null,
   onProgress?: (pct: number) => void
 ): Promise<string> {
-  const firstPass = await runCompressionPass(file, {
-    maxSeconds: 14,
-    maxEdge: 420,
-    videoBitsPerSecond: 210_000,
-    audioBitsPerSecond: 48_000,
-    onProgress,
-  });
+  const attempts = [
+    { maxSeconds: 14, maxEdge: 420, videoBitsPerSecond: 210_000, audioBitsPerSecond: 48_000, includeAudio: true },
+    { maxSeconds: 9, maxEdge: 320, videoBitsPerSecond: 160_000, audioBitsPerSecond: 32_000, includeAudio: true },
+    { maxSeconds: 10, maxEdge: 360, videoBitsPerSecond: 220_000, audioBitsPerSecond: 0, includeAudio: false },
+  ];
 
-  if (firstPass.length <= 820_000) {
-    return firstPass;
+  for (const cfg of attempts) {
+    try {
+      const dataUrl = await runCompressionPass(file, {
+        ...cfg,
+        preUnlockedAudioCtx: cfg.includeAudio ? preUnlockedAudioCtx : null,
+        onProgress,
+      });
+      if (dataUrl.length <= 820_000 && (await verifyDataUrlPlayable(dataUrl))) {
+        return dataUrl;
+      }
+    } catch {
+      // Try next fallback pass
+    }
   }
 
-  const compactPass = await runCompressionPass(file, {
-    maxSeconds: 9,
-    maxEdge: 320,
-    videoBitsPerSecond: 160_000,
-    audioBitsPerSecond: 32_000,
-    onProgress,
-  });
-
-  if (compactPass.length > 820_000) {
-    throw new Error(
-      'Video clip is too large after compression. Please use a shorter clip (under 9s or under 550 KB).'
-    );
-  }
-  return compactPass;
+  throw new Error(
+    'Could not prepare this video for chat. Please try a shorter MP4 clip (under 10s).'
+  );
 }
 
 export async function prepareCommunityMedia(params: {
@@ -295,70 +359,90 @@ export async function prepareCommunityMedia(params: {
     };
   }
 
-  // Attempt direct Firebase Storage upload (fast stall detection preserves user-gesture context)
+  // Pre-unlock AudioContext synchronously while the user gesture is fresh
+  let unlockedAudioCtx: AudioContext | null = null;
   try {
-    const cleanExt = ext.replace(/[^a-z0-9]/g, '') || 'mp4';
-    const path = `communities/${communityId}/${uid}_${Date.now()}.${cleanExt}`;
-    const storageRef = ref(storage, path);
-
-    const downloadUrl = await new Promise<string>((resolve, reject) => {
-      const task = uploadBytesResumable(storageRef, file, {
-        contentType: file.type || 'video/mp4',
-      });
-      let hasProgress = false;
-      const stallTimer = window.setTimeout(() => {
-        if (!hasProgress) {
-          try {
-            task.cancel();
-          } catch {
-            // ignore
-          }
-          reject(new Error('Storage upload timed out.'));
-        }
-      }, 3_000);
-
-      task.on(
-        'state_changed',
-        (snap) => {
-          if (snap.bytesTransferred > 0) {
-            hasProgress = true;
-          }
-          if (snap.totalBytes > 0) {
-            onProgress?.(Math.min(95, Math.round((snap.bytesTransferred / snap.totalBytes) * 95)));
-          }
-        },
-        (err) => {
-          window.clearTimeout(stallTimer);
-          reject(err);
-        },
-        async () => {
-          window.clearTimeout(stallTimer);
-          try {
-            const url = await getDownloadURL(task.snapshot.ref);
-            onProgress?.(100);
-            resolve(url);
-          } catch (e) {
-            reject(e);
-          }
-        }
-      );
-    });
-
-    if (downloadUrl && downloadUrl.length <= 820_000) {
-      return {
-        kind: 'video',
-        src: downloadUrl,
-        name: file.name.slice(0, 120),
-      };
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      unlockedAudioCtx = new AudioCtx();
+      void unlockedAudioCtx.resume().catch(() => {});
     }
   } catch {
-    // Storage bucket unavailable or rules not enabled: fall back to audio-preserving compact video
+    unlockedAudioCtx = null;
   }
 
-  const compactDataUrl = await compressVideoToDataUrl(file, onProgress);
-  return {
-    kind: 'video',
-    src: compactDataUrl,
-    name: file.name.slice(0, 120),
-  };
+  try {
+    // Attempt direct Firebase Storage upload (short stall window preserves user gesture)
+    try {
+      const cleanExt = ext.replace(/[^a-z0-9]/g, '') || 'mp4';
+      const path = `communities/${communityId}/${uid}_${Date.now()}.${cleanExt}`;
+      const storageRef = ref(storage, path);
+
+      const downloadUrl = await new Promise<string>((resolve, reject) => {
+        const task = uploadBytesResumable(storageRef, file, {
+          contentType: file.type || 'video/mp4',
+        });
+        let hasProgress = false;
+        const stallTimer = window.setTimeout(() => {
+          if (!hasProgress) {
+            try {
+              task.cancel();
+            } catch {
+              // ignore
+            }
+            reject(new Error('Storage upload timed out.'));
+          }
+        }, 1_800);
+
+        task.on(
+          'state_changed',
+          (snap) => {
+            if (snap.bytesTransferred > 0) {
+              hasProgress = true;
+            }
+            if (snap.totalBytes > 0) {
+              onProgress?.(Math.min(95, Math.round((snap.bytesTransferred / snap.totalBytes) * 95)));
+            }
+          },
+          (err) => {
+            window.clearTimeout(stallTimer);
+            reject(err);
+          },
+          async () => {
+            window.clearTimeout(stallTimer);
+            try {
+              const url = await getDownloadURL(task.snapshot.ref);
+              onProgress?.(100);
+              resolve(url);
+            } catch (e) {
+              reject(e);
+            }
+          }
+        );
+      });
+
+      if (downloadUrl && downloadUrl.length <= 820_000) {
+        return {
+          kind: 'video',
+          src: downloadUrl,
+          name: file.name.slice(0, 120),
+        };
+      }
+    } catch {
+      // Storage bucket unavailable or rules not enabled: fall back to audio-preserving compact video
+    }
+
+    const compactDataUrl = await compressVideoToDataUrl(file, unlockedAudioCtx, onProgress);
+    return {
+      kind: 'video',
+      src: compactDataUrl,
+      name: file.name.slice(0, 120),
+    };
+  } finally {
+    if (unlockedAudioCtx && unlockedAudioCtx.state !== 'closed') {
+      await unlockedAudioCtx.close().catch(() => {});
+    }
+  }
 }

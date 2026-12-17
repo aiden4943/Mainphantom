@@ -104,6 +104,10 @@ const REACTION_OPTIONS = [
   { key: 'up', legacy: '👍', icon: ThumbsUp, label: 'Upvote' },
 ] as const;
 
+function normalizePlayableVideoSrc(src: string): string {
+  return src.replace(/^data:(video\/[^;,]+);codecs=[^;]+;base64,/i, 'data:$1;base64,');
+}
+
 function getMessageOrderMs(msg: CommunityMessage): number {
   if (msg.isBot) {
     return Number(msg.visibleAt || (msg.createdAt ? toMillis(msg.createdAt) : 0));
@@ -1752,15 +1756,20 @@ export const CommunityRoomPage: React.FC = () => {
                 {msg.videoUrl && (
                   <div className="mt-1.5 relative w-full max-w-[260px] sm:max-w-sm rounded-2xl overflow-hidden border border-[#23232F] bg-black">
                     <video
-                      src={msg.videoUrl}
+                      src={normalizePlayableVideoSrc(msg.videoUrl)}
                       controls
                       playsInline
-                      preload="metadata"
+                      preload={msg.videoUrl.startsWith('data:') ? 'auto' : 'metadata'}
                       className="w-full max-h-72 object-contain bg-black"
                     />
                     <button
                       type="button"
-                      onClick={() => setLightboxMedia({ kind: 'video', src: msg.videoUrl || '' })}
+                      onClick={() =>
+                        setLightboxMedia({
+                          kind: 'video',
+                          src: normalizePlayableVideoSrc(msg.videoUrl || ''),
+                        })
+                      }
                       aria-label="Expand video"
                       className="absolute top-2 right-2 w-8 h-8 rounded-xl bg-black/70 border border-white/15 flex items-center justify-center text-white hover:bg-[#AB9FF2] hover:text-[#0B0B0F] transition-colors"
                     >
@@ -3563,7 +3572,7 @@ export const CommunityRoomPage: React.FC = () => {
             </button>
             {lightboxMedia.kind === 'video' ? (
               <video
-                src={lightboxMedia.src}
+                src={normalizePlayableVideoSrc(lightboxMedia.src)}
                 controls
                 autoPlay
                 playsInline
