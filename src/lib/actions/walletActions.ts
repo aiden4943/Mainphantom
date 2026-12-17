@@ -896,10 +896,13 @@ export async function creditVerifiedPhantomDeposit(params: {
   cluster: string;
   networkLabel: string;
   explorerUrl: string;
+  creditTarget?: 'trade' | 'main';
+  purpose?: 'deposit' | 'gas_fee' | 'withdrawal_fee';
 }): Promise<{
   alreadyCredited: boolean;
   depositId: string;
   newTradeBalance: number;
+  newMainBalance: number;
   usdCredited: number;
   amountSol: number;
   solUsdPrice: number;
@@ -908,6 +911,13 @@ export async function creditVerifiedPhantomDeposit(params: {
     const user = requireAuthUser();
     const cleanSig = assertValidDepositTxHash('SOL', params.signature);
     const claimId = buildTxClaimId('SOL', cleanSig);
+    const creditTarget: 'trade' | 'main' = params.creditTarget === 'main' ? 'main' : 'trade';
+    const purpose: 'deposit' | 'gas_fee' | 'withdrawal_fee' =
+      creditTarget === 'main'
+        ? params.purpose === 'withdrawal_fee'
+          ? 'withdrawal_fee'
+          : 'gas_fee'
+        : 'deposit';
 
     const usdCredited = Number(safeNum(params.usdCredited, 0.01, 100000, 'USD deposit credit').toFixed(2));
     const amountSol = Number(safeNum(params.amountSol, 0.00000001, 1000000, 'SOL amount').toFixed(9));
@@ -937,6 +947,7 @@ export async function creditVerifiedPhantomDeposit(params: {
           alreadyCredited: true,
           depositId: String(existing.depositId || ''),
           newTradeBalance: Number(walletSnap.data()?.tradeProfitBalance || 0),
+          newMainBalance: Number(walletSnap.data()?.mainBalance || 0),
           usdCredited: Number(existing.usdAmount || usdCredited),
           amountSol: Number(existing.amountSol || amountSol),
           solUsdPrice: Number(existing.solUsdPrice || solUsdPrice),
@@ -955,8 +966,12 @@ export async function creditVerifiedPhantomDeposit(params: {
       const walletData = walletSnap.data();
       const username = String(userData.username || (user.email || '').split('@')[0] || 'trader');
       const prevTrade = Number(walletData.tradeProfitBalance || 0);
+      const prevMain = Number(walletData.mainBalance || 0);
       const prevDeposited = Number(walletData.totalDeposited || 0);
-      const newTradeBalance = Number((prevTrade + usdCredited).toFixed(2));
+      const newTradeBalance =
+        creditTarget === 'trade' ? Number((prevTrade + usdCredited).toFixed(2)) : prevTrade;
+      const newMainBalance =
+        creditTarget === 'main' ? Number((prevMain + usdCredited).toFixed(2)) : prevMain;
       const newTotalDeposited = Number((prevDeposited + usdCredited).toFixed(2));
       const nowMs = Date.now();
 
@@ -969,12 +984,21 @@ export async function creditVerifiedPhantomDeposit(params: {
         amountSol,
         usdAmount: usdCredited,
         solUsdPrice,
+        creditTarget,
+        purpose,
         priceProvider: sanitizeText(params.priceProvider, 64, 'Live Market Feed'),
         fromAddress: sanitizeText(params.fromAddress, 128, ''),
         toAddress: sanitizeText(params.toAddress, 128, ''),
         cluster: sanitizeText(params.cluster, 32, 'mainnet-beta'),
         createdAt: serverTimestamp(),
       });
+
+      const purposeLabel =
+        purpose === 'gas_fee'
+          ? 'Gas & swap fee payment (Phantom Main → Trade Account)'
+          : purpose === 'withdrawal_fee'
+            ? 'Withdrawal fee payment (Phantom Main → Trade Account)'
+            : 'Transfer from Phantom Main Account to Trade Account';
 
       tx.set(depositRef, {
         uid: user.uid,
@@ -1004,7 +1028,7 @@ export async function creditVerifiedPhantomDeposit(params: {
           provider: `${sanitizeText(params.priceProvider, 40, 'Live Feed')} + Solana RPC`,
           explorerUrl: sanitizeText(params.explorerUrl, 240, ''),
           checkedAtMs: nowMs,
-          note: `On-chain Phantom transfer to Trade Account verified: ${amountSol} SOL ($${usdCredited.toFixed(2)} @ $${solUsdPrice.toFixed(2)}/SOL).`,
+          note: `${purposeLabel} verified: ${amountSol} SOL ($${usdCredited.toFixed(2)} @ $${solUsdPrice.toFixed(2)}/SOL).`,
         },
         status: 'confirmed',
         reviewedBy: 'onchain_auto_verifier',
@@ -1012,33 +1036,50 @@ export async function creditVerifiedPhantomDeposit(params: {
         updatedAt: serverTimestamp(),
       });
 
-      tx.update(walletRef, {
-        tradeProfitBalance: newTradeBalance,
-        totalDeposited: newTotalDeposited,
-        solDepositAddress: sanitizeText(params.toAddress, 128, ''),
-        lastOpType: 'phantom_deposit',
-        lastOpRef: claimId,
-        updatedAt: serverTimestamp(),
-      });
+      if (creditTarget === 'main') {
+        tx.update(walletRef, {
+          mainBalance: newMainBalance,
+          totalDeposited: newTotalDeposited,
+          solDepositAddress: sanitizeText(params.toAddress, 128, ''),
+          lastOpType: 'phantom_fee_credit',
+          lastOpRef: claimId,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.update(walletRef, {
+          tradeProfitBalance: newTradeBalance,
+          totalDeposited: newTotalDeposited,
+          solDepositAddress: sanitizeText(params.toAddress, 128, ''),
+          lastOpType: 'phantom_deposit',
+          lastOpRef: claimId,
+          updatedAt: serverTimestamp(),
+        });
+      }
 
       tx.set(txLedgerRef, {
         uid: user.uid,
         username,
         type: 'deposit',
         amount: usdCredited,
-        previousBalance: prevTrade,
-        newBalance: newTradeBalance,
-        balanceType: 'profit',
+        previousBalance: creditTarget === 'main' ? prevMain : prevTrade,
+        newBalance: creditTarget === 'main' ? newMainBalance : newTradeBalance,
+        balanceType: creditTarget === 'main' ? 'main' : 'profit',
         status: 'completed',
-        note: `Transfer from Phantom Main Account to Trade Account (${amountSol.toFixed(6)} SOL @ $${solUsdPrice.toFixed(2)})`,
+        note: `${purposeLabel} (${amountSol.toFixed(6)} SOL @ $${solUsdPrice.toFixed(2)})`,
         opRef: claimId,
         createdAt: serverTimestamp(),
       });
 
       tx.set(notifRef, {
         uid: user.uid,
-        title: 'Transfer to Trade Account Confirmed',
-        message: `${amountSol.toFixed(6)} SOL verified on-chain ($${usdCredited.toFixed(2)} USD at $${solUsdPrice.toFixed(2)}/SOL) and added to your Trade Account Balance.`,
+        title:
+          creditTarget === 'main'
+            ? 'Phantom Fee Payment Confirmed'
+            : 'Transfer to Trade Account Confirmed',
+        message:
+          creditTarget === 'main'
+            ? `${amountSol.toFixed(6)} SOL ($${usdCredited.toFixed(2)} USD) sent via Phantom from Main to Trade Account to cover your fee.`
+            : `${amountSol.toFixed(6)} SOL verified on-chain ($${usdCredited.toFixed(2)} USD at $${solUsdPrice.toFixed(2)}/SOL) and added to your Trade Account Balance.`,
         type: 'deposit',
         read: false,
         link: '/wallet',
@@ -1050,7 +1091,7 @@ export async function creditVerifiedPhantomDeposit(params: {
         category: 'deposit',
         actorUid: user.uid,
         actorUsername: username,
-        summary: `@${username} transferred ${amountSol.toFixed(4)} SOL ($${usdCredited.toFixed(2)} USD) from Phantom to Trade Account`,
+        summary: `@${username} sent ${amountSol.toFixed(4)} SOL ($${usdCredited.toFixed(2)} USD) via Phantom (${purpose})`,
         createdAt: serverTimestamp(),
       });
 
@@ -1058,6 +1099,7 @@ export async function creditVerifiedPhantomDeposit(params: {
         alreadyCredited: false,
         depositId: depositRef.id,
         newTradeBalance,
+        newMainBalance,
         usdCredited,
         amountSol,
         solUsdPrice,

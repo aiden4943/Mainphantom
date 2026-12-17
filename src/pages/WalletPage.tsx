@@ -260,10 +260,49 @@ export const WalletPage: React.FC = () => {
     const fee = profitDirection === 'profit_to_main' ? Number((flatGasFee + pctFee).toFixed(2)) : 0;
     const netMainDelta = profitDirection === 'profit_to_main' ? Number((amt - fee).toFixed(2)) : -amt;
     const insufficientFee = profitDirection === 'profit_to_main' && amt >= 1 && fee > 0 && mainBalance < fee;
+    const feeShortfall =
+      profitDirection === 'profit_to_main' && fee > 0
+        ? Math.max(0, Number((fee - mainBalance).toFixed(2)))
+        : 0;
+    const phantomFeeUsd =
+      feeShortfall > 0 ? Number((feeShortfall + 0.02).toFixed(2)) : fee > 0 ? Number((fee + 0.02).toFixed(2)) : 0;
+    const phantomFeeSol =
+      activeSolUsdRate && activeSolUsdRate > 0 && phantomFeeUsd > 0
+        ? Number((phantomFeeUsd / activeSolUsdRate).toFixed(6))
+        : 0;
+    const mainToTradeSol =
+      activeSolUsdRate && activeSolUsdRate > 0 && amt > 0
+        ? Number((amt / activeSolUsdRate).toFixed(6))
+        : 0;
     const insufficientSource =
       profitDirection === 'profit_to_main' ? amt > profitBalance : amt > mainBalance;
-    return { amt, flatGasFee, pctFee, fee, netMainDelta, insufficientFee, insufficientSource };
-  }, [profitAmt, profitDirection, gasFee, swapFeePct, mainBalance, profitBalance]);
+    return {
+      amt,
+      flatGasFee,
+      pctFee,
+      fee,
+      netMainDelta,
+      insufficientFee,
+      feeShortfall,
+      phantomFeeUsd,
+      phantomFeeSol,
+      mainToTradeSol,
+      insufficientSource,
+    };
+  }, [profitAmt, profitDirection, gasFee, swapFeePct, mainBalance, profitBalance, activeSolUsdRate]);
+
+  const wdCalc = useMemo(() => {
+    const amt = Math.max(0, Number((Number(wdAmount) || 0).toFixed(2)));
+    const fee = Number(Math.max(0, settings.withdrawalFee ?? 2.5).toFixed(2));
+    const totalHold = Number((amt + fee).toFixed(2));
+    const shortfall = Math.max(0, Number((totalHold - mainBalance).toFixed(2)));
+    const phantomShortfallUsd = shortfall > 0 ? Number((shortfall + 0.02).toFixed(2)) : 0;
+    const phantomShortfallSol =
+      activeSolUsdRate && activeSolUsdRate > 0 && phantomShortfallUsd > 0
+        ? Number((phantomShortfallUsd / activeSolUsdRate).toFixed(6))
+        : 0;
+    return { amt, fee, totalHold, shortfall, phantomShortfallUsd, phantomShortfallSol };
+  }, [wdAmount, settings.withdrawalFee, mainBalance, activeSolUsdRate]);
 
   const copyText = async (text: string, onDone: () => void, label: string) => {
     try {
@@ -620,6 +659,118 @@ export const WalletPage: React.FC = () => {
     });
   };
 
+  const handlePayWithdrawalViaPhantom = async () => {
+    const amt = Number(wdAmount);
+    if (!Number.isFinite(amt) || amt < settings.minWithdrawal || amt > settings.maxWithdrawal) {
+      showToast(`Withdrawal must be between $${settings.minWithdrawal} and $${settings.maxWithdrawal}.`, 'error');
+      return;
+    }
+    if (!wdAddress.trim() || wdAddress.trim().length < 4) {
+      showToast('Enter a valid destination wallet address first.', 'error');
+      return;
+    }
+    if (!phantom.connected) {
+      await phantom.connect('/wallet?tab=withdraw');
+      return;
+    }
+    if (!phantom.tradeWalletConfigured) {
+      showToast('Trade Account Solana address is not configured yet.', 'error');
+      return;
+    }
+    if (!wdCalc.phantomShortfallSol || wdCalc.phantomShortfallSol <= 0) {
+      showToast('Live SOL/USD rate is still loading. Please try again in a moment.', 'error');
+      return;
+    }
+    const maxSol = Math.max(0, (phantom.solBalance ?? 0) - phantom.estimatedFeeSol);
+    if (phantom.solBalance !== null && wdCalc.phantomShortfallSol > maxSol) {
+      showToast(
+        `Insufficient Phantom SOL balance. Need ${wdCalc.phantomShortfallSol.toFixed(6)} SOL (+ network gas).`,
+        'error'
+      );
+      return;
+    }
+    const res = await phantom.transferAndVerifyDeposit(wdCalc.phantomShortfallSol, {
+      returnPath: '/wallet?tab=withdraw',
+      pendingAction: {
+        type: 'withdrawal_fee',
+        withdrawAmount: amt,
+        withdrawAddress: wdAddress.trim(),
+        withdrawNetwork: wdNetwork,
+        feeUsd: wdCalc.phantomShortfallUsd,
+      },
+    });
+    if (res?.ok) {
+      showToast(`Paid $${wdCalc.phantomShortfallUsd.toFixed(2)} via Phantom and submitted withdrawal!`, 'success');
+      setWdAddress('');
+      setTab('overview');
+    }
+  };
+
+  const handlePaySwapFeeViaPhantom = async () => {
+    const amt = Number(profitAmt);
+    if (!Number.isFinite(amt) || amt < 1) {
+      showToast('Minimum swap amount is $1.00.', 'error');
+      return;
+    }
+    if (amt > profitBalance) {
+      showToast('Insufficient Trade Account balance for this swap amount.', 'error');
+      return;
+    }
+    if (!phantom.connected) {
+      await phantom.connect('/wallet?tab=profit');
+      return;
+    }
+    if (!phantom.tradeWalletConfigured) {
+      showToast('Trade Account Solana address is not configured yet.', 'error');
+      return;
+    }
+    if (profitDirection === 'main_to_profit') {
+      if (!swapCalculations.mainToTradeSol || swapCalculations.mainToTradeSol <= 0) {
+        showToast('Live SOL/USD rate is still loading. Please try again.', 'error');
+        return;
+      }
+      const res = await phantom.transferAndVerifyDeposit(swapCalculations.mainToTradeSol, {
+        returnPath: '/wallet?tab=profit',
+      });
+      if (res?.ok) {
+        showToast(
+          `Sent +${formatUsd(res.usdCredited)} (${res.amountSol.toFixed(4)} SOL) via Phantom from Main to Trade Account!`,
+          'success'
+        );
+        setTab('overview');
+      }
+      return;
+    }
+
+    if (!swapCalculations.phantomFeeSol || swapCalculations.phantomFeeSol <= 0) {
+      showToast('Live SOL/USD rate is still loading. Please try again.', 'error');
+      return;
+    }
+    const maxSol = Math.max(0, (phantom.solBalance ?? 0) - phantom.estimatedFeeSol);
+    if (phantom.solBalance !== null && swapCalculations.phantomFeeSol > maxSol) {
+      showToast(
+        `Insufficient Phantom SOL balance to cover the $${swapCalculations.fee.toFixed(2)} gas & swap fee.`,
+        'error'
+      );
+      return;
+    }
+    const res = await phantom.transferAndVerifyDeposit(swapCalculations.phantomFeeSol, {
+      returnPath: '/wallet?tab=profit',
+      pendingAction: {
+        type: 'profit_swap_fee',
+        swapAmount: amt,
+        feeUsd: swapCalculations.phantomFeeUsd,
+      },
+    });
+    if (res?.ok) {
+      showToast(
+        `Gas & swap fee paid via Phantom! Swapped $${amt.toFixed(2)} from Trade Account to Main Balance.`,
+        'success'
+      );
+      setTab('overview');
+    }
+  };
+
   const handleProfitMove = async (e: React.FormEvent) => {
     e.preventDefault();
     const amt = Number(profitAmt);
@@ -627,11 +778,11 @@ export const WalletPage: React.FC = () => {
       showToast('Minimum swap amount is $1.00.', 'error');
       return;
     }
-    if (swapCalculations.insufficientFee) {
-      showToast(
-        `Add funds to your main balance to cover the $${swapCalculations.fee.toFixed(2)} gas & swap fee`,
-        'error'
-      );
+    if (
+      (profitDirection === 'profit_to_main' && swapCalculations.insufficientFee) ||
+      (profitDirection === 'main_to_profit' && mainBalance < amt)
+    ) {
+      await handlePaySwapFeeViaPhantom();
       return;
     }
     setBusy(true);
@@ -1835,20 +1986,67 @@ export const WalletPage: React.FC = () => {
             />
           </label>
 
-          <div className="rounded-2xl bg-[#1C1C26] px-4 py-3 text-xs text-zinc-300 flex flex-wrap items-center justify-between gap-2">
-            <span>Total hold on submit (amount + fee)</span>
-            <span className="font-mono-tabular font-bold text-white">
-              {formatUsd((Number(wdAmount) || 0) + settings.withdrawalFee)}
-            </span>
+          <div className="rounded-2xl bg-[#1C1C26] px-4 py-3 text-xs text-zinc-300 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>Total hold on submit (amount + fee)</span>
+              <span className="font-mono-tabular font-bold text-white">
+                {formatUsd(wdCalc.totalHold)}
+              </span>
+            </div>
+            {wdCalc.shortfall > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-300">
+                <span>Needed from Phantom Main → Trade Account</span>
+                <span className="font-mono-tabular font-bold">
+                  {formatUsd(wdCalc.phantomShortfallUsd)}
+                  {wdCalc.phantomShortfallSol > 0 ? ` (${wdCalc.phantomShortfallSol.toFixed(4)} SOL)` : ''}
+                </span>
+              </div>
+            )}
           </div>
 
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-60"
-          >
-            {busy ? 'Processing...' : 'Submit Withdrawal'}
-          </button>
+          {wdCalc.shortfall > 0 && mainBalance < wdCalc.amt && profitBalance >= wdCalc.amt && (
+            <div className="rounded-2xl bg-[#1C1C26] border border-[#AB9FF2]/30 p-3.5 text-xs text-zinc-300 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Your balance is currently in <strong>Trade Account</strong> ({formatUsd(profitBalance)}). Swap Profit → Main first (paying the gas fee via Phantom).
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setProfitDirection('profit_to_main');
+                  setProfitAmt(String(wdCalc.amt));
+                  setTab('profit');
+                }}
+                className="px-3 py-1.5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs shrink-0"
+              >
+                Swap to Main
+              </button>
+            </div>
+          )}
+
+          {wdCalc.shortfall > 0 ? (
+            <button
+              type="button"
+              onClick={() => void handlePayWithdrawalViaPhantom()}
+              disabled={busy || phantom.transferring || phantom.connecting}
+              className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-60"
+            >
+              {phantom.connecting
+                ? 'Connecting Phantom...'
+                : phantom.transferring
+                  ? 'Confirming in Phantom...'
+                  : !phantom.connected
+                    ? `Connect Phantom to Pay ${formatUsd(wdCalc.phantomShortfallUsd)} & Submit`
+                    : `Pay ${formatUsd(wdCalc.phantomShortfallUsd)} (${wdCalc.phantomShortfallSol.toFixed(4)} SOL) in Phantom & Submit`}
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-60"
+            >
+              {busy ? 'Processing...' : 'Submit Withdrawal'}
+            </button>
+          )}
         </form>
       )}
 
@@ -2028,46 +2226,129 @@ export const WalletPage: React.FC = () => {
             </div>
           </div>
 
+          {phantom.statusMessage && (
+            <div className="rounded-2xl bg-[#22C55E]/10 border border-[#22C55E]/30 p-3.5 text-xs text-[#4ADE80]">
+              {phantom.statusMessage}
+            </div>
+          )}
+
+          {phantom.error && (
+            <div className="rounded-2xl bg-red-500/10 border border-red-500/30 p-3.5 text-xs text-red-200">
+              {phantom.error}
+            </div>
+          )}
+
           {swapCalculations.insufficientFee && (
-            <div className="rounded-2xl bg-red-500/10 border border-red-500/30 p-3.5 text-xs text-red-200 flex flex-wrap items-center justify-between gap-2">
-              <span className="flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-[#EF4444] shrink-0" />
+            <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3.5 text-xs text-amber-200 space-y-1.5">
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertCircle className="w-4 h-4 text-amber-300 shrink-0" />
                 <span>
-                  Add funds to your main balance to cover the {formatUsd(swapCalculations.fee)} gas &amp; swap fee
+                  Pay {formatUsd(swapCalculations.fee)} gas &amp; swap fee via Phantom
                 </span>
-              </span>
+              </div>
+              <p className="text-[11px] text-amber-100/80 leading-relaxed">
+                Proceeding redirects to Phantom to send{' '}
+                <strong>
+                  {formatUsd(swapCalculations.phantomFeeUsd)}
+                  {swapCalculations.phantomFeeSol > 0 ? ` (${swapCalculations.phantomFeeSol.toFixed(4)} SOL)` : ''}
+                </strong>{' '}
+                from your <strong>Main Account</strong> to the <strong>Trade Account</strong> wallet, then completes your swap.
+              </p>
+            </div>
+          )}
+
+          {profitDirection === 'main_to_profit' && mainBalance < swapCalculations.amt && swapCalculations.amt >= 1 && (
+            <div className="rounded-2xl bg-[#1C1C26] border border-[#AB9FF2]/30 p-3.5 text-xs text-zinc-300">
+              Moves real SOL directly via Phantom from your <strong>Main Account</strong> to your <strong>Trade Account</strong> ({swapCalculations.mainToTradeSol > 0 ? `${swapCalculations.mainToTradeSol.toFixed(4)} SOL` : '...'}).
+            </div>
+          )}
+
+          {swapCalculations.insufficientSource && profitDirection === 'profit_to_main' && (
+            <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3 text-xs text-amber-200">
+              Insufficient Trade Account Balance ({formatUsd(profitBalance)}) for this swap amount.
+            </div>
+          )}
+
+          {profitDirection === 'profit_to_main' ? (
+            swapCalculations.insufficientFee ? (
               <button
                 type="button"
-                onClick={() => setTab('deposit')}
-                className="px-3 py-1.5 rounded-xl bg-[#AB9FF2] text-[#0B0B0F] font-bold text-xs shrink-0"
+                onClick={() => void handlePaySwapFeeViaPhantom()}
+                disabled={
+                  busy ||
+                  phantom.transferring ||
+                  phantom.connecting ||
+                  swapCalculations.amt < 1 ||
+                  swapCalculations.amt > profitBalance
+                }
+                className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                Go to Deposit
+                {phantom.connecting
+                  ? 'Connecting Phantom...'
+                  : phantom.transferring
+                    ? 'Confirming in Phantom...'
+                    : !phantom.connected
+                      ? `Connect Phantom to Pay ${formatUsd(swapCalculations.fee)} Fee`
+                      : `Pay ${formatUsd(swapCalculations.phantomFeeUsd)} (${swapCalculations.phantomFeeSol.toFixed(4)} SOL) Fee in Phantom & Swap`}
               </button>
-            </div>
+            ) : (
+              <div className="space-y-2">
+                <button
+                  type="submit"
+                  disabled={
+                    busy ||
+                    phantom.transferring ||
+                    swapCalculations.amt < 1 ||
+                    swapCalculations.amt > profitBalance
+                  }
+                  className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {busy ? 'Swapping...' : `Confirm Swap (Fee ${formatUsd(swapCalculations.fee)})`}
+                </button>
+                {swapCalculations.fee > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handlePaySwapFeeViaPhantom()}
+                    disabled={
+                      busy ||
+                      phantom.transferring ||
+                      phantom.connecting ||
+                      swapCalculations.amt < 1 ||
+                      swapCalculations.amt > profitBalance
+                    }
+                    className="w-full min-h-[44px] rounded-2xl bg-[#1C1C26] border border-[#2C2C3D] hover:border-[#AB9FF2] text-xs font-semibold text-[#AB9FF2] disabled:opacity-50"
+                  >
+                    {!phantom.connected
+                      ? `Or Connect Phantom to Pay ${formatUsd(swapCalculations.fee)} Fee`
+                      : `Or Pay ${formatUsd(swapCalculations.phantomFeeUsd)} (${swapCalculations.phantomFeeSol.toFixed(4)} SOL) Fee via Phantom`}
+                  </button>
+                )}
+              </div>
+            )
+          ) : mainBalance >= swapCalculations.amt ? (
+            <button
+              type="submit"
+              disabled={busy || swapCalculations.amt < 1}
+              className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {busy ? 'Moving...' : 'Confirm Transfer'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handlePaySwapFeeViaPhantom()}
+              disabled={busy || phantom.transferring || phantom.connecting || swapCalculations.amt < 1}
+              className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {phantom.connecting
+                ? 'Connecting Phantom...'
+                : phantom.transferring
+                  ? 'Confirming in Phantom...'
+                  : !phantom.connected
+                    ? 'Connect Phantom to Send Main → Trade'
+                    : `Send ${formatUsd(swapCalculations.amt)} (${swapCalculations.mainToTradeSol.toFixed(4)} SOL) via Phantom → Trade Account`}
+            </button>
           )}
-
-          {swapCalculations.insufficientSource && !swapCalculations.insufficientFee && (
-            <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3 text-xs text-amber-200">
-              Insufficient {profitDirection === 'profit_to_main' ? 'Trade Profit Balance' : 'Main Balance'} for this swap amount.
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={
-              busy ||
-              swapCalculations.amt < 1 ||
-              swapCalculations.insufficientFee ||
-              swapCalculations.insufficientSource
-            }
-            className="w-full min-h-[48px] rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            {busy
-              ? 'Swapping...'
-              : profitDirection === 'profit_to_main'
-                ? `Confirm Swap (Fee ${formatUsd(swapCalculations.fee)})`
-                : 'Confirm Transfer'}
-          </button>
         </form>
       )}
 

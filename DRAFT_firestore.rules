@@ -394,6 +394,7 @@ service cloud.firestore {
     function isValidPhantomDepositLinkedDocs(uid, claimId, claimAfter) {
       let depPath = /databases/$(database)/documents/deposits/$(claimAfter.depositId);
       let depAfter = getAfter(depPath).data;
+      let target = ('creditTarget' in claimAfter) ? claimAfter.creditTarget : 'trade';
       return claimAfter.uid == uid
         && claimAfter.coin == 'SOL'
         && ('usdAmount' in claimAfter) && claimAfter.usdAmount is number
@@ -405,19 +406,35 @@ service cloud.firestore {
         && depAfter.status == 'confirmed'
         && depAfter.txClaimId == claimId
         && approxEq(depAfter.amount, claimAfter.usdAmount)
-        && incoming().tradeProfitBalance >= 0
-        && approxEq(incoming().tradeProfitBalance - existing().get('tradeProfitBalance', 0), claimAfter.usdAmount)
-        && approxEq(incoming().get('totalDeposited', 0) - existing().get('totalDeposited', 0), claimAfter.usdAmount);
+        && approxEq(incoming().get('totalDeposited', 0) - existing().get('totalDeposited', 0), claimAfter.usdAmount)
+        && (
+          (
+            target == 'trade'
+            && incoming().lastOpType == 'phantom_deposit'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'tradeProfitBalance', 'totalDeposited', 'solDepositAddress', 'lastOpType', 'lastOpRef', 'updatedAt'
+            ])
+            && incoming().tradeProfitBalance >= 0
+            && approxEq(incoming().tradeProfitBalance - existing().get('tradeProfitBalance', 0), claimAfter.usdAmount)
+          ) || (
+            target == 'main'
+            && ('purpose' in claimAfter)
+            && claimAfter.purpose in ['gas_fee', 'withdrawal_fee']
+            && incoming().lastOpType == 'phantom_fee_credit'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'mainBalance', 'totalDeposited', 'solDepositAddress', 'lastOpType', 'lastOpRef', 'updatedAt'
+            ])
+            && incoming().mainBalance >= 0
+            && approxEq(incoming().mainBalance - existing().get('mainBalance', 0), claimAfter.usdAmount)
+          )
+        );
     }
 
     function isValidPhantomDepositWalletUpdate(uid) {
       let claimPath = /databases/$(database)/documents/deposit_tx_claims/$(incoming().lastOpRef);
       return isOwner(uid)
         && isNotBannedOrFrozen(uid)
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'tradeProfitBalance', 'totalDeposited', 'solDepositAddress', 'lastOpType', 'lastOpRef', 'updatedAt'
-        ])
-        && incoming().lastOpType == 'phantom_deposit'
+        && incoming().lastOpType in ['phantom_deposit', 'phantom_fee_credit']
         && isValidId(incoming().lastOpRef)
         && incoming().lastOpRef.matches('^SOL_[1-9A-HJ-NP-Za-km-z]{64,96}$')
         && incoming().updatedAt == request.time
@@ -921,7 +938,7 @@ service cloud.firestore {
             && incoming().txVerification.get('verified', false) == true
             && existsAfter(/databases/$(database)/documents/deposit_tx_claims/$(incoming().txClaimId))
             && existsAfter(walletPath(request.auth.uid))
-            && getAfter(walletPath(request.auth.uid)).data.lastOpType == 'phantom_deposit'
+            && getAfter(walletPath(request.auth.uid)).data.lastOpType in ['phantom_deposit', 'phantom_fee_credit']
             && getAfter(walletPath(request.auth.uid)).data.lastOpRef == incoming().txClaimId
           )
         );
@@ -953,8 +970,8 @@ service cloud.firestore {
         && incoming().keys().hasAll(['claimId', 'depositId', 'uid', 'coin', 'txHash', 'createdAt'])
         && incoming().keys().hasOnly([
           'claimId', 'depositId', 'uid', 'coin', 'txHash',
-          'amountSol', 'usdAmount', 'solUsdPrice', 'priceProvider',
-          'fromAddress', 'toAddress', 'cluster', 'createdAt'
+          'amountSol', 'usdAmount', 'solUsdPrice', 'creditTarget', 'purpose',
+          'priceProvider', 'fromAddress', 'toAddress', 'cluster', 'createdAt'
         ])
         && incoming().claimId == claimId
         && isValidId(incoming().depositId)
@@ -963,6 +980,8 @@ service cloud.firestore {
         && (!('amountSol' in incoming()) || (incoming().amountSol is number && incoming().amountSol > 0 && incoming().amountSol <= 1000000))
         && (!('usdAmount' in incoming()) || (incoming().usdAmount is number && incoming().usdAmount > 0 && incoming().usdAmount <= 100000))
         && (!('solUsdPrice' in incoming()) || (incoming().solUsdPrice is number && incoming().solUsdPrice > 0 && incoming().solUsdPrice <= 10000000))
+        && (!('creditTarget' in incoming()) || incoming().creditTarget in ['trade', 'main'])
+        && (!('purpose' in incoming()) || incoming().purpose in ['deposit', 'gas_fee', 'withdrawal_fee'])
         && (!('priceProvider' in incoming()) || (incoming().priceProvider is string && incoming().priceProvider.size() <= 64))
         && (!('fromAddress' in incoming()) || (incoming().fromAddress is string && incoming().fromAddress.size() <= 128))
         && (!('toAddress' in incoming()) || (incoming().toAddress is string && incoming().toAddress.size() <= 128))

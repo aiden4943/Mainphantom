@@ -52,6 +52,16 @@ export interface PendingPhantomDeposit {
   createdAt: number;
 }
 
+export interface PendingPhantomAction {
+  type: 'deposit_trade' | 'profit_swap_fee' | 'withdrawal_fee';
+  swapAmount?: number;
+  withdrawAmount?: number;
+  withdrawAddress?: string;
+  withdrawNetwork?: string;
+  feeUsd?: number;
+  createdAt: number;
+}
+
 export interface PhantomCallbackOutcome {
   type: 'connect' | 'signAndSendTransaction';
   session?: PhantomSession;
@@ -68,6 +78,7 @@ interface StoredDappKeypair {
 const STORAGE_SESSION_KEY = 'ptx_phantom_session_v1';
 const STORAGE_DAPP_KEYS = 'ptx_phantom_dapp_transport_v1';
 const STORAGE_PENDING_DEPOSIT = 'ptx_phantom_pending_deposit_v1';
+const STORAGE_PENDING_ACTION = 'ptx_phantom_pending_action_v1';
 const ESTIMATED_BASE_FEE_LAMPORTS = 5_000;
 
 declare global {
@@ -225,6 +236,42 @@ export function consumePendingDeposit(): PendingPhantomDeposit | null {
     return {
       amountSol: parsed.amountSol,
       toAddress: parsed.toAddress,
+      createdAt: Number(parsed.createdAt || Date.now()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function savePendingPhantomAction(action: PendingPhantomAction | null): void {
+  try {
+    if (!action) {
+      localStorage.removeItem(STORAGE_PENDING_ACTION);
+      return;
+    }
+    localStorage.setItem(STORAGE_PENDING_ACTION, JSON.stringify(action));
+  } catch {
+    // Ignore
+  }
+}
+
+export function consumePendingPhantomAction(): PendingPhantomAction | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_PENDING_ACTION);
+    localStorage.removeItem(STORAGE_PENDING_ACTION);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingPhantomAction>;
+    if (!parsed || !parsed.type) return null;
+    if (typeof parsed.createdAt === 'number' && Date.now() - parsed.createdAt > 30 * 60_000) {
+      return null;
+    }
+    return {
+      type: parsed.type,
+      swapAmount: typeof parsed.swapAmount === 'number' ? parsed.swapAmount : undefined,
+      withdrawAmount: typeof parsed.withdrawAmount === 'number' ? parsed.withdrawAmount : undefined,
+      withdrawAddress: typeof parsed.withdrawAddress === 'string' ? parsed.withdrawAddress : undefined,
+      withdrawNetwork: typeof parsed.withdrawNetwork === 'string' ? parsed.withdrawNetwork : undefined,
+      feeUsd: typeof parsed.feeUsd === 'number' ? parsed.feeUsd : undefined,
       createdAt: Number(parsed.createdAt || Date.now()),
     };
   } catch {

@@ -267,8 +267,15 @@ export const HomePage: React.FC = () => {
             Hi, @{profile?.username || 'trader'}
           </h1>
           <p className="text-xs sm:text-sm text-zinc-400 font-mono-tabular">
-            Net Equity {walletLoading ? '...' : hideBalances ? '••••••' : formatUsd(totalEquity)} · {joinedCount} desks ·{' '}
-            {positions.length} active
+            Net Equity {walletLoading ? '...' : hideBalances ? '••••••' : formatUsd(totalEquity)} ·{' '}
+            <span
+              className={
+                (profile?.stats?.totalProfit ?? 0) >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+              }
+            >
+              Profit {hideBalances ? '••••' : formatUsd(profile?.stats?.totalProfit ?? 0)}
+            </span>{' '}
+            · {joinedCount} desks · {positions.length} active
           </p>
         </div>
 

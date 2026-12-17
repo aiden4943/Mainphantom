@@ -1,8 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { callApi } from '../lib/apiClient';
-import { creditVerifiedPhantomDeposit } from '../lib/actions/walletActions';
+import {
+  creditVerifiedPhantomDeposit,
+  moveProfitBalance,
+  requestWithdrawal,
+} from '../lib/actions/walletActions';
 import {
   connectPhantomWallet,
+  consumePendingPhantomAction,
   disconnectPhantomWallet,
   estimateSolTransferFeeSol,
   fetchSolBalance,
@@ -11,9 +16,11 @@ import {
   getSolanaNetwork,
   normalizePhantomError,
   processPhantomUrlCallback,
+  savePendingPhantomAction,
   savePhantomSession,
   sendSolToTradeWallet,
   tryAutoReconnectPhantom,
+  type PendingPhantomAction,
   type PhantomSession,
 } from '../lib/phantomWallet';
 import {
@@ -65,7 +72,10 @@ export interface UsePhantomWalletReturn {
   refreshTradeBalance: () => Promise<void>;
   transferAndVerifyDeposit: (
     amountSol: number,
-    options?: { returnPath?: string }
+    options?: {
+      returnPath?: string;
+      pendingAction?: Omit<PendingPhantomAction, 'createdAt'>;
+    }
   ) => Promise<PhantomDepositVerifyResult | null>;
   clearMessages: () => void;
 }
@@ -209,7 +219,11 @@ export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [session?.publicKey, refreshBalanceFor, refreshTradeBalance, refreshSolRate]);
 
   const verifyDepositSignature = useCallback(
-    async (signature: string, pubkey?: string): Promise<PhantomDepositVerifyResult> => {
+    async (
+      signature: string,
+      pubkey?: string,
+      pendingAction?: PendingPhantomAction | null
+    ): Promise<PhantomDepositVerifyResult> => {
       const conn = getSolanaConnection();
       for (let i = 0; i < 6; i++) {
         try {
@@ -242,6 +256,9 @@ export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ child
         fromAddress: pubkey || '',
       });
 
+      const isFeeAction =
+        pendingAction?.type === 'profit_swap_fee' || pendingAction?.type === 'withdrawal_fee';
+
       const credited = await creditVerifiedPhantomDeposit({
         signature: verifiedOnChain.signature || signature,
         amountSol: verifiedOnChain.amountSol,
@@ -254,7 +271,38 @@ export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ child
         cluster: verifiedOnChain.cluster,
         networkLabel: verifiedOnChain.networkLabel,
         explorerUrl: verifiedOnChain.explorerUrl,
+        creditTarget: isFeeAction ? 'main' : 'trade',
+        purpose:
+          pendingAction?.type === 'profit_swap_fee'
+            ? 'gas_fee'
+            : pendingAction?.type === 'withdrawal_fee'
+              ? 'withdrawal_fee'
+              : 'deposit',
       });
+
+      let completionMessage = credited.alreadyCredited
+        ? `Transfer already credited: ${credited.amountSol.toFixed(6)} SOL ($${credited.usdCredited.toFixed(2)}).`
+        : `Transferred ${credited.amountSol.toFixed(6)} SOL (+$${credited.usdCredited.toFixed(2)} USD @ $${credited.solUsdPrice.toFixed(2)}) to Trade Account.`;
+
+      if (!credited.alreadyCredited && pendingAction?.type === 'profit_swap_fee' && pendingAction.swapAmount) {
+        const swapRes = await moveProfitBalance({
+          direction: 'profit_to_main',
+          amount: pendingAction.swapAmount,
+        });
+        completionMessage = `Paid $${credited.usdCredited.toFixed(2)} (${credited.amountSol.toFixed(4)} SOL) gas & swap fee via Phantom and swapped $${swapRes.amount.toFixed(2)} from Trade Account to Main Balance.`;
+      } else if (
+        !credited.alreadyCredited &&
+        pendingAction?.type === 'withdrawal_fee' &&
+        pendingAction.withdrawAmount &&
+        pendingAction.withdrawAddress
+      ) {
+        await requestWithdrawal({
+          amount: pendingAction.withdrawAmount,
+          address: pendingAction.withdrawAddress,
+          network: pendingAction.withdrawNetwork,
+        });
+        completionMessage = `Paid $${credited.usdCredited.toFixed(2)} (${credited.amountSol.toFixed(4)} SOL) fee via Phantom and submitted your $${pendingAction.withdrawAmount.toFixed(2)} withdrawal.`;
+      }
 
       const result: PhantomDepositVerifyResult = {
         ok: true,
@@ -269,11 +317,7 @@ export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       if (mountedRef.current) {
         setLastDepositResult(result);
-        setStatusMessage(
-          result.alreadyCredited
-            ? `Transfer already credited: ${result.amountSol.toFixed(6)} SOL ($${result.usdCredited.toFixed(2)}).`
-            : `Transferred ${result.amountSol.toFixed(6)} SOL (+$${result.usdCredited.toFixed(2)} USD @ $${result.solUsdPrice.toFixed(2)}) to Trade Account.`
-        );
+        setStatusMessage(completionMessage);
       }
       return result;
     },
@@ -313,9 +357,10 @@ export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       if (callbackOutcome?.type === 'signAndSendTransaction' && callbackOutcome.signature) {
+        const pendingAction = consumePendingPhantomAction();
         setTransferring(true);
         try {
-          await verifyDepositSignature(callbackOutcome.signature, restored?.publicKey);
+          await verifyDepositSignature(callbackOutcome.signature, restored?.publicKey, pendingAction);
           if (restored?.publicKey) {
             void refreshBalanceFor(restored.publicKey);
           }
@@ -425,7 +470,10 @@ export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const transferAndVerifyDeposit = useCallback(
     async (
       amountSol: number,
-      options?: { returnPath?: string }
+      options?: {
+        returnPath?: string;
+        pendingAction?: Omit<PendingPhantomAction, 'createdAt'>;
+      }
     ): Promise<PhantomDepositVerifyResult | null> => {
       if (!session) {
         setError('Please connect your Phantom wallet first.');
@@ -435,6 +483,15 @@ export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setStatusMessage(null);
       setTransferring(true);
       try {
+        const fullAction: PendingPhantomAction | null = options?.pendingAction
+          ? { ...options.pendingAction, createdAt: Date.now() }
+          : null;
+        if (fullAction) {
+          savePendingPhantomAction(fullAction);
+        } else {
+          savePendingPhantomAction(null);
+        }
+
         const txRes = await sendSolToTradeWallet({
           session,
           amountSol,
@@ -444,10 +501,16 @@ export const PhantomProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (txRes.status === 'redirecting') {
           return null;
         }
-        const verified = await verifyDepositSignature(txRes.signature, session.publicKey);
+        const consumedAction = consumePendingPhantomAction() || fullAction;
+        const verified = await verifyDepositSignature(
+          txRes.signature,
+          session.publicKey,
+          consumedAction
+        );
         await Promise.all([refreshBalanceFor(session.publicKey), refreshTradeBalance()]);
         return verified;
       } catch (err) {
+        consumePendingPhantomAction();
         if (mountedRef.current) {
           setError(normalizePhantomError(err));
         }
