@@ -31,11 +31,12 @@ import { usePhantomWallet } from '../hooks/usePhantomWallet';
 import { formatPrice, formatUsd } from '../lib/format';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { getSignalCreatedAtMs } from '../lib/signalScenario';
 import { useBodyScrollLock } from '../lib/useBodyScrollLock';
 import type { PositionRecord, SignalData, SignalParticipant } from '../types';
 
 export const HomePage: React.FC = () => {
-  const { user, profile, wallet, walletLoading, settings, isAnyAdmin, memberships } = useAuth();
+  const { user, profile, wallet, walletLoading, settings, isSiteAdmin, isAnyAdmin, memberships } = useAuth();
   const { coins, getTicker } = useMarketPrices();
   const phantom = usePhantomWallet();
   const { showToast } = useToast();
@@ -53,6 +54,16 @@ export const HomePage: React.FC = () => {
   const [transferSolInput, setTransferSolInput] = useState('1');
 
   useBodyScrollLock(transferModalOpen);
+
+  const joinedCommunityIds = useMemo(
+    () =>
+      Object.entries(memberships)
+        .filter(([, m]) => m.status === 'approved' || m.status === 'muted')
+        .map(([id]) => id)
+        .sort(),
+    [memberships]
+  );
+  const joinedKey = joinedCommunityIds.join(',');
 
   useEffect(() => {
     if (!user) return;
@@ -84,24 +95,69 @@ export const HomePage: React.FC = () => {
       (err) => handleFirestoreError(err, OperationType.LIST, 'positions/home')
     );
 
-    const unsubSig = onSnapshot(
-      query(collection(db, 'signals'), orderBy('createdAt', 'desc'), limit(4)),
-      (snap) => {
-        setSignals(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignalData, 'id'>) })));
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'signals/home')
+    return () => {
+      unsubPos();
+    };
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) {
+      setSignals([]);
+      return;
+    }
+
+    if (isSiteAdmin) {
+      const unsubSig = onSnapshot(
+        query(collection(db, 'signals'), orderBy('createdAt', 'desc'), limit(4)),
+        (snap) => {
+          setSignals(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignalData, 'id'>) })));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'signals/home')
+      );
+      return unsubSig;
+    }
+
+    const ids = joinedKey ? joinedKey.split(',') : [];
+    if (ids.length === 0) {
+      setSignals([]);
+      return;
+    }
+
+    const byCommunity: Record<string, SignalData[]> = {};
+    const publishMerged = () => {
+      const merged = Object.values(byCommunity).flat();
+      merged.sort((a, b) => getSignalCreatedAtMs(b) - getSignalCreatedAtMs(a));
+      setSignals(merged.slice(0, 4));
+    };
+
+    const unsubs = ids.map((cid) =>
+      onSnapshot(
+        query(
+          collection(db, 'signals'),
+          where('communityId', '==', cid),
+          orderBy('createdAt', 'desc'),
+          limit(4)
+        ),
+        (snap) => {
+          byCommunity[cid] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<SignalData, 'id'>),
+          }));
+          publishMerged();
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `signals/home/${cid}`)
+      )
     );
 
     return () => {
-      unsubPos();
-      unsubSig();
+      unsubs.forEach((fn) => fn());
     };
-  }, [user]);
+  }, [user, isSiteAdmin, joinedKey]);
 
   const watchlistIds = profile?.watchlist?.length ? profile.watchlist : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XAUUSD'];
   const watchlistCoins = coins.filter((c) => watchlistIds.includes(c.id)).slice(0, 6);
   const pulseCoins = coins.slice(0, 8);
-  const joinedCount = Object.values(memberships).filter((m) => m.status === 'approved').length;
+  const joinedCount = joinedCommunityIds.length;
 
   const effectiveMainBalance = Number(((wallet?.mainBalance ?? 0) + phantom.phantomUsdBalance).toFixed(2));
   const tradeAccountBalance = Number((wallet?.tradeProfitBalance ?? 0).toFixed(2));

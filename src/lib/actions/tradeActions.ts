@@ -331,6 +331,22 @@ export async function enterSignalTrade(params: {
         throw new Error('Trading is restricted on this account.');
       }
 
+      const isSiteAdminRole = userData.role === 'owner' || userData.role === 'admin';
+      if (!isSiteAdminRole && sig.communityId) {
+        const [roomMemSnap, userMemSnap] = await Promise.all([
+          tx.get(doc(db, 'communities_state', sig.communityId, 'members', user.uid)),
+          tx.get(doc(db, 'users', user.uid, 'memberships', sig.communityId)),
+        ]);
+        const effectiveStatus = roomMemSnap.exists()
+          ? String(roomMemSnap.data()?.status || '')
+          : userMemSnap.exists()
+            ? String(userMemSnap.data()?.status || '')
+            : '';
+        if (effectiveStatus !== 'approved' && effectiveStatus !== 'muted') {
+          throw new Error('Join and get approved in this trading community before entering its signals.');
+        }
+      }
+
       entryPrice = Number(sig.entry);
       const requiredUnits = Number(sig.requiredUnits || 1);
       stakeUsd = Number(sig.requiredBalanceUsd || computeRequiredBalanceUsd(requiredUnits, entryPrice));

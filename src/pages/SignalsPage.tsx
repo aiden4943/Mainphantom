@@ -7,31 +7,92 @@ import { ListSkeleton } from '../components/Skeleton';
 import { useAuth } from '../hooks/useAuth';
 import { db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
-import { isSignalExpired } from '../lib/signalScenario';
+import { getSignalCreatedAtMs, isSignalExpired } from '../lib/signalScenario';
 import type { PositionRecord, SignalData, SignalParticipant } from '../types';
 
 export const SignalsPage: React.FC = () => {
-  const { user, memberships } = useAuth();
+  const { user, memberships, isSiteAdmin } = useAuth();
 
   const [signals, setSignals] = useState<SignalData[]>([]);
   const [participantBySignal, setParticipantBySignal] = useState<Record<string, SignalParticipant>>({});
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<'all' | 'active' | 'joined' | 'buy' | 'sell'>('all');
 
+  const joinedCommunityIds = useMemo(
+    () =>
+      Object.entries(memberships)
+        .filter(([, m]) => m.status === 'approved' || m.status === 'muted')
+        .map(([id]) => id)
+        .sort(),
+    [memberships]
+  );
+  const joinedKey = joinedCommunityIds.join(',');
+
   useEffect(() => {
-    const unsub = onSnapshot(
-      query(collection(db, 'signals'), orderBy('createdAt', 'desc'), limit(60)),
-      (snap) => {
-        setSignals(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignalData, 'id'>) })));
-        setLoading(false);
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'signals/page');
-        setLoading(false);
-      }
+    if (!user) {
+      setSignals([]);
+      setLoading(false);
+      return;
+    }
+
+    if (isSiteAdmin) {
+      setLoading(true);
+      const unsub = onSnapshot(
+        query(collection(db, 'signals'), orderBy('createdAt', 'desc'), limit(60)),
+        (snap) => {
+          setSignals(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignalData, 'id'>) })));
+          setLoading(false);
+        },
+        (err) => {
+          handleFirestoreError(err, OperationType.LIST, 'signals/page');
+          setLoading(false);
+        }
+      );
+      return unsub;
+    }
+
+    const ids = joinedKey ? joinedKey.split(',') : [];
+    if (ids.length === 0) {
+      setSignals([]);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    const byCommunity: Record<string, SignalData[]> = {};
+    const publishMerged = () => {
+      const merged = Object.values(byCommunity).flat();
+      merged.sort((a, b) => getSignalCreatedAtMs(b) - getSignalCreatedAtMs(a));
+      setSignals(merged.slice(0, 60));
+      setLoading(false);
+    };
+
+    const unsubs = ids.map((cid) =>
+      onSnapshot(
+        query(
+          collection(db, 'signals'),
+          where('communityId', '==', cid),
+          orderBy('createdAt', 'desc'),
+          limit(30)
+        ),
+        (snap) => {
+          byCommunity[cid] = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<SignalData, 'id'>),
+          }));
+          publishMerged();
+        },
+        (err) => {
+          handleFirestoreError(err, OperationType.LIST, `signals/page/${cid}`);
+          setLoading(false);
+        }
+      )
     );
-    return unsub;
-  }, []);
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [user, isSiteAdmin, joinedKey]);
 
   useEffect(() => {
     if (!user) return;
@@ -78,7 +139,7 @@ export const SignalsPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Trading Signals</h1>
           <p className="text-sm text-zinc-400">
-            Timed trading signals from community desks · Main Balance required to enter
+            Timed trading signals from your joined community desks · Trade Account required to enter
           </p>
         </div>
         <Link
@@ -114,11 +175,25 @@ export const SignalsPage: React.FC = () => {
 
       {loading ? (
         <ListSkeleton rows={4} />
+      ) : !isSiteAdmin && joinedCommunityIds.length === 0 ? (
+        <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center space-y-3">
+          <Radio className="w-7 h-7 text-[#AB9FF2] mx-auto" />
+          <div className="text-base font-bold">Join a community to see signals</div>
+          <p className="text-xs text-zinc-400 max-w-md mx-auto">
+            Signals are exclusive to members of each trading community. Request to join a desk and get approved to unlock live setups.
+          </p>
+          <Link
+            to="/communities"
+            className="inline-flex min-h-[42px] items-center justify-center px-5 rounded-2xl bg-[#AB9FF2] hover:bg-[#9687EB] text-[#0B0B0F] text-xs font-bold transition-colors"
+          >
+            Browse Communities
+          </Link>
+        </div>
       ) : filtered.length === 0 ? (
         <div className="rounded-3xl bg-[#14141B] border border-[#23232F] p-10 text-center space-y-2">
           <Radio className="w-7 h-7 text-[#AB9FF2] mx-auto" />
           <div className="text-base font-bold">No signals posted yet</div>
-          <p className="text-xs text-zinc-400">When room admins drop timed signals, they appear here live.</p>
+          <p className="text-xs text-zinc-400">When room admins in your joined desks drop timed signals, they appear here live.</p>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">

@@ -541,15 +541,58 @@ export const AdminPage: React.FC = () => {
   }, []);
 
   // Signals list (site admins see all; community admins see signals for managed rooms)
+  const managedCommunityKey = managedCommunityIds.slice().sort().join(',');
   useEffect(() => {
     if (!user || !isAnyAdmin) return;
-    const unsub = onSnapshot(
-      query(collection(db, 'signals'), orderBy('createdAt', 'desc'), limit(60)),
-      (s) => setSignalsList(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignalData, 'id'>) }))),
-      (e) => handleFirestoreError(e, OperationType.LIST, 'admin/signals')
+    if (isSiteAdmin) {
+      const unsub = onSnapshot(
+        query(collection(db, 'signals'), orderBy('createdAt', 'desc'), limit(60)),
+        (s) => setSignalsList(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SignalData, 'id'>) }))),
+        (e) => handleFirestoreError(e, OperationType.LIST, 'admin/signals')
+      );
+      return unsub;
+    }
+
+    const ids = managedCommunityKey ? managedCommunityKey.split(',') : [];
+    if (ids.length === 0) {
+      setSignalsList([]);
+      return;
+    }
+
+    const byCommunity: Record<string, SignalData[]> = {};
+    const publishMerged = () => {
+      const merged = Object.values(byCommunity).flat();
+      merged.sort((a, b) => {
+        const am = (a.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
+        const bm = (b.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
+        return bm - am;
+      });
+      setSignalsList(merged.slice(0, 60));
+    };
+
+    const unsubs = ids.map((cid) =>
+      onSnapshot(
+        query(
+          collection(db, 'signals'),
+          where('communityId', '==', cid),
+          orderBy('createdAt', 'desc'),
+          limit(30)
+        ),
+        (s) => {
+          byCommunity[cid] = s.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<SignalData, 'id'>),
+          }));
+          publishMerged();
+        },
+        (e) => handleFirestoreError(e, OperationType.LIST, `admin/signals/${cid}`)
+      )
     );
-    return unsub;
-  }, [user, isAnyAdmin]);
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [user, isAnyAdmin, isSiteAdmin, managedCommunityKey]);
 
   useEffect(() => {
     if (!isAnyAdmin || tab !== 'signals') return;

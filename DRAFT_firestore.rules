@@ -1419,8 +1419,18 @@ service cloud.firestore {
 
     // --- Signals & Single-Entry Participants ---
     match /signals/{signalId} {
-      allow get: if isValidId(signalId) && isSignedIn();
-      allow list: if isSignedIn();
+      allow get: if isValidId(signalId) && isSignedIn()
+        && (
+          isAdmin() ||
+          isCommunityMemberNotKicked(resource.data.communityId) ||
+          isRoomAdmin(resource.data.communityId)
+        );
+      allow list: if isSignedIn()
+        && (
+          isAdmin() ||
+          isCommunityMemberNotKicked(resource.data.communityId) ||
+          isRoomAdmin(resource.data.communityId)
+        );
       allow create: if isValidId(signalId)
         && isVerified()
         && incoming().authorId == request.auth.uid
@@ -1455,6 +1465,10 @@ service cloud.firestore {
           isRoomAdmin(existing().communityId) ||
           (
             isNotBannedOrFrozen(request.auth.uid)
+            && (
+              isCommunityMemberNotKicked(existing().communityId) ||
+              isRoomAdmin(existing().communityId)
+            )
             && existing().status == 'active'
             && request.time < existing().expiresAt
             && incoming().diff(existing()).affectedKeys().hasOnly(['participantsCount'])
@@ -1463,7 +1477,11 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/signals/$(signalId)/participants/$(request.auth.uid))
           ) ||
           (
-            existing().status == 'active'
+            (
+              isCommunityMemberNotKicked(existing().communityId) ||
+              isRoomAdmin(existing().communityId)
+            )
+            && existing().status == 'active'
             && request.time >= existing().expiresAt
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'active', 'closedAt'])
             && incoming().status == 'closed'
@@ -1494,6 +1512,11 @@ service cloud.firestore {
           && isNotBannedOrFrozen(uid)
           && !exists(/databases/$(database)/documents/signals/$(signalId)/participants/$(uid))
           && exists(/databases/$(database)/documents/signals/$(signalId))
+          && (
+            isAdmin() ||
+            isCommunityMemberNotKicked(get(/databases/$(database)/documents/signals/$(signalId)).data.communityId) ||
+            isRoomAdmin(get(/databases/$(database)/documents/signals/$(signalId)).data.communityId)
+          )
           && get(/databases/$(database)/documents/signals/$(signalId)).data.status == 'active'
           && request.time < get(/databases/$(database)/documents/signals/$(signalId)).data.expiresAt
           && incoming().uid == uid
